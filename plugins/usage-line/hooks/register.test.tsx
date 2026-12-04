@@ -194,3 +194,46 @@ test('another login put on disk mid-session shows its own account and windows, n
   await login(ana)
   expect(await text()).toBe('ana.longna*@example* | Opus 5.5 Medium | H 40% (27m 11s)')
 })
+
+test('usage set back mid-window shows with the next response, and a failed request brings nothing old back', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  // Stored before the usage was set back, by a version that did not date its readings.
+  const stored: Record<string, unknown> = { limits: [{ kind: 'seven_day', percentUsed: 99, resetsAt: RESET_WEEK }] }
+  on('store.get', (_, e) => ({ value: stored[e.key] }))
+  on('store.set', (_, e) => {
+    stored[e.key] = e.value
+    return { value: undefined }
+  })
+  on('settings.read', () => ({ value: {} }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  let percentUsed = 99
+  on('session.usage', () => ({
+    value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: [{ kind: 'seven_day', percentUsed, resetsAt: RESET_WEEK }] }
+  }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let stopReason: 'end_turn' | null = 'end_turn'
+  on('turn.step', async function * (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason, usage: null }
+  })
+  const request = async () => {
+    const step = $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', effort: 'medium', messageCount: 1 })
+    for await (const _ of step) { /* drained */ }
+    await step.result
+    await clock.advance(2000)
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await request()
+  expect(stored.limits).toEqual([{ kind: 'seven_day', percentUsed: 99, resetsAt: RESET_WEEK, readAt: NOW }])
+
+  percentUsed = 2
+  await request()
+  const after = [{ kind: 'seven_day', percentUsed: 2, resetsAt: RESET_WEEK, readAt: NOW + 2000 }]
+  expect(stored.limits).toEqual(after)
+
+  // Another session read 3% since; this one's request fails, and its 2% stays as old as it was.
+  stored.limits = [{ kind: 'seven_day', percentUsed: 3, resetsAt: RESET_WEEK, readAt: NOW + 3000 }]
+  stopReason = null
+  await request()
+  expect(stored.limits).toEqual([{ kind: 'seven_day', percentUsed: 3, resetsAt: RESET_WEEK, readAt: NOW + 3000 }])
+})

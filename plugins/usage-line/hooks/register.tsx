@@ -58,6 +58,9 @@ let account: Account | undefined
 let shownId: string | undefined
 // The account the session's own last response came under: the windows the engine holds are that one's.
 let readingId: string | undefined
+// When the request of that response went out, undefined before any: it dates the windows the engine
+// holds, so a session left idle never passes its old ones for new.
+let readingAt: number | undefined
 // The accounts of the requests out now: a response under another account than `readingId` may replace
 // what the engine holds at any moment, so until it is back, the engine's windows belong to no one sure.
 let pending: string[] = []
@@ -172,7 +175,7 @@ async function sync ($: EngineInterface) {
   await show($, context ? { ...patch, context } : patch)
   await follow($)
   const owner = readingOwner()
-  if (owner !== undefined) await remember($, owner, windowsOf(usage.rateLimits))
+  if (owner !== undefined) await remember($, owner, windowsOf(usage.rateLimits, readingAt))
 }
 
 /** Redraws when the countdown's text changes: every second when it shows seconds, every minute when minutes. */
@@ -225,6 +228,7 @@ export const register: Register = (on, options) => {
   account = undefined
   shownId = undefined
   readingId = undefined
+  readingAt = undefined
   pending = []
   current = EMPTY
   last = ''
@@ -259,6 +263,7 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     if (e.agentId === undefined) void show($, { effort: effortName(e.effort) }).catch(() => {})
     const id = idOf(await activeAccount($).catch(() => account))
+    const startedAt = await $.clock.now()
     pending.push(id)
     let result
     try {
@@ -266,10 +271,14 @@ export const register: Register = (on, options) => {
     } finally {
       pending.splice(pending.indexOf(id), 1)
     }
+    if (id !== readingId) readingAt = undefined
+    // No stop reason, no response: the engine still holds the windows it had.
+    if (result.stopReason !== null) readingAt = Math.max(readingAt ?? 0, startedAt)
     readingId = id
+    const at = readingAt
     void (async () => {
       const [usage, now] = await Promise.all([$.session.usage(), $.clock.now()])
-      await remember($, id, windowsOf(usage.rateLimits), now)
+      await remember($, id, windowsOf(usage.rateLimits, at), now)
     })().catch(() => {})
     return result
   })
@@ -286,7 +295,7 @@ export const register: Register = (on, options) => {
     const context = contextOf(e.context)
     if (context) await show($, { context })
     const owner = readingOwner()
-    if (owner !== undefined) await remember($, owner, windowsOf(e.rateLimits))
+    if (owner !== undefined) await remember($, owner, windowsOf(e.rateLimits, readingAt))
     return next(e)
   })
 

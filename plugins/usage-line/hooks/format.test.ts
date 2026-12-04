@@ -93,6 +93,16 @@ test('a stale reading never replaces a newer one, in either order', () => {
   expect(mergeLimits(fresh, old)).toEqual(fresh)
 })
 
+test('usage set back before its reset wins over the higher one read earlier, in either order', () => {
+  const before = [{ kind: 'seven_day', percentUsed: 99, resetsAt: at(50 * HOUR), readAt: NOW - HOUR }]
+  const undated = [{ kind: 'seven_day', percentUsed: 99, resetsAt: at(50 * HOUR) }]
+  const after = [{ kind: 'seven_day', percentUsed: 2, resetsAt: at(50 * HOUR), readAt: NOW }]
+  expect(mergeLimits(before, after)).toEqual(after)
+  expect(mergeLimits(after, before)).toEqual(after)
+  expect(mergeLimits(undated, after)).toEqual(after)
+  expect(mergeLimits(after, undated)).toEqual(after)
+})
+
 test('a new window wins over the last one, however used that was', () => {
   const ending = [{ kind: 'five_hour', percentUsed: 95, resetsAt: at(-HOUR) }]
   const next = [{ kind: 'five_hour', percentUsed: 3, resetsAt: at(4 * HOUR) }]
@@ -138,8 +148,8 @@ test('the login record names its account, and the windows it fetched for that ac
     email: 'ana@example.com',
     usage: {
       limits: [
-        { kind: 'five_hour', percentUsed: 48, resetsAt: at(HOUR) },
-        { kind: 'seven_day', percentUsed: 36, resetsAt: at(50 * HOUR) }
+        { kind: 'five_hour', percentUsed: 48, resetsAt: at(HOUR), readAt: NOW },
+        { kind: 'seven_day', percentUsed: 36, resetsAt: at(50 * HOUR), readAt: NOW }
       ],
       readAt: NOW
     }

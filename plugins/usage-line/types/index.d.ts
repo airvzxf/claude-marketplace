@@ -1,5 +1,8 @@
-/** A subscription window: `five_hour` or `seven_day`, how much of it is used (0 to 100) and when it resets. */
-export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+/**
+ * A subscription window: `five_hour` or `seven_day`, how much of it is used (0 to 100), when it resets
+ * and when that was read (ms since the epoch, absent when unknown).
+ */
+export type Limit = { kind: string; percentUsed: number; resetsAt?: string; readAt?: number }
 
 /**
  * The account signed in on disk: its id, its address and, where the login record keeps one, the

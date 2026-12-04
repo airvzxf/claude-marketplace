@@ -102,34 +102,41 @@ export function accountOf (config: unknown): Account | undefined {
   const account: Account = { id: id || email, email }
   const cached = config.cachedUsageUtilization
   if (isRecord(cached) && cached.accountUuid === id && typeof cached.fetchedAtMs === 'number' && isRecord(cached.utilization)) {
-    const utilization = cached.utilization
+    const { utilization, fetchedAtMs: readAt } = cached
     const limits = WINDOWS.flatMap(kind => {
       const found = utilization[kind]
       if (!isRecord(found) || typeof found.utilization !== 'number') return []
-      return [{ kind, percentUsed: found.utilization, ...(typeof found.resets_at === 'string' ? { resetsAt: found.resets_at } : {}) }]
+      return [{ kind, percentUsed: found.utilization, ...(typeof found.resets_at === 'string' ? { resetsAt: found.resets_at } : {}), readAt }]
     })
-    if (limits.length > 0) account.usage = { limits, readAt: cached.fetchedAtMs }
+    if (limits.length > 0) account.usage = { limits, readAt }
   }
   return account
 }
 
-export const windowsOf = (rateLimits: readonly SessionRateLimit[]): Limit[] =>
+/** The windows the engine holds, dated with when it read them, if known. */
+export const windowsOf = (rateLimits: readonly SessionRateLimit[], readAt?: number): Limit[] =>
   WINDOWS.flatMap(kind => {
     const found = rateLimits.find(limit => limit.kind === kind)
-    return found ? [{ kind, percentUsed: found.percentUsed, resetsAt: found.resetsAt }] : []
+    return found ? [{ kind, percentUsed: found.percentUsed, resetsAt: found.resetsAt, ...(readAt === undefined ? {} : { readAt }) }] : []
   })
 
 const resetOf = (limit: Limit) => (limit.resetsAt === undefined ? 0 : Date.parse(limit.resetsAt) || 0)
 
-/** Of two readings of one window, the newer: a later reset is a new window, and within one window usage only grows. */
+/**
+ * Of two readings of one window, the newer: a later reset is a new window, and within one window the
+ * last read wins, since its usage can be set back to zero with the reset left where it was. Readings of
+ * the same moment, or of none known, go by the higher usage.
+ */
 function newer (a: Limit, b: Limit): Limit {
   const gap = resetOf(b) - resetOf(a)
   if (Math.abs(gap) > SAME_WINDOW_MS) return gap > 0 ? b : a
+  const age = (b.readAt ?? 0) - (a.readAt ?? 0)
+  if (age !== 0) return age > 0 ? b : a
   return b.percentUsed >= a.percentUsed ? b : a
 }
 
 /**
- * Every window from all the readings given, each at its newest. It depends on no clock or order, so
+ * Every window from all the readings given, each at its newest. It depends on no order, so
  * two sessions merging what each other stored settle on the same windows instead of taking turns, and
  * a reading that lacks a window leaves the one known before in place.
  */

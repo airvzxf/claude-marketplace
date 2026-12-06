@@ -1,9 +1,15 @@
 import { expect, test } from 'claude-code/testing'
-import { DEFAULT_LIMITS, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, titleOf } from './guard'
+import { DEFAULT_LIMITS, fillFolder, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, titleOf } from './guard'
 
 test('the folder of a working directory replaces every character but letters and digits', async () => {
   expect(projectSlug('/home/me/my_proj.v2')).toBe('-home-me-my-proj-v2')
   expect(projectSlug('C:\\Users\\me')).toBe('C--Users-me')
+})
+
+test('the skill\'s placeholder becomes the folder, quoted for single quotes', async () => {
+  expect(fillFolder("d='@HANDOFF_FOLDER@'", '/state/claude-handoffs/-work-app')).toBe("d='/state/claude-handoffs/-work-app'")
+  expect(fillFolder("d='@HANDOFF_FOLDER@'", "/home/o'neil/.local/state/claude-handoffs/x")).toBe("d='/home/o'\\''neil/.local/state/claude-handoffs/x'")
+  expect(fillFolder('no placeholder', '/x')).toBe('no placeholder')
 })
 
 test('handoffs live under XDG_STATE_HOME, else ~/.local/state', async () => {

@@ -14,16 +14,22 @@ permission:
     ~/.local/state/claude-handoffs/<slug>/<YYYYmmdd-HHMMSS>-<sid8>.md   open
     ~/.local/state/claude-handoffs/<slug>/archive/                       claimed or replaced
 
-`<slug>` is the working directory, with symbolic links resolved (`pwd -P`,
-the path the hooks see), with every character that is not a letter or digit
-replaced by `-`. A folder reached through a symbolic link therefore shares
-its handoffs with its real path. `<sid8>` is the first 8 characters of this
-session's id, `${CLAUDE_SESSION_ID}`. Set the variables with:
+`<slug>` is the session's project root, the folder the session started in,
+with symbolic links resolved and every character that is not a letter or
+digit replaced by `-`. A `cd` in the shell does not change it: the shell's
+current directory is never the slug. The plugin writes this session's folder
+into the first line below, the same folder its hooks list at the next start.
+`<sid8>` is the first 8 characters of this session's id,
+`${CLAUDE_SESSION_ID}`. Set the variables with:
 
 ```bash
-d="${XDG_STATE_HOME:-$HOME/.local/state}/claude-handoffs/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+d='@HANDOFF_FOLDER@'
+case "$d" in @*) d="${XDG_STATE_HOME:-$HOME/.local/state}/claude-handoffs/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"; echo "folder not filled in by the plugin; guessed from the shell's directory" >&2;; esac
 sid8="$(printf %.8s '${CLAUDE_SESSION_ID}')"; mkdir -p "$d/archive"; echo "$d $sid8"
 ```
+
+If it prints that the folder was not filled in, the guess is right only when
+the shell is in the folder the session started in: `cd` there first.
 
 Arguments: `$ARGUMENTS`
 

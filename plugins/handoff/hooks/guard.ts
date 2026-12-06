@@ -11,6 +11,13 @@ export const MAX_AGE_MS = 7 * 24 * 3_600_000
 /** The handoffs folder of a working directory: every character but a letter or digit becomes `-`. */
 export const projectSlug = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
 
+/** Where the handoff skill's text names this session's folder; the mod fills it in. */
+export const FOLDER_PLACEHOLDER = '@HANDOFF_FOLDER@'
+
+/** The skill's text with the session's folder in place of the placeholder, quoted for single quotes in a shell. */
+export const fillFolder = (text: string, folder: string) =>
+  text.replaceAll(FOLDER_PLACEHOLDER, folder.replaceAll("'", "'\\''"))
+
 /** The root of every project's handoffs: `$XDG_STATE_HOME/claude-handoffs`, else `~/.local/state/claude-handoffs`. */
 export const handoffRoot = (xdgStateHome: string | undefined, home: string) =>
   `${xdgStateHome || `${home.replace(/[\\/]+$/, '')}/.local/state`}/claude-handoffs`

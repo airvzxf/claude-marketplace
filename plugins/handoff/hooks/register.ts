@@ -1,13 +1,15 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
-  BOUNDARY_RULE, DEFAULT_LIMITS, type Handoff, handoffNotice, handoffRoot, type Level, type Limits, levelOf,
-  MAX_AGE_MS, modelNote, personNote, projectSlug, titleOf
+  BOUNDARY_RULE, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillFolder, type Handoff, handoffNotice, handoffRoot, type Level,
+  type Limits, levelOf, MAX_AGE_MS, modelNote, personNote, projectSlug, titleOf
 } from './guard'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
 // tells the model once per level (warning, hard limit) to plan or run a handoff, and tells the person
 // once per level when a turn ends. At a session's start it hands the model the handoff rule and,
-// after a start or a /clear, the open handoffs of the folder.
+// after a start or a /clear, the open handoffs of the folder. The folder is named after the session's
+// project root, which a `cd` in its shell does not move, and the mod writes it into the handoff
+// skill's text, so the skill writes where the next session looks.
 
 type Levels = { model: Level; person: Level }
 type Guard = {
@@ -62,11 +64,31 @@ export const register: Register = (on, options) => {
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [BOUNDARY_RULE]
     if (e.source === 'startup' || e.source === 'clear') {
-      const notice = handoffNotice(await openHandoffs($, e.cwd), previous)
+      const folder = await sessionFolder($, e.cwd)
+      const notice = folder ? handoffNotice(await openHandoffs($, folder), previous) : undefined
       if (notice) notes.push(notice)
     }
     return { ...result, additionalContext: [...(result.additionalContext ?? []), notes.join('\n\n')] }
   })
+
+  on('skill.prompt', async ($, e, next) => {
+    const result = await next(e)
+    if (!result.text.includes(FOLDER_PLACEHOLDER)) return result
+    const folder = await sessionFolder($)
+    return folder ? { text: fillFolder(result.text, folder) } : result
+  })
+}
+
+/**
+ * The handoffs folder of this session: named after its project root with links resolved (else `fallback`,
+ * a directory the hook was given); undefined without a home folder.
+ */
+async function sessionFolder ($: EngineInterface, fallback?: string): Promise<string | undefined> {
+  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
+  const root = await $.session.root().catch(() => fallback)
+  if (!home || !root) return undefined
+  const real = (await $.fs.stat(root, { resolve: true }).catch(() => undefined))?.realPath ?? root
+  return `${handoffRoot(await $.env.get('XDG_STATE_HOME'), home)}/${projectSlug(real)}`
 }
 
 /** The session's context size and its level, with the levels already told; undefined before any response. */
@@ -91,11 +113,8 @@ async function noteForModel ($: EngineInterface, guard: Guard, e: { session_id: 
   return modelNote(m.level, m.tokens, guard.limits)
 }
 
-/** The open handoffs of a working directory, at most a week old; none when the folder is missing. */
-async function openHandoffs ($: EngineInterface, cwd: string): Promise<Handoff[]> {
-  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
-  if (!home) return []
-  const folder = `${handoffRoot(await $.env.get('XDG_STATE_HOME'), home)}/${projectSlug(cwd)}`
+/** The open handoffs of a handoffs folder, at most a week old; none when the folder is missing. */
+async function openHandoffs ($: EngineInterface, folder: string): Promise<Handoff[]> {
   const entries = await $.fs.list(folder).catch(() => [])
   const now = await $.clock.now()
   const found: Handoff[] = []

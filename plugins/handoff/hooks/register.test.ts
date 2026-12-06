@@ -4,8 +4,13 @@ import { expect, mock, test } from 'claude-code/testing'
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
 
-function world (on: On, context: { tokens?: number }, logs: string[] = []) {
+function world (on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app') {
   mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state' })
+  // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
+  on('session.root', () => ({ value: root }))
+  on('fs.stat', (_, e) => ({
+    value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: e.path === '/link/app', realPath: e.path === '/link/app' ? '/work/app' : e.path }
+  }))
   on('clock.now', () => ({ value: NOW }))
   on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, ...context }, rateLimits: [] } }))
   on('ui.log', (_, e) => {
@@ -25,6 +30,7 @@ function world (on: On, context: { tokens?: number }, logs: string[] = []) {
   on('fs.read', () => ({ value: '# Ship the guard\n\n- Date: today\n' }))
   // No settings hook beneath: each classic event answers nothing of its own.
   for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
+  on('skill.prompt', (_, e) => ({ text: e.text }))
   return logs
 }
 
@@ -90,8 +96,22 @@ test('a resumed session gets nothing; a compacted one gets the rule alone', asyn
 })
 
 test('a folder with no handoffs gives the rule alone', async ($, on) => {
-  world(on, {})
+  world(on, {}, [], '/elsewhere')
   const [text] = (await $.classic.SessionStart({ source: 'startup', cwd: '/elsewhere' } as never)).additionalContext ?? []
   expect(text).toContain('Handoff rule')
   expect(text).not.toContain('Open handoffs')
+})
+
+test('the handoffs are listed from the project root, not from the shell\'s directory', async ($, on) => {
+  world(on, {})
+  const [text] = (await $.classic.SessionStart({ source: 'startup', session_id: 'cccccccc-0000', cwd: '/work/app/sub' } as never)).additionalContext ?? []
+  expect(text).toContain(`${FOLDER}/20261205-114800-aaaaaaaa.md ("Ship the guard"`)
+})
+
+test('the handoff skill gets this session\'s folder, links resolved', async ($, on) => {
+  world(on, {}, [], '/link/app')
+  const skill = { skill: 'handoff', text: "d='@HANDOFF_FOLDER@'\ncd sub", pluginName: 'handoff' } as never
+  expect((await $.skill.prompt(skill)).text).toBe(`d='${FOLDER}'\ncd sub`)
+  const other = { skill: 'commit', text: 'Write the commit.' } as never
+  expect((await $.skill.prompt(other)).text).toBe('Write the commit.')
 })

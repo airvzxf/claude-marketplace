@@ -1,0 +1,24 @@
+{
+  "name": "handoff",
+  "version": "0.1.0",
+  "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; a context guard warns the model and you as the context grows.",
+  "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
+  "homepage": "https://github.com/airvzxf/claude-marketplace",
+  "repository": "https://github.com/airvzxf/claude-marketplace",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["handoff", "context", "session", "clear", "resume", "mod"],
+  "userConfig": {
+    "warnTokens": {
+      "type": "number",
+      "title": "Context warning (tokens)",
+      "description": "Context size at which the model is told to hand off at the next task boundary, and you are told once. 0 turns the warning off.",
+      "default": 100000
+    },
+    "hardTokens": {
+      "type": "number",
+      "title": "Context hard limit (tokens)",
+      "description": "Context size at which the model is told not to start the next task and to hand off now. 0 turns it off.",
+      "default": 150000
+    }
+  }
+}

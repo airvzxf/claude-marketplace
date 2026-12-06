@@ -55,6 +55,20 @@ ln -s "$PWD/plugins/sessions/bin/claude-sessions" ~/.local/bin/claude-sessions
 /plugin install sessions --marketplace airvzxf/claude-marketplace
 ```
 
+## handoff
+
+Long sessions cost more per turn and work worse. `handoff` moves the work to a fresh session at every task boundary: the model writes a short brief (goal, status with evidence, open questions, next step, decisions, pitfalls, a command that verifies the state), you run `/clear` and type `continue`, and the new session claims the brief, checks it against the repository, asks the open questions first and carries on.
+
+- **`/handoff`** writes the brief; **`/handoff resume [file]`** picks one up. Each session has its own file, so several sessions can work in one folder: `$XDG_STATE_HOME/claude-handoffs/<folder>/` (else `~/.local/state/claude-handoffs/`), outside every repository, with the claimed ones in `archive/`.
+- **When**: at every task boundary, whatever the context size, and never between the links of a task's chain (commit, push, pull request, CI, merge, release). The rule reaches the model at each session's start, so it needs no line in your `CLAUDE.md`.
+- **Context guard**: after each tool call and prompt the mod reads the session's context size and tells the model once at the warning (default 100k tokens: hand off at the next task boundary) and once at the hard limit (default 150k: stop at a clean point and hand off now). When a turn ends past a limit you see one line in the transcript too. A subagent's context is not counted. Set both limits in `/config` (`0` turns one off).
+- **Resume after `/clear`**: the next session is told about the brief the previous session of the same terminal left, and about the other open ones in the folder.
+- **Language**: the brief keeps the section headings in English and writes the rest in your language.
+
+```
+/plugin install handoff --marketplace airvzxf/claude-marketplace
+```
+
 ## Command-line tools
 
 Standalone commands in `tools/`, not plugins: link them into your `PATH` from a clone (`ln -s "$PWD/tools/<tool>/<tool>" ~/.local/bin/`), or take a release archive (`<tool>-vX.Y.Z`) from the [releases](https://github.com/airvzxf/claude-marketplace/releases).

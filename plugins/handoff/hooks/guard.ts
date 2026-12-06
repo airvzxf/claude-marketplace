@@ -1,0 +1,91 @@
+// What the context guard decides, kept apart from the engine so it can be tested alone.
+
+export type Level = 0 | 1 | 2
+export type Limits = { warn: number; hard: number }
+export type Handoff = { path: string; title: string; ageMs: number }
+
+export const DEFAULT_LIMITS: Limits = { warn: 100_000, hard: 150_000 }
+/** Handoffs older than this are not announced. */
+export const MAX_AGE_MS = 7 * 24 * 3_600_000
+
+/** The handoffs folder of a working directory: every character but a letter or digit becomes `-`. */
+export const projectSlug = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
+
+/** The root of every project's handoffs: `$XDG_STATE_HOME/claude-handoffs`, else `~/.local/state/claude-handoffs`. */
+export const handoffRoot = (xdgStateHome: string | undefined, home: string) =>
+  `${xdgStateHome || `${home.replace(/[\\/]+$/, '')}/.local/state`}/claude-handoffs`
+
+/** 0 below the warning, 1 from the warning, 2 from the hard limit; a limit of 0 or less is off. */
+export function levelOf (tokens: number, limits: Limits): Level {
+  if (limits.hard > 0 && tokens >= limits.hard) return 2
+  if (limits.warn > 0 && tokens >= limits.warn) return 1
+  return 0
+}
+
+const k = (tokens: number) => Math.floor(tokens / 1000)
+
+/** The note handed to the model the first time the context reaches a level. */
+export function modelNote (level: Level, tokens: number, limits: Limits): string {
+  if (level === 2) {
+    return `[context-guard] The main context is ~${k(tokens)}k tokens, past the ${k(limits.hard)}k hard limit. ` +
+      'Do not start the next task. If the task in progress needs only a few more steps, finish and validate it; ' +
+      'otherwise stop at a clean point. Then run the handoff skill without asking, and tell the user to run /clear ' +
+      "and type 'continue'. An explicit user instruction to stay in this session overrides this note."
+  }
+  return `[context-guard] The main context is ~${k(tokens)}k tokens (warning at ${k(limits.warn)}k). ` +
+    'Keep going, but at the next task boundary (the current task finished and validated) run the handoff skill ' +
+    'instead of starting the next task. Delegate heavy reading to subagents that return short summaries.'
+}
+
+/** The line shown to the person the first time a turn ends at a level. */
+export function personNote (level: Level, tokens: number, limits: Limits): string {
+  return level === 2
+    ? `Context ~${k(tokens)}k tokens (hard limit ${k(limits.hard)}k). Run /handoff, then /clear and type: continue.`
+    : `Context ~${k(tokens)}k tokens (warning at ${k(limits.warn)}k). Plan a /handoff at the end of the current task.`
+}
+
+/** The rule every session gets, so the plugin works without a line in CLAUDE.md. */
+export const BOUNDARY_RULE =
+  'Handoff rule (handoff plugin): at every task boundary, whatever the context size, run the handoff skill ' +
+  'instead of starting the next task or asking the user what to do next; put that question in the handoff. ' +
+  'A task boundary is when the task is finished and validated. A task includes its routine follow-up chain ' +
+  '(commit, push, pull request, CI, merge, pull, tag or release and its CI): never hand off between its links. ' +
+  'Then tell the user to run /clear and type "continue".'
+
+/** The first `# ` heading of a handoff, its title. */
+export function titleOf (text: string): string {
+  for (const line of text.split('\n')) {
+    if (line.startsWith('# ')) return line.slice(2).trim()
+  }
+  return '(no title)'
+}
+
+/**
+ * The notice about the open handoffs of this folder, newest first, pointing at the one the previous
+ * session of this Claude Code process left when there is one; undefined when there are none.
+ */
+export function handoffNotice (found: readonly Handoff[], previousSessionId: string | undefined): string | undefined {
+  if (!found.length) return undefined
+  const sorted = [...found].sort((a, b) => a.ageMs - b.ageMs)
+  const mine = previousSessionId
+    ? sorted.find(h => h.path.endsWith(`-${previousSessionId.slice(0, 8)}.md`))
+    : undefined
+  const lines: string[] = []
+  if (mine) {
+    lines.push(
+      `The previous session in this terminal left a handoff: ${mine.path} ("${mine.title}", ` +
+      `${Math.floor(mine.ageMs / 60_000)} min ago). If the user asks to continue or resume, run the handoff ` +
+      `skill with the arguments \`resume ${mine.path}\`.`)
+  }
+  const others = sorted.filter(h => h !== mine)
+  if (others.length) {
+    lines.push('Open handoffs from other sessions in this directory (resume one only if the user picks it, ' +
+      'or if the user asks to continue and it is the only handoff listed here):')
+    for (const h of others.slice(0, 5)) {
+      lines.push(`- ${h.path} ("${h.title}", ${Math.floor(h.ageMs / 3_600_000)} h ago)`)
+    }
+  }
+  lines.push('Do not read any handoff unless the user asks to continue. When resuming one, ask its open ' +
+    'questions before doing any work, and talk to the user in the language the handoff is written in.')
+  return lines.join('\n')
+}

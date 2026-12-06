@@ -1,0 +1,191 @@
+---
+name: handoff
+description: Write a session handoff so the work can continue after /clear or in a new session, or resume from one. Use at every task boundary whatever the context size (a task, with its commit/push/PR/CI/merge/release chain, is finished and the next step is another task or asking the user what to do next), when the user types /handoff, says the context is large, says they will switch session or account, or when a [context-guard] note asks for it. Use `/handoff resume` (or when the user asks to continue previous work and a handoff exists) to pick the work up again.
+argument-hint: "[resume [file] | note for the next session]"
+---
+
+# Session handoff
+
+Many sessions may run in the same directory at once, so every session has
+its own handoff file. Handoffs live outside every repository, so they never
+get committed, and outside `~/.claude/`, where every write asks for
+permission:
+
+    ~/.local/state/claude-handoffs/<slug>/<YYYYmmdd-HHMMSS>-<sid8>.md   open
+    ~/.local/state/claude-handoffs/<slug>/archive/                       claimed or replaced
+
+`<slug>` is the working directory with every character that is not a letter
+or digit replaced by `-`. `<sid8>` is the first 8 characters of this
+session's id, `${CLAUDE_SESSION_ID}`. Set the variables with:
+
+```bash
+d="${XDG_STATE_HOME:-$HOME/.local/state}/claude-handoffs/$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
+sid8="$(printf %.8s '${CLAUDE_SESSION_ID}')"; mkdir -p "$d/archive"; echo "$d $sid8"
+```
+
+Arguments: `$ARGUMENTS`
+
+## Language
+
+Write the handoff, and every message to the user in both modes, in the
+language the user writes in, the text under the
+section headings of the template below; keep the headings themselves as
+written, so every session finds them. Keep in their original form only what must
+stay literal: commands, paths, code, identifiers, quoted output, and text
+the repository rules want in English (commits, PRs). The next session
+copies the language of the handoff, so an English handoff makes it drift
+to English.
+
+## When to write one
+
+At every task boundary, whatever the context size: the task is finished and
+validated, and the next thing would be another task or asking the user what
+to do next. Write the handoff instead, with that question under "Open
+questions". Do not wait for the [context-guard] warning.
+
+A task includes its follow-up chain (commit, push, PR, CI, merge, `git pull`,
+tag/release and its CI): never hand off between its links. Only the hard
+limit may cut a chain, at a clean link (CI finished, not running).
+
+Write it even when nothing is pending: the next session starts from its
+summary, so the user can begin something new with the context of this one.
+
+## Mode 1: `resume [file]`
+
+When the first argument is `resume`, or the user asks to continue previous
+work:
+
+1. Pick the handoff:
+   - the file given after `resume`, or the one a SessionStart note says the
+     previous session in this terminal left;
+   - otherwise, if `ls "$d"/*.md` lists exactly one file, that one;
+   - otherwise list them (file, `# ` title, age) and ask the user which one.
+     If there is none, say so and stop.
+2. Claim it, so no other session takes the same work:
+   `mv "<file>" "$d/archive/$(basename "<file>" .md).claimed-$sid8.md"`.
+   If `mv` fails, another session already claimed it: tell the user and
+   stop. Read the claimed copy.
+3. Check that reality still matches it before trusting it: run
+   `git status --short`, `git log --oneline -5` and the "Verify" command
+   from the handoff. Report any mismatch (unexpected commits, dirty files,
+   a failing check) before doing anything else.
+4. Say in two or three lines where the work stands and what the next step
+   is.
+5. Open questions come before any work. If "Open questions" lists
+   anything other than `None`:
+   - Ask every question with options through the AskUserQuestion tool, in
+     the same order and with the same options (recommended one first),
+     up to 4 per call; make more calls if there are more. If that tool is
+     not available, write them as a numbered list with lettered options.
+   - Write the `discussion` items as plain text in the same message, just
+     before the first tool call, so the user sees every open item at once,
+     before any work starts.
+   - After the answers, do only the work they unblock. The next step, or a
+     task marked `blocked: Qn`, waits until Qn is answered. Never pick an
+     answer for the user, and never assume a default because they did not
+     answer.
+   - End the turn with "Waiting for your answer:" (in the user's language) listing every item
+     still open, `discussion` ones included.
+   - Append each answer to the claimed copy, under the question, as
+     `→ Answer: ...`, so a later handoff keeps it.
+   An older handoff without this section may still hide questions in
+   "Status" (`ask user`, `user decides`) or in the next step ("ask the
+   user", "offer"): treat those as open questions too.
+6. Then do the next step, with its whole follow-up chain (commit, push,
+   PR, CI, merge, release) when it has one, in this session. Do not
+   re-read files the handoff says are understood unless the next step
+   needs them. When it is done, write a new handoff (see "When to write
+   one") instead of asking the user what is next.
+
+## Mode 2: write a handoff (default)
+
+### Step 1: reach a clean point
+
+- Do not start anything new. Finish or back out the step in progress.
+- Run the project's real checks for what was done (tests, build, lint, or
+  the command that proves the feature works) and keep their exact result.
+  Never write "done" or "passing" for something you did not run in this
+  session; write "not verified" instead.
+- If the user's rules say to commit at task boundaries, commit now.
+- Collect the open questions: everything you asked the user in this
+  conversation that they have not answered yet, every decision that is
+  theirs to make, and every point left to discuss. Do not ask them now:
+  an answer given after the handoff is written is lost at `/clear`. The
+  only exception is a decision needed to reach a clean point: ask it with
+  AskUserQuestion before writing the file, and record the answer under
+  "Decisions and constraints".
+
+### Step 2: write the file
+
+Move any open handoff of this session (`"$d"/*-$sid8.md`) to `archive/`.
+Then write `"$d/$(date +%Y%m%d-%H%M%S)-$sid8.md"` with exactly these
+sections. Keep it under about 80 lines: it is a brief for a colleague, not
+a log. Facts the next session can get from `git log` or the code do not go
+in.
+
+```markdown
+# <goal in one line>
+
+- Date: <YYYY-mm-dd HH:MM>  Directory: <cwd>  Branch: <branch> @ <short sha>
+- Original request: <the user's request, in their words; shortened only if long>
+
+## Status
+| # | Task | Status | Evidence |
+|---|------|--------|----------|
+| 1 | ... | done / in progress / pending / blocked: Q1 | `command` → result, or commit sha |
+
+## Open questions
+- **Q1** (blocks: task 3 / next step / nothing): <the question, as it will be asked>
+  - Context: <one line with what the user needs to know to decide>
+  - Options: A) <recommended> (recommended) · B) <...> · C) <...>
+- **Q2** (discussion): <topic to talk over, with no closed options>
+
+## Next step
+<the one next task, concrete enough to start without asking, with its whole chain if it has one ("... → commit → PR → CI → merge → release"); if it depends on a question: "After Q1: ..."; if all that is left is asking what is next: "After Q1">
+
+## Decisions and constraints
+- <decisions taken and why; user preferences; things ruled out>
+
+## Pitfalls
+- <traps found: flaky tests, commands that need flags, files not to touch>
+
+## Verify
+`<one command that checks the state is the one described>`
+
+## Key files
+- `path` — why it matters (only those the next step needs)
+```
+
+Rules for the content:
+
+- Every "done" row has evidence: the command and its result, or a commit.
+- Write what remains as concrete tasks, not "continue the work".
+- Every question for the user goes under "Open questions", never only
+  in "Status" or "Next step"; those only point to it
+  (`blocked: Q1`, "After Q1: ..."). Give each question with a clear choice
+  2 to 4 options, the recommended one first; mark open-ended topics
+  `discussion`. One decision per question: split a sub-question into its
+  own Qn, or it gets lost in the question dialog. With no questions, write
+  `None`.
+- Write down what the next step needs from what you read (facts, numbers,
+  conclusions), so the next session does not read it again.
+- Never put secrets, tokens or e-mail addresses in the file.
+- Do not copy rules that already reach every session (CLAUDE.md, memory,
+  skills, such as commit signatures or CI rules): the next session gets
+  them anyway. Only write decisions and preferences from this conversation.
+- Results already given to the user are "done", not "pending".
+- A handoff written at a task boundary with no known next task still has
+  a "Open questions" entry: "What is next?" with the options you would
+  have offered (recommended first), or `discussion` if there are none.
+- If `$ARGUMENTS` holds a note (anything other than `resume`), add it under
+  "Next step".
+
+### Step 3: tell the user
+
+Answer in at most five lines, without asking any question: the file path,
+the state in one line, how many open questions there are ("2 questions are
+open; I will ask them when we resume.", or none), and:
+
+> Run `/clear` and type **continue** (or `/handoff resume`), in the user's language.
+
+Do not paste the handoff into the chat.

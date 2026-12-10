@@ -237,3 +237,118 @@ test('usage set back mid-window shows with the next response, and a failed reque
   await request()
   expect(stored.limits).toEqual([{ kind: 'seven_day', percentUsed: 3, resetsAt: RESET_WEEK, readAt: NOW + 3000 }])
 })
+
+test('a loop the host ended comes back at the next drawing, and a request follows the login on its own', async ($, on) => {
+  // A clock of the test's own: while the machine sleeps the host refuses each period that comes due,
+  // and a refused period ends the interval.
+  let now = NOW
+  let isAsleep = false
+  let waits: { due: number, end: (isRefused: boolean) => void }[] = []
+  on('clock.now', () => ({ value: now }))
+  on('clock.every', (_, e) => new Promise((resolve, reject) => {
+    waits.push({ due: now + e.ms, end: isRefused => (isRefused ? reject(new Error('the host refused the period')) : resolve({ value: undefined })) })
+  }))
+  const settle = async () => {
+    for (let i = 0; i < 200; i++) await Promise.resolve()
+  }
+  const clock = {
+    settle,
+    advance: async (ms: number) => {
+      const end = now + ms
+      for (;;) {
+        const due = waits.filter(w => w.due <= end).sort((a, b) => a.due - b.due)[0]
+        if (due === undefined) break
+        waits = waits.filter(w => w !== due)
+        now = due.due
+        due.end(isAsleep)
+        await settle()
+      }
+      now = end
+      await settle()
+    }
+  }
+  mock.store(on)
+  mock.env(on, { HOME: '/home/someone' })
+  const ana = { oauthAccount: { accountUuid: 'a-1', emailAddress: 'ana@example.com' } }
+  const bob = { oauthAccount: { accountUuid: 'b-2', emailAddress: 'bob@example.org' } }
+  let config: unknown = ana
+  let mtimeMs = 1
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs, isLink: false } }))
+  on('fs.read', () => ({ value: JSON.stringify(config) }))
+  let rateLimits = [{ kind: 'five_hour', percentUsed: 40, resetsAt: RESET_5H }]
+  on('settings.read', () => ({ value: {} }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.step', async function * (_, e) {
+    rateLimits = [{ kind: 'five_hour', percentUsed: 15, resetsAt: RESET_5H }]
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const text = async () => {
+    const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+    const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text).join('')
+    await ui.unmount()
+    return texts
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await text()).toBe('ana@example* | Opus 5.5 | H 40% (27m 17s)')
+
+  isAsleep = true
+  await clock.advance(10_000)
+  isAsleep = false
+  config = bob
+  mtimeMs += 1
+  await clock.advance(10_000)
+  // The drawing finds the loop stopped and starts it again: the next beat reads the login on disk.
+  await text()
+  await clock.advance(2000)
+  expect(await text()).toBe('bob@example* | Opus 5.5')
+
+  // Stopped again, a request under ana still brings her account back, and its own windows.
+  isAsleep = true
+  await clock.advance(10_000)
+  config = ana
+  mtimeMs += 1
+  const step = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', effort: 'medium', messageCount: 1 })
+  for await (const _ of step) { /* drained */ }
+  await step.result
+  await clock.settle()
+  expect(await text()).toMatch(/^ana@example\* \| Opus 5\.5 Medium \| H 15% \(\d+m \d+s\)/)
+})
+
+test('a usage read that fails leaves the account to follow the login', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/someone' })
+  let config: unknown = { oauthAccount: { accountUuid: 'a-1', emailAddress: 'ana@example.com' } }
+  let mtimeMs = 1
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs, isLink: false } }))
+  on('fs.read', () => ({ value: JSON.stringify(config) }))
+  on('settings.read', () => ({ value: {} }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => {
+    throw new Error('usage unavailable')
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const text = async () => {
+    const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+    const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text).join('')
+    await ui.unmount()
+    return texts
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  config = { oauthAccount: { accountUuid: 'b-2', emailAddress: 'bob@example.org' } }
+  mtimeMs += 1
+  await clock.advance(2000)
+  expect(await text()).toBe('bob@example* | Opus 5.5')
+})

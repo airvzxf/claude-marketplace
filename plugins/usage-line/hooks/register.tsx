@@ -11,6 +11,9 @@ const tick = atom({ plugin: 'usage-line', key: 'tick' } as const, 0) // redraws 
 
 const SYNC_MS = 2000
 const TICK_MS = 1000
+// A beat this late means the loop has stopped: the host ends an interval at a period it refuses (the
+// machine asleep, a worker that was busy or started again), and nothing else would start it again.
+const STALE_MS = 5 * TICK_MS
 // The terminal footer's row: two columns of padding at each end, the mode label at the left
 // (`⏵⏵ accept edits on ·`, the longest but bypass's) and the hint after it, two columns at least
 // between that and what is drawn here.
@@ -47,6 +50,12 @@ let lastText = ''
 let hintWidth = 0
 let isBelow = false
 let timers: { cancel: () => void }[] = []
+// Whether a person is at the prompt (the loop runs for them alone), the loop's last beat, and when the
+// line's figures were last read; one read at a time, so a slow one never piles up behind the next.
+let isInteractive = false
+let beatAt: number | undefined
+let syncedAt: number | undefined
+let isSyncing = false
 // How the line names the account: `full`, `short` or `none` (the `account` option).
 let accountForm = 'short'
 // The login record, the account it held at its last change, and that change's time: the record is read
@@ -159,9 +168,9 @@ async function effortInSettings ($: EngineInterface, model: string) {
   return typeof effort === 'string' || typeof effort === 'number' ? effortName(effort) : ''
 }
 
-async function sync ($: EngineInterface) {
-  const [model, usage] = await Promise.all([$.session.model(), $.session.usage()])
-  const context = contextOf(usage.context)
+/** The model, and the effort the settings give it. */
+async function head ($: EngineInterface) {
+  const model = await $.session.model()
   const effort = await effortInSettings($, model).catch(() => settingEffort ?? '')
   const patch: Partial<Line> = { model: modelName(model) }
   if (effort !== settingEffort) {
@@ -172,18 +181,61 @@ async function sync ($: EngineInterface) {
     if (effort) patch.effort = effort
     else if (first && !current.effort) patch.effort = effortName(await $.env.get('CLAUDE_EFFORT').catch(() => undefined))
   }
-  await show($, context ? { ...patch, context } : patch)
-  await follow($)
+  await show($, patch)
+}
+
+/** The context, and the windows the engine holds while they surely belong to one account. */
+async function measure ($: EngineInterface) {
+  const usage = await $.session.usage()
+  const context = contextOf(usage.context)
+  if (context) await show($, { context })
   const owner = readingOwner()
   if (owner !== undefined) await remember($, owner, windowsOf(usage.rateLimits, readingAt))
 }
 
+/**
+ * Brings the whole line up to date. Each part is read on its own: one that fails (the usage not
+ * ready yet) never keeps the account from following the login, nor the others from their own reads.
+ */
+async function sync ($: EngineInterface) {
+  if (isSyncing) return
+  isSyncing = true
+  try {
+    syncedAt = await $.clock.now()
+    await follow($).catch(() => {})
+    await head($).catch(() => {})
+    await measure($).catch(() => {})
+  } finally {
+    isSyncing = false
+  }
+}
+
 /** Redraws when the countdown's text changes: every second when it shows seconds, every minute when minutes. */
-async function countdown ($: EngineInterface) {
-  const text = textOf(viewOf(current, await $.clock.now()))
+async function countdown ($: EngineInterface, now: number) {
+  const text = textOf(viewOf(current, now))
   if (text === lastText) return
   lastText = text
   await update($, tick, n => n + 1)
+}
+
+/** One beat of the loop: the countdown each second, the line's figures every two. */
+async function beat ($: EngineInterface) {
+  const now = await $.clock.now()
+  beatAt = now
+  await countdown($, now).catch(() => {})
+  if (syncedAt === undefined || now - syncedAt >= SYNC_MS) await sync($)
+}
+
+/** Starts the loop, in place of any before it. */
+function arm ($: EngineInterface, now: number) {
+  timers.forEach(t => t.cancel())
+  beatAt = now
+  timers = [$.clock.every(TICK_MS, () => void beat($).catch(() => {}))]
+}
+
+/** Starts the loop again where its beats stopped, as any drawing or request finds it. */
+function revive ($: EngineInterface, now: number) {
+  if (isInteractive && beatAt !== undefined && now - beatAt > STALE_MS) arm($, now)
 }
 
 /** Tells the band above the prompt whether the footer took the line, so it is drawn in one place only. */
@@ -238,20 +290,22 @@ export const register: Register = (on, options) => {
   isBelow = false
   timers.forEach(t => t.cancel())
   timers = []
+  isInteractive = false
+  beatAt = undefined
+  syncedAt = undefined
+  isSyncing = false
 
   on('session.start', async ($, e, next) => {
     timers.forEach(t => t.cancel())
-    await sync($)
-    if (e.isInteractive) {
-      timers = [
-        $.clock.every(SYNC_MS, () => void sync($).catch(() => {})), // a failed read keeps the line on screen
-        $.clock.every(TICK_MS, () => void countdown($).catch(() => {}))
-      ]
-    }
+    timers = []
+    await sync($).catch(() => {}) // a failed read keeps the line on screen, and the loop still starts
+    isInteractive = e.isInteractive
+    if (isInteractive) arm($, await $.clock.now())
     return next(e)
   })
 
   on('session.end', ($, e, next) => {
+    isInteractive = false
     timers.forEach(t => t.cancel())
     timers = []
     return next(e)
@@ -278,7 +332,10 @@ export const register: Register = (on, options) => {
     const at = readingAt
     void (async () => {
       const [usage, now] = await Promise.all([$.session.usage(), $.clock.now()])
+      // The login on disk first, as the loop would: a response never waits for the loop to name its account.
+      await follow($).catch(() => {})
       await remember($, id, windowsOf(usage.rateLimits, at), now)
+      revive($, now)
     })().catch(() => {})
     return result
   })
@@ -292,6 +349,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.measure', async ($, e, next) => {
+    revive($, await $.clock.now())
     const context = contextOf(e.context)
     if (context) await show($, { context })
     const owner = readingOwner()
@@ -303,6 +361,7 @@ export const register: Register = (on, options) => {
   // (the engine's mode labels, another plugin's switch) stays after it.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     const [data, , now, beneath] = await Promise.all([read($, line), read($, tick), $.clock.now(), next(e)])
+    revive($, now)
     const view = viewOf(data, now)
     if (isEmpty(view)) {
       place($, false)
@@ -328,6 +387,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || isBelow) return next(e)
     const [data, , now, beneath] = await Promise.all([read($, line), read($, tick), $.clock.now(), next(e)])
+    revive($, now)
     const view = viewOf(data, now)
     if (isEmpty(view)) return beneath
 

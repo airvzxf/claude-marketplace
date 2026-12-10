@@ -22,6 +22,8 @@ someone.lo*@example* | Opus 5.5 Xhigh | C 3% (29k/1m) | H 92% (3h 7m) | W 66% (5
 
 Each account keeps its own windows: a response counts toward the account it was sent under, and sessions share what they read for each account. Right after a change of login, the line shows what was last read for that account (or what its login record kept) until its first response.
 
+Every open session redraws its line from what they share, every two seconds. When that timer stops (Claude Code ends a timer when the machine sleeps or its plugin worker restarts), the next redraw of the prompt or the next response starts it again, and each response names the login on disk at once. A failed read of one figure never stops the others.
+
 The numbers are white: the age, and each percentage until it turns yellow from 50%, orange from 75% and red from 90%. The account, `H`, `W` and `ago`, what belongs to the account and is shared across sessions, are a dim rose, so they read as one group. The separators, the effort, `C` and the details in parentheses stay in a light gray so the numbers stand out.
 
 ```

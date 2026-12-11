@@ -103,7 +103,10 @@ jobs:
           exit 1
 
   # The allow-list is read from main, not from the tagged tree, so removing a
-  # key on main revokes it for every later release.
+  # key on main revokes it for every later release. An SSH-signed tag is
+  # checked against .github/trusted-signers; a PGP-signed one against the keys
+  # in .github/trusted-signers.asc, imported into the runner's empty keyring
+  # only for such a tag.
   verify-tag-signature:
     name: 'Verify · tag is signed by a trusted signer'
     runs-on: ubuntu-latest
@@ -116,7 +119,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify the tag against .github/trusted-signers on main
+      - name: Verify the tag against the trusted signers on main
         env:
           TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
@@ -128,12 +131,17 @@ jobs:
             || { echo "ERROR: empty .github/trusted-signers on origin/main"; exit 1; }
           git config gpg.format ssh
           git config gpg.ssh.allowedsignersfile "$RUNNER_TEMP/trusted/allowed_signers"
+          if [[ "$(git cat-file tag "$TAG")" == *'-----BEGIN PGP SIGNATURE-----'* ]]; then
+            git show "origin/main:.github/trusted-signers.asc" > "$RUNNER_TEMP/trusted/allowed_signers.asc" \
+              || { echo "ERROR: ${TAG} is PGP-signed and .github/trusted-signers.asc is missing on origin/main" >&2; exit 1; }
+            gpg --batch --import "$RUNNER_TEMP/trusted/allowed_signers.asc"
+          fi
           if git verify-tag "$TAG"; then
-            echo "✓ ${TAG} is signed by a key in .github/trusted-signers"
+            echo "✓ ${TAG} is signed by a trusted signer"
             exit 0
           fi
           {
-            echo "ERROR: ${TAG} is unsigned or signed by a key not in .github/trusted-signers."
+            echo "ERROR: ${TAG} is unsigned or signed by a key in neither .github/trusted-signers nor .github/trusted-signers.asc."
             git cat-file tag "$TAG" | grep -E '^(tagger|-----BEGIN)' || true
           } >&2
           exit 1

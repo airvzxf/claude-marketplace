@@ -25,31 +25,53 @@ export const PROJECT_OFF_MARKER = '.claude/second-opinion.off'
 // Each part of a shell command line, split on the operators that join commands.
 const parts = (command: string) => command.split(/&&|\|\||[;|\n&]/)
 
+// Every pattern below is anchored and has no nested or overlapping repetition, so it runs in linear time on any
+// command line: these run on each shell command the model sends.
+const ASSIGNMENT = /^[A-Za-z_]\w*=\S*\s+/
+const LAUNCHER = /^(?:(?:bash|sh|exec|command|time)\s+|timeout\s+\S+\s+)/
+
+/** A part of a command line from its command word on: the variable assignments and launchers before it dropped. */
+function commandOf (part: string): string {
+  let rest = part.trimStart()
+  for (let m = ASSIGNMENT.exec(rest) ?? LAUNCHER.exec(rest); m; m = ASSIGNMENT.exec(rest) ?? LAUNCHER.exec(rest)) {
+    rest = rest.slice(m[0].length)
+  }
+  return rest
+}
+
+/** `git push`, after any global options of git (`-C <path>` and `-c <name=value>` take a value). */
+function isGitPush (command: string): boolean {
+  const words = command.split(/\s+/)
+  if (words[0] !== 'git') return false
+  let i = 1
+  for (let word = words[i]; word?.startsWith('-'); word = words[i]) i += word === '-C' || word === '-c' ? 2 : 1
+  return words[i] === 'push'
+}
+
 const IRREVERSIBLE: readonly RegExp[] = [
-  /^\s*(?:\S+=\S*\s+)*git\b(?:\s+-[Cc]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+push\b/,
-  /^\s*gh\s+pr\s+(?:create|merge|comment|review|ready|close)\b/,
-  /^\s*gh\s+issue\s+(?:create|comment|close)\b/,
-  /^\s*gh\s+release\s+(?:create|upload|edit|delete)\b/,
-  /^\s*gh\s+repo\s+(?:create|edit|archive|unarchive|delete|rename)\b/,
-  /^\s*(?:cargo|npm|pnpm|yarn)\s+publish\b/,
-  /^\s*(?:docker|podman)\s+push\b/
+  /^gh\s+pr\s+(?:create|merge|comment|review|ready|close)\b/,
+  /^gh\s+issue\s+(?:create|comment|close)\b/,
+  /^gh\s+release\s+(?:create|upload|edit|delete)\b/,
+  /^gh\s+repo\s+(?:create|edit|archive|unarchive|delete|rename)\b/,
+  /^(?:cargo|npm|pnpm|yarn)\s+publish\b/,
+  /^(?:docker|podman)\s+push\b/
 ]
 
 /** A shell command that sends work out where it cannot be taken back quietly: push, PR, release, publish. */
-export const isIrreversibleCommand = (command: string) =>
-  parts(command).some(part => IRREVERSIBLE.some(re => re.test(part)))
+export const isIrreversibleCommand = (command: string) => parts(command).some(part => {
+  const rest = commandOf(part)
+  return isGitPush(rest) || IRREVERSIBLE.some(re => re.test(rest))
+})
 
 /** An MCP tool that publishes, sends or merges something. */
 export const isIrreversibleMcpTool = (tool: string) =>
   /^mcp__.+__(?:publish|send|post|merge|create_pull_request|comment|reply)/i.test(tool)
 
-// A part of a command line whose command is the script itself: after variable assignments and launchers
-// (bash, sh, exec, time, timeout N), the path of ask.sh, quoted or bare, as the command word.
-const RUNS_ASK =
-  /^\s*(?:\S+=\S*\s+)*(?:(?:bash|sh|exec|command|time|timeout\s+\S+)\s+)*(?:'[^']*|"[^"]*|[^\s'"]*)second-opinion\/ask\.sh['"]?(?:\s|$)/
+// The command word is the path of ask.sh, quoted or bare.
+const ASK_PATH = /^(?:'[^']*|"[^"]*|[^\s'"]*)second-opinion\/ask\.sh['"]?(?:\s|$)/
 
 /** A shell command that runs this mod's ask.sh; reading it (cat, sed, grep, shellcheck) does not count. */
-export const isAskCommand = (command: string) => parts(command).some(part => RUNS_ASK.test(part))
+export const isAskCommand = (command: string) => parts(command).some(part => ASK_PATH.test(commandOf(part)))
 
 /** A tool call that writes or moves a handoff: the handoff skill keeps them under a `claude-handoffs` folder. */
 export function isHandoffStep (tool: string, input: Record<string, unknown>): boolean {

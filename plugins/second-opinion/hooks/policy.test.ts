@@ -8,15 +8,27 @@ test('irreversible shell steps are recognised wherever they sit in a command lin
     'git push', 'git push -u origin feat/x', 'git -C /repo push origin main', 'git fetch && git push',
     'git tag -s v1.2.3 -m "v1.2.3" && git push origin v1.2.3', 'gh pr create --title x --body y',
     'gh pr merge 12 --squash', 'gh release create v1.0.0', 'gh repo archive owner/repo --yes',
-    'cargo publish', 'npm publish', 'podman push img', 'cd /repo; gh issue comment 3 --body ok'
+    'cargo publish', 'npm publish', 'podman push img', 'cd /repo; gh issue comment 3 --body ok',
+    'GIT_SSH_COMMAND=ssh git push', 'git -c push.default=current --no-pager push', 'timeout 60 git push'
   ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, true])
 })
 
 test('ordinary commands pass', async () => {
   for (const command of [
     'git status', 'git log --oneline -5', 'gh pr view 12', 'gh pr checks 12 --watch', 'gh run watch 1',
-    'echo "git push later"', 'grep -n push README.md', 'git commit -m "push the guard"', 'cargo build'
+    'echo "git push later"', 'grep -n push README.md', 'git commit -m "push the guard"', 'cargo build',
+    'git -C push status', 'gitk push', 'git pushx'
   ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, false])
+})
+
+test('long, crafted command lines are matched in linear time', async () => {
+  const start = Date.now()
+  for (const piece of ['!== ', '-- -', ' -C --=!', 'a=b=', "timeout '", 'x ']) {
+    const command = `git ${piece.repeat(5000)}`
+    expect(isIrreversibleCommand(command)).toBe(false)
+    expect(isAskCommand(command)).toBe(false)
+  }
+  expect(Date.now() - start).toBeLessThan(2000)
 })
 
 test('MCP tools that publish, send or merge are irreversible', async () => {

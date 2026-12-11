@@ -1,6 +1,10 @@
 # Trusted tag signers, read by `.github/workflows/release.yml`
 # (`verify-tag-signature`) from origin/main through
-# `git config gpg.ssh.allowedsignersfile`.
+# `git config gpg.ssh.allowedsignersfile`. This file is for SSH-signed
+# tags; PGP-signed tags are checked against the keys in
+# `.github/trusted-signers.asc` (ed25519, fingerprint
+# C45BC7D2FF939BE4E68BE2444CC61D0BC2EBC674, expires 2028-06-23: export it
+# again when its expiry is extended).
 #
 # Format: one line per signer, `<principal> <key-type> <key-body>`.
 # Matching is by key body: every line is an unconditional grant of

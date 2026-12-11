@@ -1,0 +1,163 @@
+import type { On } from 'claude-code'
+import { type Engine, expect, mock, test } from 'claude-code/testing'
+
+const LONG = 'x'.repeat(2000)
+
+function world (on: On, env: Record<string, string> = {}, marker = false) {
+  mock.env(on, { HOME: '/home/me', ...env })
+  on('session.root', () => ({ value: '/work/app' }))
+  on('fs.stat', (_, e) => {
+    if (!marker || e.path !== '/work/app/.claude/second-opinion.off') throw new Error('ENOENT')
+    return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }
+  })
+  // No settings hook beneath: each classic event answers nothing of its own.
+  for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop'] as const) on(`classic.${event}`, () => ({}))
+  on('tool.call', () => ({ result: 'ran' }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+}
+
+const prompt = ($: Engine) => $.classic.UserPromptSubmit({ prompt: 'go' } as never)
+const stop = ($: Engine, message = LONG, active = false) =>
+  $.classic.Stop({ stop_hook_active: active, last_assistant_message: message } as never)
+const edit = ($: Engine, file_path = '/work/app/src/a.rs', agent_id?: string) =>
+  $.classic.PostToolUse({ tool_name: 'Edit', tool_input: { file_path }, tool_response: '', tool_use_id: 't', agent_id } as never)
+const ran = ($: Engine, command: string) =>
+  $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command }, tool_response: '', tool_use_id: 't' } as never)
+const bash = ($: Engine, command: string, agentId?: string) =>
+  $.tool.call({ tool: 'Bash', command, agentId } as never) as Promise<{ deny?: string; text?: string }>
+const write = ($: Engine, file_path: string) =>
+  $.tool.call({ tool: 'Write', file_path, content: 'x' } as never) as Promise<{ deny?: string }>
+const HANDOFFS = '/home/me/.local/state/claude-handoffs/-work-app'
+const ASK = "'/p/skills/second-opinion/ask.sh'"
+
+test('a substantial turn is sent back once, and the second stop goes through', async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await stop($)).block).toContain('[second-opinion] Before ending this turn')
+  expect((await stop($, LONG, true)).block).toBeUndefined()
+  // A new prompt asks again.
+  await prompt($)
+  expect((await stop($)).block).toContain('[second-opinion]')
+})
+
+test('a short turn with no project edit ends quietly; an edit makes it substantial', async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await stop($, 'Done.')).block).toBeUndefined()
+  await prompt($)
+  await edit($, '/home/me/.local/state/claude-handoffs/x/a.md')
+  expect((await stop($, 'Handoff written.')).block).toBeUndefined()
+  await prompt($)
+  await edit($, '/work/app/src/a.rs', 'subagent-1')
+  expect((await stop($, 'Done.')).block).toBeUndefined()
+  await prompt($)
+  await edit($)
+  expect((await stop($, 'Done.')).block).toContain('[second-opinion]')
+})
+
+test('a prompt in which ask.sh ran is never interrupted', async ($, on) => {
+  world(on)
+  await prompt($)
+  await ran($, "'/p/skills/second-opinion/ask.sh' /tmp/brief.md gemini-4-neon-high")
+  expect((await bash($, 'git push')).deny).toBeUndefined()
+  expect((await stop($)).block).toBeUndefined()
+})
+
+test('the first irreversible step of a prompt is denied once, then the stop is not sent back', async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await bash($, 'git status')).deny).toBeUndefined()
+  const first = await bash($, 'git push -u origin feat/x')
+  expect(first.deny).toContain('one-time gate, not a refusal by the user')
+  expect(first.deny).toContain('`git push -u origin feat/x`')
+  expect((await bash($, 'git push -u origin feat/x')).deny).toBeUndefined()
+  expect((await bash($, 'gh pr create --fill')).deny).toBeUndefined()
+  expect((await stop($)).block).toBeUndefined()
+  // A subagent's push is not gated.
+  await prompt($)
+  expect((await bash($, 'git push', 'subagent-1')).deny).toBeUndefined()
+})
+
+test('reading ask.sh does not count as asking', async ($, on) => {
+  world(on)
+  await prompt($)
+  await ran($, `cat ${ASK}`)
+  expect((await bash($, 'git push')).deny).toContain('one-time gate')
+})
+
+test('every gate and note tells the model to keep the handoff line last', async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await bash($, 'git push')).deny).toContain("a handoff's /clear line stays the last line")
+  await prompt($)
+  expect((await stop($)).block).toContain("a handoff's /clear line stays the last line")
+})
+
+test('after project edits, the first handoff step is denied once, so the opinion comes before the handoff', async ($, on) => {
+  world(on)
+  await prompt($)
+  await edit($)
+  const first = await bash($, `d='${HANDOFFS}'; mkdir -p "$d/archive"`)
+  expect(first.deny).toContain('about to write a handoff')
+  expect(first.deny).toContain('goes into the handoff')
+  expect((await bash($, `d='${HANDOFFS}'; mkdir -p "$d/archive"`)).deny).toBeUndefined()
+  expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toBeUndefined()
+  expect((await stop($, 'Run /clear and type continue.')).block).toBeUndefined()
+  // Written with the Write tool, it is gated too.
+  await prompt($)
+  await edit($)
+  expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toContain('about to write a handoff')
+})
+
+test('a handoff is not gated without project edits, nor after the opinion', async ($, on) => {
+  world(on)
+  // Resuming a handoff at the start of a prompt.
+  await prompt($)
+  expect((await bash($, `mv ${HANDOFFS}/a.md ${HANDOFFS}/archive/a.claimed-abcd1234.md`)).deny).toBeUndefined()
+  await prompt($)
+  await edit($)
+  await ran($, `${ASK} /tmp/brief.md`)
+  expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toBeUndefined()
+  expect((await stop($)).block).toBeUndefined()
+})
+
+test('/opinion off and on switch it for the session', async ($, on) => {
+  world(on)
+  const command = (args: string) => $.command.run({ command: 'opinion', args } as never) as Promise<{ text?: string }>
+  expect((await command('')).text).toContain('Second opinion: on')
+  expect((await command('off')).text).toContain('off for this session')
+  await prompt($)
+  expect((await bash($, 'git push')).deny).toBeUndefined()
+  expect((await stop($)).block).toBeUndefined()
+  expect((await command('on')).text).toContain('Second opinion: on')
+  await prompt($)
+  expect((await stop($)).block).toContain('[second-opinion]')
+})
+
+test('SECOND_OPINION=off and the project marker turn it off', async ($, on) => {
+  world(on, { SECOND_OPINION: 'off' })
+  await prompt($)
+  expect((await stop($)).block).toBeUndefined()
+  expect((await bash($, 'git push')).deny).toBeUndefined()
+})
+
+test('the project marker turns it off', async ($, on) => {
+  world(on, {}, true)
+  await prompt($)
+  expect((await stop($)).block).toBeUndefined()
+})
+
+test('a tool named by offTools turns it off for the rest of the session', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  await $.classic.PostToolUse({ tool_name: 'mcp__vault__read', tool_input: {}, tool_response: '', tool_use_id: 't', agent_id: 'a1' } as never)
+  await prompt($)
+  expect((await stop($)).block).toBeUndefined()
+  expect((await bash($, 'git push')).deny).toBeUndefined()
+})
+
+test('the skill text gets the script path and the model from the options', { options: { model: 'gemini-4-neon-xhigh' } }, async ($, on) => {
+  world(on)
+  const { text } = await $.skill.prompt({ skill: 'second-opinion', text: "run '@SECOND_OPINION_ASK@' b.md @SECOND_OPINION_MODEL@", frontmatter: {}, source: 'plugin' } as never)
+  expect(text).toMatch(/run '.+\/skills\/second-opinion\/ask\.sh' b\.md gemini-4-neon-xhigh/)
+})

@@ -113,9 +113,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: shellcheck the shell tools
+      - name: shellcheck the shell tools and scripts
         # shellcheck ships with the runner image.
-        run: shellcheck tools/claude-account/claude-account tools/claude-usage/claude-usage .github/release-notes.sh
+        run: |
+          shellcheck tools/claude-account/claude-account tools/claude-usage/claude-usage .github/release-notes.sh \
+            plugins/second-opinion/skills/second-opinion/ask.sh
 
       - name: The Python tools compile and answer --help
         run: |

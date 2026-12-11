@@ -1,0 +1,82 @@
+import { expect, test } from 'claude-code/testing'
+import {
+  isAskCommand, isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools
+} from './policy'
+
+test('irreversible shell steps are recognised wherever they sit in a command line', async () => {
+  for (const command of [
+    'git push', 'git push -u origin feat/x', 'git -C /repo push origin main', 'git fetch && git push',
+    'git tag -s v1.2.3 -m "v1.2.3" && git push origin v1.2.3', 'gh pr create --title x --body y',
+    'gh pr merge 12 --squash', 'gh release create v1.0.0', 'gh repo archive owner/repo --yes',
+    'cargo publish', 'npm publish', 'podman push img', 'cd /repo; gh issue comment 3 --body ok',
+    'GIT_SSH_COMMAND=ssh git push', 'git -c push.default=current --no-pager push', 'timeout 60 git push'
+  ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, true])
+})
+
+test('ordinary commands pass', async () => {
+  for (const command of [
+    'git status', 'git log --oneline -5', 'gh pr view 12', 'gh pr checks 12 --watch', 'gh run watch 1',
+    'echo "git push later"', 'grep -n push README.md', 'git commit -m "push the guard"', 'cargo build',
+    'git -C push status', 'gitk push', 'git pushx'
+  ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, false])
+})
+
+test('long, crafted command lines are matched in linear time', async () => {
+  const start = Date.now()
+  for (const piece of ['!== ', '-- -', ' -C --=!', 'a=b=', "timeout '", 'x ']) {
+    const command = `git ${piece.repeat(5000)}`
+    expect(isIrreversibleCommand(command)).toBe(false)
+    expect(isAskCommand(command)).toBe(false)
+  }
+  expect(Date.now() - start).toBeLessThan(2000)
+})
+
+test('MCP tools that publish, send or merge are irreversible', async () => {
+  expect(isIrreversibleMcpTool('mcp__claude-artifacts__publish_version')).toBe(true)
+  expect(isIrreversibleMcpTool('mcp__github__merge_pull_request')).toBe(true)
+  expect(isIrreversibleMcpTool('mcp__claude-artifacts__read_artifact')).toBe(false)
+})
+
+test('ask.sh counts when it runs, wherever it sits in a command line', async () => {
+  const ask = '/home/me/.claude/plugins/cache/m/second-opinion/0.1.0/skills/second-opinion/ask.sh'
+  for (const command of [
+    `'${ask}' /tmp/b.md`, `${ask} /tmp/b.md gemini-4-neon-xhigh`, `"/home/my dir/second-opinion/ask.sh" b.md`,
+    `bash '${ask}' b.md`, `timeout 700 '${ask}' b.md`, `cd /work && '${ask}' b.md 2>&1 | tail -20`,
+    `SECOND=1 '${ask}' b.md`
+  ]) expect([command, isAskCommand(command)]).toEqual([command, true])
+})
+
+test('reading ask.sh or naming it is not asking', async () => {
+  const ask = '/home/me/.claude/plugins/cache/m/second-opinion/0.1.0/skills/second-opinion/ask.sh'
+  for (const command of [
+    `cat '${ask}'`, `sed -n 1,40p ${ask}`, `shellcheck ${ask}`, `grep -n agy "${ask}"`, `ls -l ${ask}`,
+    `echo 'run ${ask} later'`, './ask.sh brief.md', `bash -n ${ask}`, `cp ${ask} /tmp/ask.sh.bak`
+  ]) expect([command, isAskCommand(command)]).toEqual([command, false])
+})
+
+test('handoff steps are recognised by the handoff folder', async () => {
+  const d = '/home/me/.local/state/claude-handoffs/-work-app'
+  expect(isHandoffStep('Bash', { command: `d='${d}'; sid8=abcd1234; mkdir -p "$d/archive"` })).toBe(true)
+  expect(isHandoffStep('Write', { file_path: `${d}/20261211-090000-abcd1234.md` })).toBe(true)
+  expect(isHandoffStep('Edit', { file_path: `${d}/archive/a.claimed-abcd1234.md` })).toBe(true)
+  expect(isHandoffStep('Read', { file_path: `${d}/20261211-090000-abcd1234.md` })).toBe(false)
+  expect(isHandoffStep('Bash', { command: 'git status --short' })).toBe(false)
+  expect(isHandoffStep('Write', { file_path: '/work/app/docs/handoff.md' })).toBe(false)
+})
+
+test('only edits of project files count as work', async () => {
+  expect(isProjectEdit('Edit', { file_path: '/work/app/src/main.rs' })).toBe(true)
+  expect(isProjectEdit('NotebookEdit', { notebook_path: '/work/app/a.ipynb' })).toBe(true)
+  expect(isProjectEdit('Write', { file_path: '/home/me/.local/state/claude-handoffs/x/a.md' })).toBe(false)
+  expect(isProjectEdit('Write', { file_path: '/home/me/.claude/projects/p/memory/m.md' })).toBe(false)
+  expect(isProjectEdit('Write', { file_path: '/tmp/claude-1000/s/1/scratchpad/brief.md' })).toBe(false)
+  expect(isProjectEdit('Read', { file_path: '/work/app/src/main.rs' })).toBe(false)
+})
+
+test('the offTools pattern matches tool names and Skill:<name>, and empty or broken matches nothing', async () => {
+  expect(matchesOffTools('^mcp__vault__', 'mcp__vault__read', {})).toBe(true)
+  expect(matchesOffTools('^Skill:private-', 'Skill', { skill: 'private-notes' })).toBe(true)
+  expect(matchesOffTools('^Skill:private-', 'Skill', { skill: 'second-opinion' })).toBe(false)
+  expect(matchesOffTools('', 'mcp__vault__read', {})).toBe(false)
+  expect(matchesOffTools('(', 'mcp__vault__read', {})).toBe(false)
+})

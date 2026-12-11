@@ -1,0 +1,59 @@
+---
+name: second-opinion
+description: Ask Gemini, on the owner's own subscription through the agy CLI, for a short second opinion on substantial work - code, a plan, a design, research, a decision - at most 10 one-line points on what is missing, risky, better or wrong; then verify each point and refine. Use when the second-opinion plugin asks for it (before the first irreversible step of a prompt, or at the end of a substantial turn), when the owner asks for a second opinion or another model's view, or before a big, hard-to-reverse decision. Not for trivial turns. No OpenRouter, no extra money.
+---
+
+# Second opinion from Gemini
+
+Why it exists: in the owner's experiments (moagan, 2026), what added real value
+was a frontier model from a different vendor, mostly Gemini, looking at the
+same problem. More text from the same model and heavier processes did not.
+This is the cheap form of that lesson: one call, a few minutes, about ten
+lines of output, and nothing adopted without checking it.
+
+## Steps
+
+1. Write a brief to a file in the session scratchpad. Gemini sees nothing
+   else: no files, no conversation, no chance to ask back. Put in it:
+   - the goal and what is being decided or delivered, in one or two
+     sentences;
+   - the context it needs, pasted literally: the relevant part of the spec,
+     the diff, the decision log. Never summarise it away: a summary of
+     yours can contradict the source, and Gemini then reviews your mistake;
+   - the options considered and the current leaning, with the reason;
+   - constraints, and what is already decided and not up for debate.
+   Aim for one or two pages; the script refuses more than 100 KB.
+   Never put in it secrets, credentials, `.env` content, e-mail addresses,
+   other personal data, or any work the owner keeps private. If the
+   work cannot be described without them, skip the opinion and say why.
+2. Run it, with a Bash timeout of 660000 ms:
+   `'@SECOND_OPINION_ASK@' <brief-file> @SECOND_OPINION_MODEL@`
+   For a deeper, slower pass use the `-xhigh` variant of the model.
+3. Check every point yourself before adopting it: read the code, run the
+   command or test, open the document. A point you cannot check is "not
+   verified" and is not adopted. Disagreeing is fine when you can say why.
+4. Refine the work with the points that hold (fix the code, change the plan,
+   update the recommendation). No second round: one call per prompt.
+5. Put this block at the end of your reply, in the owner's language, 3 to 5
+   lines. A line the owner must see last stays last: when the reply closes
+   with a handoff's `/clear` line, the block goes just before it. When the
+   turn writes a handoff, ask for the opinion before writing it, so what you
+   adopt goes into the handoff.
+
+       Second opinion (<model>, <seconds> s): <n> adopted, <n> discarded, <n> not verified.
+       - Adopted: <point> → <what changed>
+       - Discarded: <point> → <why, in a few words>
+       - Not verified: <point> → <what would check it>
+
+   Group several points of one kind on one line. Do not paste the brief.
+6. If it fails (quota, login, timeout), say so in one line with the error,
+   deliver your own result without the opinion, and go on: it never blocks
+   the work. Check the quota with `agy usage`. Do not fall back to
+   OpenRouter or any other paid service.
+
+Every call is logged in `${XDG_STATE_HOME:-~/.local/state}/second-opinion/log.jsonl`
+(date, folder, session id, model, effort, seconds, brief size, exit code,
+answer), with a copy of the brief under `briefs/` next to it.
+`/opinion off` turns the plugin's prompts off for this session; a project
+holding `.claude/second-opinion.off`, or `SECOND_OPINION=off` in the
+environment, turns them off there.

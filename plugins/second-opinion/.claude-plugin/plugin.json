@@ -1,0 +1,30 @@
+{
+  "name": "second-opinion",
+  "version": "0.1.0",
+  "description": "A second opinion from Gemini, on your own subscription through the agy CLI, before the first irreversible step of a prompt (push, pull request, release, publish) and at the end of a substantial turn; the model checks each point before it adopts it and shows you what it adopted, discarded and could not verify.",
+  "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
+  "homepage": "https://github.com/airvzxf/claude-marketplace",
+  "repository": "https://github.com/airvzxf/claude-marketplace",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["second-opinion", "review", "gemini", "agy", "mod"],
+  "userConfig": {
+    "model": {
+      "type": "string",
+      "title": "Gemini model",
+      "description": "The agy model asked for the opinion; the effort is in its name (gemini-4-neon-high, gemini-4-neon-xhigh).",
+      "default": "gemini-4-neon-high"
+    },
+    "minReplyChars": {
+      "type": "number",
+      "title": "Substantial reply (characters)",
+      "description": "A turn that edited no project file counts as substantial when its last reply is at least this long. 0 asks after every turn.",
+      "default": 1500
+    },
+    "offTools": {
+      "type": "string",
+      "title": "Private tools",
+      "description": "A pattern (regular expression) over tool names, or Skill:<name> for a skill: once a matching tool runs, the second opinion stays off for the rest of the session, so private work never reaches another vendor. Empty: none.",
+      "default": ""
+    }
+  }
+}

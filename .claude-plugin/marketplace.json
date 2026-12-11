@@ -23,6 +23,13 @@
       "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; a context guard warns the model and you as the context grows.",
       "version": "0.1.2",
       "category": "productivity"
+    },
+    {
+      "name": "second-opinion",
+      "source": "./plugins/second-opinion",
+      "description": "A second opinion from Gemini, on your own subscription through the agy CLI, before the first irreversible step of a prompt and at the end of a substantial turn; the model checks each point before it adopts it.",
+      "version": "0.1.0",
+      "category": "productivity"
     }
   ]
 }

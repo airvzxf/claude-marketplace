@@ -1,0 +1,91 @@
+import type { EngineInterface, Register } from 'claude-code'
+import {
+  ASK_PLACEHOLDER, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, HANDOFF_NOTE, isAskCommand,
+  isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, MODEL_PLACEHOLDER,
+  type Off, offText, PROJECT_OFF_MARKER, STOP_NOTE, type Turn
+} from './policy'
+
+// The second-opinion mod: once per prompt it tells the main session to get a second opinion from Gemini,
+// at the first irreversible step (a push, a pull request, a release, a publish), when a prompt that edited
+// project files starts writing a handoff, or, failing those, when a substantial turn ends. A prompt in which ask.sh already ran is never interrupted. The mod is off for a
+// session after /opinion off or after a tool the offTools setting names as private work, and off where SECOND_OPINION=off
+// is set or the project holds the marker file.
+
+export const register: Register = (on, options) => {
+  const model = typeof options?.model === 'string' && options.model.trim() ? options.model.trim() : DEFAULT_MODEL
+  const minReplyChars = typeof options?.minReplyChars === 'number' && Number.isFinite(options.minReplyChars)
+    ? options.minReplyChars
+    : DEFAULT_MIN_REPLY_CHARS
+  const offTools = typeof options?.offTools === 'string' ? options.offTools : ''
+  // Kept by the module: a reload starts a fresh prompt, so it may ask once more, never less.
+  let turn: Turn = freshTurn()
+  // Set for the rest of this Claude Code process, a /clear included.
+  let sessionOff: Off | undefined
+
+  on('session.start', async ($, e, next) => {
+    await $.command.register({ name: 'opinion', description: 'Second opinion: on, off or status for this session' })
+    return next(e)
+  })
+
+  on('command.run', { command: 'opinion' }, async ($, e) => {
+    const word = e.args.trim().toLowerCase()
+    if (word === 'off' && !sessionOff) sessionOff = 'session'
+    if (word === 'on' && sessionOff === 'session') sessionOff = undefined
+    return { text: offText(await offNow($, sessionOff)) }
+  })
+
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    if (!e.agent_id) turn = freshTurn()
+    return next(e)
+  })
+
+  on('classic.PostToolUse', async ($, e, next) => {
+    const input = (e.tool_input ?? {}) as Record<string, unknown>
+    if (matchesOffTools(offTools, e.tool_name, input)) sessionOff = 'private'
+    if (e.tool_name === 'Bash' && typeof input.command === 'string' && isAskCommand(input.command)) turn.asked = true
+    if (!e.agent_id && isProjectEdit(e.tool_name, input)) turn.worked = true
+    return next(e)
+  })
+
+  // The gate: the first irreversible step of a prompt without a second opinion is denied once, with the reason;
+  // so is the first step of a handoff after project edits, so the opinion comes before the handoff, not below it.
+  on('tool.call', async ($, e, next) => {
+    if (e.agentId || turn.asked || turn.told) return next(e)
+    const tool = String(e.tool)
+    const command = tool === 'Bash' ? String((e as { command?: unknown }).command ?? '') : ''
+    const what = command && isIrreversibleCommand(command)
+      ? `\`${command.length > 80 ? `${command.slice(0, 77)}...` : command}\``
+      : isIrreversibleMcpTool(tool) ? tool : undefined
+    const handoff = !what && turn.worked && isHandoffStep(tool, e as Record<string, unknown>)
+    if ((!what && !handoff) || await offNow($, sessionOff)) return next(e)
+    turn.told = true
+    return { deny: what ? gateNote(what) : HANDOFF_NOTE }
+  })
+
+  // The net: a substantial turn that ends without a second opinion is sent back once.
+  on('classic.Stop', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agent_id || result.block || e.stop_hook_active || turn.asked || turn.told) return result
+    const long = (e.last_assistant_message ?? '').length >= minReplyChars
+    if (!turn.worked && !long) return result
+    if (await offNow($, sessionOff)) return result
+    turn.told = true
+    return { ...result, block: STOP_NOTE }
+  })
+
+  on('skill.prompt', async ($, e, next) => {
+    const result = await next(e)
+    if (!result.text.includes(ASK_PLACEHOLDER) && !result.text.includes(MODEL_PLACEHOLDER)) return result
+    const ask = `${$.plugin.root}/skills/second-opinion/ask.sh`.replaceAll("'", "'\\''")
+    return { text: result.text.replaceAll(ASK_PLACEHOLDER, ask).replaceAll(MODEL_PLACEHOLDER, model) }
+  })
+}
+
+/** Why the mod is off now: for this session, by the environment or by the project's marker; undefined when on. */
+async function offNow ($: EngineInterface, sessionOff: Off | undefined): Promise<Off | undefined> {
+  if (sessionOff) return sessionOff
+  if ((await $.env.get('SECOND_OPINION'))?.toLowerCase() === 'off') return 'environment'
+  const root = await $.session.root().catch(() => undefined)
+  if (root && await $.fs.stat(`${root}/${PROJECT_OFF_MARKER}`).catch(() => undefined)) return 'project'
+  return undefined
+}

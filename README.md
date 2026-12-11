@@ -71,6 +71,20 @@ Long sessions cost more per turn and work worse. `handoff` moves the work to a f
 /plugin install handoff --marketplace airvzxf/claude-marketplace
 ```
 
+## second-opinion
+
+A frontier model from another vendor looking at the same work catches things the model that did it does not. `second-opinion` asks Gemini, on your own subscription through the Antigravity CLI (`agy`), for at most 10 one-line points on what is missing, risky, better or wrong. The model checks each point (reads the code, runs the command) before it adopts it, refines the work, and ends its reply with a short block: what it adopted, discarded and could not verify. One call takes about two minutes and costs nothing beyond the subscription; there is no fallback to a paid service.
+
+- **When**: once per prompt, the mod asks the model for it at the first irreversible step (`git push`, a pull request, a release, a publish, an MCP tool that publishes, sends or merges), when a prompt that edited project files starts writing a handoff, or else when a substantial turn ends (a project file edited, or a reply of at least 1500 characters). A prompt that already asked is never interrupted, and the model skips trivial work. You can also ask for it yourself: "get a second opinion".
+- **What Gemini sees**: only the brief the model writes, from an empty folder in plan mode: no files, no conversation. The brief never carries secrets or personal data. Every call is logged in `$XDG_STATE_HOME/second-opinion/log.jsonl` (else `~/.local/state/`), with a copy of the brief.
+- **Off**: `/opinion off` for the session (`/opinion on`, `/opinion` shows the state); `SECOND_OPINION=off` in the environment; a `.claude/second-opinion.off` file in a project. The **Private tools** setting (`offTools`) names tools or skills whose work must not reach another vendor: once one runs, the mod stays off for the rest of the session.
+- **Settings** (`/config`): the model (`gemini-4-neon-high`; `gemini-4-neon-xhigh` is deeper and slower), the reply length that counts as substantial, and the private tools.
+- **Needs**: `agy` logged in, and `jq` for the log.
+
+```
+/plugin install second-opinion --marketplace airvzxf/claude-marketplace
+```
+
 ## Command-line tools
 
 Standalone commands in `tools/`, not plugins: link them into your `PATH` from a clone (`ln -s "$PWD/tools/<tool>/<tool>" ~/.local/bin/`), or take a release archive (`<tool>-vX.Y.Z`) from the [releases](https://github.com/airvzxf/claude-marketplace/releases).

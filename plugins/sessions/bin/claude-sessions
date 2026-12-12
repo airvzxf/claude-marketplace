@@ -24,7 +24,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -539,13 +539,16 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         if x["raw_status"] not in STATUS_ORDER:
             status += f" ({x['raw_status']})"
         name = x["name"] or x["session_id"][:8]
-        left = f"{mark} {C.w(code, dot + ' ' + status)} {C.w('1', name)} "
+        # The colored dot already tells the status: the word comes last,
+        # after the name and title, in the dot's color.
+        left = f"{mark} {C.w(code, dot)} {C.w('1', name)} "
+        tag = " " + C.w(code, status)
         ids = f"{x['pid']:>7} {x['session_id'][:8]}"
         right = f" {ids}  {ago(x['status_since'], now):>3}"
-        room = width - dwidth(left) - dwidth(right)
+        room = width - dwidth(left) - dwidth(tag) - dwidth(right)
         title = clip(one_line(x["title"]) or "-", max(room, 8))
-        pad = max(1, width - dwidth(left) - dwidth(title) - dwidth(right))
-        out.append(left + C.w("36", title) + " " * pad + C.w("90", right.lstrip(" ")))
+        pad = max(1, width - dwidth(left) - dwidth(title) - dwidth(tag) - dwidth(right))
+        out.append(left + C.w("36", title) + tag + " " * pad + C.w("90", right.lstrip(" ")))
 
         bits = [pretty_model(x["model"]) + (f" {x['effort']}" if x["effort"] else "")]
         if x["mode"] and x["mode"] != "default":

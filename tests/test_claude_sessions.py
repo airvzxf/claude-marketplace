@@ -113,6 +113,51 @@ class Parsing(unittest.TestCase):
         self.assertEqual(cs.clip_left("/a/b/project", 8), "…project")
 
 
+def session(**kw):
+    base = {"status": "busy", "raw_status": "busy", "waiting_for": None,
+            "current": False, "name": "MiniMax M4", "session_id": "2685810d-aaaa",
+            "pid": 4057214, "status_since": 100.0, "title": "MiniMax M4",
+            "model": "claude-opus-5-5", "effort": "xhigh", "mode": "default",
+            "account": "work", "email": None, "owner_mismatch": False,
+            "version": "2.1.346", "restart_needed": False, "entrypoint": "cli",
+            "kind": "interactive", "foreground": 0, "background": 0,
+            "agents": 0, "agents_running": 0, "pr": None, "cwd": "/tmp/p",
+            "summary": None, "last_prompt": None}
+    base.update(kw)
+    return base
+
+
+class Render(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, cs.C, "on", cs.C.on)
+
+    def first_row(self, x, color=False):
+        cs.C.on = color
+        data = {"generated": 103.0, "sessions": [x], "active_account": None,
+                "newest_installed": None, "update_available": False}
+        return cs.render(data, long=False, width=120).splitlines()[2]
+
+    def test_status_comes_after_name_and_title(self):
+        line = self.first_row(session())
+        self.assertTrue(line.startswith("  ● MiniMax M4 MiniMax M4 busy "), line)
+        self.assertTrue(line.endswith("4057214 2685810d   3s"), line)
+        self.assertLessEqual(cs.dwidth(line), 120)
+
+    def test_waiting_detail_follows_the_status(self):
+        x = session(status="waiting", raw_status="waiting", waiting_for="input needed")
+        self.assertIn("◆ MiniMax M4 MiniMax M4 waiting (input needed) ", self.first_row(x))
+
+    def test_dot_and_status_share_the_status_color(self):
+        line = self.first_row(session(), color=True)
+        self.assertIn("\033[1;32m●\033[0m \033[1mMiniMax M4\033[0m "
+                      "\033[36mMiniMax M4\033[0m \033[1;32mbusy\033[0m", line)
+
+    def test_a_long_title_is_cut_before_the_status(self):
+        line = self.first_row(session(title="x" * 200))
+        self.assertIn("x… busy ", line)
+        self.assertLessEqual(cs.dwidth(line), 120)
+
+
 class Version(unittest.TestCase):
     def test_script_version_matches_plugin_manifest(self):
         manifest = json.loads((ROOT / "plugins/sessions/.claude-plugin/plugin.json").read_text())

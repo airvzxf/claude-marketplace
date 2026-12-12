@@ -161,3 +161,22 @@ test('the skill text gets the script path and the model from the options', { opt
   const { text } = await $.skill.prompt({ skill: 'second-opinion', text: "run '@SECOND_OPINION_ASK@' b.md @SECOND_OPINION_MODEL@", frontmatter: {}, source: 'plugin' } as never)
   expect(text).toMatch(/run '.+\/skills\/second-opinion\/ask\.sh' b\.md gemini-4-neon-xhigh/)
 })
+
+test('the gates and the end of a turn name the default model when no setting names one', async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await bash($, 'git push')).deny).toContain('`<brief> gemini-4-neon-high`')
+  await prompt($)
+  expect((await stop($)).block).toContain('`<brief> gemini-4-neon-high`')
+})
+
+test('the end of a turn names the stopModel setting; the gates keep the model setting', { options: { stopModel: 'MiniMax-M4-medium  gemini-4-neon-high' } }, async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await stop($)).block).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
+  await prompt($)
+  expect((await bash($, 'git push')).deny).toContain('`<brief> gemini-4-neon-high`')
+  await prompt($)
+  await edit($)
+  expect((await write($, `${HANDOFFS}/h.md`)).deny).toContain('`<brief> gemini-4-neon-high`')
+})

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  isAskCommand, isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools
+  isAskCommand, isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf
 } from './policy'
 
 test('irreversible shell steps are recognised wherever they sit in a command line', async () => {
@@ -79,4 +79,11 @@ test('the offTools pattern matches tool names and Skill:<name>, and empty or bro
   expect(matchesOffTools('^Skill:private-', 'Skill', { skill: 'second-opinion' })).toBe(false)
   expect(matchesOffTools('', 'mcp__vault__read', {})).toBe(false)
   expect(matchesOffTools('(', 'mcp__vault__read', {})).toBe(false)
+})
+
+test('a model setting is split on spaces; unsafe names are dropped and an empty one falls back', async () => {
+  expect(modelsOf(' MiniMax-M4-medium   gemini-4-neon-high ', 'x')).toBe('MiniMax-M4-medium gemini-4-neon-high')
+  expect(modelsOf('gemini-4-neon-high $(id) a;b -x `ls`', 'x')).toBe('gemini-4-neon-high')
+  expect(modelsOf('', 'gemini-4-neon-high')).toBe('gemini-4-neon-high')
+  expect(modelsOf(42, 'gemini-4-neon-high')).toBe('gemini-4-neon-high')
 })

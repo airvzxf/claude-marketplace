@@ -1,18 +1,21 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
-  ASK_PLACEHOLDER, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, HANDOFF_NOTE, isAskCommand,
-  isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, MODEL_PLACEHOLDER,
-  type Off, offText, PROJECT_OFF_MARKER, STOP_NOTE, type Turn
+  ASK_PLACEHOLDER, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, handoffNote, isAskCommand,
+  isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf,
+  MODEL_PLACEHOLDER, type Off, offText, PROJECT_OFF_MARKER, stopNote, type Turn
 } from './policy'
 
-// The second-opinion mod: once per prompt it tells the main session to get a second opinion from Gemini,
-// at the first irreversible step (a push, a pull request, a release, a publish), when a prompt that edited
-// project files starts writing a handoff, or, failing those, when a substantial turn ends. A prompt in which ask.sh already ran is never interrupted. The mod is off for a
-// session after /opinion off or after a tool the offTools setting names as private work, and off where SECOND_OPINION=off
-// is set or the project holds the marker file.
+// The second-opinion mod: once per prompt it tells the main session to get a second opinion from another
+// vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when a prompt
+// that edited project files starts writing a handoff, or, failing those, when a substantial turn ends. The gates
+// name the `model` setting; the end of a turn names the `stopModel` setting, one model or several asked in
+// parallel, and falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
+// for a session after /opinion off or after a tool the offTools setting names as private work, and off where
+// SECOND_OPINION=off is set or the project holds the marker file.
 
 export const register: Register = (on, options) => {
-  const model = typeof options?.model === 'string' && options.model.trim() ? options.model.trim() : DEFAULT_MODEL
+  const model = modelsOf(options?.model, DEFAULT_MODEL)
+  const stopModels = modelsOf(options?.stopModel, model)
   const minReplyChars = typeof options?.minReplyChars === 'number' && Number.isFinite(options.minReplyChars)
     ? options.minReplyChars
     : DEFAULT_MIN_REPLY_CHARS
@@ -59,7 +62,7 @@ export const register: Register = (on, options) => {
     const handoff = !what && turn.worked && isHandoffStep(tool, e as Record<string, unknown>)
     if ((!what && !handoff) || await offNow($, sessionOff)) return next(e)
     turn.told = true
-    return { deny: what ? gateNote(what) : HANDOFF_NOTE }
+    return { deny: what ? gateNote(what, model) : handoffNote(model) }
   })
 
   // The net: a substantial turn that ends without a second opinion is sent back once.
@@ -70,7 +73,7 @@ export const register: Register = (on, options) => {
     if (!turn.worked && !long) return result
     if (await offNow($, sessionOff)) return result
     turn.told = true
-    return { ...result, block: STOP_NOTE }
+    return { ...result, block: stopNote(stopModels) }
   })
 
   on('skill.prompt', async ($, e, next) => {

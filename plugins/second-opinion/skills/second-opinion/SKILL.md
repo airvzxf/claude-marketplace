@@ -51,8 +51,9 @@ lines of output, and nothing adopted without checking it.
        - Not verified: <point> → <what would check it>
 
    Group several points of one kind on one line. With several models,
-   end each point with the model that raised it, or `(both)` (`(all)` with
-   three or more models, when every one raised it), so the log
+   end each point with the model or models that raised it: `(both)` when
+   both of two models raised it, `(all)` when every one of three or more
+   did, and otherwise their names, so the log
    of adopted points can be compared later, and when one of them failed,
    name it and its error in the first line. Do not paste the brief.
 6. If it fails (quota, login, timeout), say so in one line with the error,

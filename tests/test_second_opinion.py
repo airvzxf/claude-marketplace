@@ -118,6 +118,23 @@ class OneModel(AskCase):
         body = json.loads((self.fake / "body").read_text())
         self.assertEqual((body["model"], body["output_config"]["effort"]), ("MiniMax-M4", "high"))
 
+    def test_deepseek_goes_to_the_minimax_api_with_its_effort(self):
+        run = self.ask("DeepSeek-Flash-medium")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("[missing] the rollback plan", run.stdout)
+        self.assertNotIn("[risk] from", run.stdout)
+        body = json.loads((self.fake / "body").read_text())
+        self.assertEqual((body["model"], body["output_config"]), ("DeepSeek-Flash", {"effort": "medium"}))
+        args = (self.fake / "curl-args").read_text().splitlines()
+        self.assertEqual(args[-1], "https://api.minimax.io/anthropic/v1/messages")
+        self.assertEqual(self.log()[0]["effort"], "medium")
+
+    def test_deepseek_without_an_effort_asks_at_high(self):
+        self.ask("DeepSeek-Flash")
+        body = json.loads((self.fake / "body").read_text())
+        self.assertEqual((body["model"], body["output_config"]["effort"]), ("DeepSeek-Flash", "high"))
+        self.assertEqual(self.log()[0]["effort"], "high")
+
     def test_the_key_goes_on_standard_input_never_on_the_command_line(self):
         self.ask("MiniMax-M4-medium")
         self.assertNotIn(KEY, (self.fake / "curl-args").read_text())

@@ -11,13 +11,16 @@
 #     sees only the brief and cannot read or change any project file.
 #     (--disable-slash-commands would switch plan mode off; the prompt never
 #     starts with a slash anyway.)
-#   - A name starting with MiniMax- goes to the Anthropic-compatible MiniMax
+#   - A name starting with MiniMax- or DeepSeek- (the DeepSeek models MiniMax
+#     serves, such as DeepSeek-Flash) goes to the Anthropic-compatible MiniMax
 #     API, with the key from MINIMAX_API_KEY or from the mmx CLI's
 #     ~/.mmx/config.json. Its last word, when it is an effort (low, medium,
 #     high, xhigh, max), is sent as the effort: MiniMax-M4-medium asks
-#     MiniMax-M4 at medium; MiniMax-M4 alone asks at high. The key reaches curl
-#     on its standard input, never on a command line. MINIMAX_BASE_URL changes
-#     the host (an account of the mainland China region needs it).
+#     MiniMax-M4 at medium; MiniMax-M4 alone asks at high. The rest of the name
+#     is the API's model id (DeepSeek-Flash-medium asks DeepSeek-Flash). The key
+#     reaches curl on its standard input, never on a command line.
+#     MINIMAX_BASE_URL changes the host (an account of the mainland China
+#     region needs it).
 #
 # The exit code is the model's own with one model; with several, 0 when any of
 # them answered, otherwise the first one's.
@@ -57,12 +60,17 @@ Write in the language of the brief.
 --- BRIEF ---
 $(cat "$brief")"
 
-# The effort a model name asks for: its last word when that is an effort; MiniMax defaults to high.
+# Whether a model name goes to the MiniMax API: MiniMax's own models and the DeepSeek models it serves.
+on_minimax () {
+  [[ "$1" == MiniMax-* || "$1" == DeepSeek-* ]]
+}
+
+# The effort a model name asks for: its last word when that is an effort; the MiniMax API defaults to high.
 effort_of () {
   local last="${1##*-}"
   case "$last" in
     low|medium|high|xhigh|max) echo "$last" ;;
-    *) if [[ "$1" == MiniMax-* ]]; then echo high; fi ;;
+    *) if on_minimax "$1"; then echo high; fi ;;
   esac
 }
 
@@ -76,7 +84,7 @@ ask_agy () {   # MODEL DIR
 ask_minimax () {   # MODEL DIR
   local name="$1" dir="$2" effort key code message status=0
   if ! command -v curl > /dev/null || ! command -v jq > /dev/null; then
-    echo "ask.sh: MiniMax models need curl and jq"; return 3
+    echo "ask.sh: models on the MiniMax API need curl and jq"; return 3
   fi
   effort=$(effort_of "$name")
   if [[ "$name" == *-"$effort" ]]; then name="${name%-*}"; fi
@@ -129,7 +137,7 @@ for i in "${!models[@]}"; do
   (
     start=$(date +%s)
     status=0
-    if [[ "${models[$i]}" == MiniMax-* ]]; then
+    if on_minimax "${models[$i]}"; then
       ask_minimax "${models[$i]}" "$dir" > "$dir/answer" 2>&1 || status=$?
     else
       ask_agy "${models[$i]}" "$dir" > "$dir/answer" 2>&1 || status=$?

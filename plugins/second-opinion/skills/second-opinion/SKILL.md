@@ -1,6 +1,6 @@
 ---
 name: second-opinion
-description: Ask a model from another vendor, on the owner's own subscription (Gemini through the agy CLI, or MiniMax), for a short second opinion on substantial work - code, a plan, a design, research, a decision - at most 10 one-line points on what is missing, risky, better or wrong; then verify each point and refine. Use when the second-opinion plugin asks for it (before the first irreversible step of a prompt, or at the end of a substantial turn), when the owner asks for a second opinion or another model's view, or before a big, hard-to-reverse decision. Not for trivial turns. No OpenRouter, no extra money.
+description: Ask a model from another vendor, on the owner's own subscription (Gemini through the agy CLI, or MiniMax and the DeepSeek models it serves), for a short second opinion on substantial work - code, a plan, a design, research, a decision - at most 10 one-line points on what is missing, risky, better or wrong; then verify each point and refine. Use when the second-opinion plugin asks for it (before the first irreversible step of a prompt, or at the end of a substantial turn), when the owner asks for a second opinion or another model's view, or before a big, hard-to-reverse decision. Not for trivial turns. No OpenRouter, no extra money.
 ---
 
 # Second opinion from another vendor
@@ -51,13 +51,14 @@ lines of output, and nothing adopted without checking it.
        - Not verified: <point> → <what would check it>
 
    Group several points of one kind on one line. With several models,
-   end each point with the model that raised it, or `(both)`, so the log
+   end each point with the model that raised it, or `(both)` (`(all)` with
+   three or more models, when every one raised it), so the log
    of adopted points can be compared later, and when one of them failed,
    name it and its error in the first line. Do not paste the brief.
 6. If it fails (quota, login, timeout), say so in one line with the error,
    deliver your own result without the opinion, and go on: it never blocks
    the work. Check the quota with `agy usage` (Gemini) or `mmx quota show`
-   (MiniMax). Do not fall back to
+   (MiniMax and DeepSeek). Do not fall back to
    OpenRouter or any other paid service.
 
 Every model's answer is logged in `${XDG_STATE_HOME:-~/.local/state}/second-opinion/log.jsonl`

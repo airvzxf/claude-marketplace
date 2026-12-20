@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { AgentInfo, ProcessRunResult, SessionInfo, SessionState } from 'claude-code'
 
 const NOW = Date.parse('2026-11-02T12:00:00.000Z')
 const RESET_5H = new Date(NOW + 27 * 60_000 + 17_000).toISOString()
@@ -351,4 +352,152 @@ test('a usage read that fails leaves the account to follow the login', async ($,
   mtimeMs += 1
   await clock.advance(2000)
   expect(await text()).toBe('bob@example* | Opus 5.5')
+})
+
+test('the status follows the engine as it is now: busy, idle, and runs while agents or shells work', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  let state: SessionState | undefined = { status: 'busy' }
+  let agents: AgentInfo[] = []
+  let children = ''
+  const agent = (status: AgentInfo['status']): AgentInfo => ({
+    id: 'a1', description: 'review', type: 'Explore', status, kind: 'local_agent', taskStatus: status === 'running' ? 'running' : 'completed',
+    label: 'review', startTime: NOW, cwd: '/', tokenCount: 0, tokenSamples: [], hasRow: true
+  })
+  on('session.info', () => ({ value: { transcriptPath: '', ...(state === undefined ? {} : { state }) } }))
+  on('agent.list', () => ({ value: agents }))
+  on('process.run', (_, e) => {
+    expect(e.argv).toEqual(['sh', '-c', 'exec pgrep -l -P "$PPID"'])
+    return { value: { exitCode: children ? 0 : 1, stdout: children, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('settings.read', () => ({ value: {} }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: [] } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const text = async () => {
+    const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+    const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text).join('')
+    await ui.unmount()
+    return texts
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await text()).toBe('Opus 5.5 | ● busy')
+
+  // A change shows as the engine raises it, before the next look.
+  state = { status: 'idle' }
+  await $.session.state({ status: 'idle' })
+  expect(await text()).toBe('Opus 5.5 | ○ idle')
+
+  // Waiting for an answer is still the turn: the dialog covers the line, and the status after it shows at once.
+  state = { status: 'waiting', waitingFor: 'permission prompt' }
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ● busy')
+
+  // A background agent at work, then a shell a background command keeps open.
+  state = { status: 'idle' }
+  agents = [agent('running')]
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ● runs')
+  agents = [agent('completed')]
+  children = '4001 node\n4002 zsh\n'
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ● runs')
+
+  // A server it runs is no command at work.
+  children = '4001 node\n'
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ○ idle')
+
+  // When the engine says nothing of the state, the line shows no status, never the last one.
+  state = undefined
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5')
+})
+
+test('the shells are asked for only while idle, and no more where they cannot be; a failed read shows no status', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  let info: SessionInfo | Error = { transcriptPath: '', platform: 'linux', state: { status: 'busy' } }
+  let run: () => ProcessRunResult = () => ({ exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
+  let asked = 0
+  on('session.info', () => {
+    if (info instanceof Error) throw info
+    return { value: info }
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('process.run', () => {
+    asked++
+    return { value: run() }
+  })
+  on('settings.read', () => ({ value: {} }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: [] } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const text = async () => {
+    const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+    const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text).join('')
+    await ui.unmount()
+    return texts
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ● busy')
+  expect(asked).toBe(0)
+
+  // A session state that cannot be read shows none, never the one before.
+  info = new Error('not ready')
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5')
+
+  // Where `sh` cannot start, the agents alone say whether it runs; it is asked again at the next look.
+  info = { transcriptPath: '', platform: 'linux', state: { status: 'idle' } }
+  run = () => { throw new Error('ENOENT') }
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ○ idle')
+  expect(asked).toBe(1)
+
+  // Where `pgrep` is missing (`sh` answers 127), it is not asked again.
+  run = () => ({ exitCode: 127, stdout: '', stderr: 'pgrep: not found', isStdoutTruncated: false, isStderrTruncated: false })
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(await text()).toBe('Opus 5.5 | ○ idle')
+  expect(asked).toBe(2)
+})
+
+test('on Windows the shells are never asked for', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  let asked = 0
+  on('session.info', () => ({ value: { transcriptPath: '', platform: 'windows', state: { status: 'idle' } } }))
+  on('agent.list', () => ({ value: [] }))
+  on('process.run', () => {
+    asked++
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('settings.read', () => ({ value: {} }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: [] } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(4000)
+  const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+  expect((await ui.findAll({ type: 'Text' })).map(node => node.text).join('')).toBe('Opus 5.5 | ○ idle')
+  await ui.unmount()
+  expect(asked).toBe(0)
 })

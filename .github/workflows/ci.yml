@@ -18,7 +18,7 @@ env:
   # check the plugins. It needs no login or API key. Bump it by hand: Dependabot
   # does not follow a global npm install. Scheduled and manual runs use the
   # newest release instead and warn when it is ahead of this one.
-  CLAUDE_CODE_VERSION: 2.1.332
+  CLAUDE_CODE_VERSION: 2.1.353
 
 jobs:
   manifests:

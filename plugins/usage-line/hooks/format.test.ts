@@ -1,12 +1,12 @@
 import { expect, test } from 'claude-code/testing'
 
-import { accountName, accountOf, colorFor, effortName, effortOfCommand, mergeLimits, modelName, roomNeeded, textOf, tokens, until, viewOf } from './format'
+import { accountName, accountOf, colorFor, effortName, effortOfCommand, mergeLimits, modelName, roomNeeded, statusOf, textOf, tokens, until, viewOf } from './format'
 import type { Limit, Line } from '../types'
 
 const HOUR = 3_600_000
 const NOW = Date.parse('2026-11-02T12:00:00.000Z')
 const at = (ms: number) => new Date(NOW + ms).toISOString()
-const lineOf = (line: Partial<Line>): Line => ({ account: '', model: '', effort: '', context: null, limits: [], ...line })
+const lineOf = (line: Partial<Line>): Line => ({ account: '', model: '', effort: '', status: '', context: null, limits: [], ...line })
 
 test('the model id reads as its family and version', () => {
   expect(modelName('claude-opus-5-5')).toBe('Opus 5.5')
@@ -168,4 +168,25 @@ test('the account comes first on the line', () => {
   const view = viewOf(lineOf({ account: 'ana@example*', model: 'Opus 5.5', effort: 'Medium' }), NOW)
   expect(textOf(view)).toBe('ana@example* | Opus 5.5 Medium')
   expect(textOf(viewOf(lineOf({ account: 'ana@example*' }), NOW))).toBe('ana@example*')
+})
+
+test('the status sits between the model and the windows, its dot open only when idle', () => {
+  const limits = [{ kind: 'five_hour', percentUsed: 31, resetsAt: at(3 * HOUR + 48 * 60_000) }]
+  const line = (status: string) => textOf(viewOf(lineOf({ account: 'ana@example*', model: 'Opus 5.5', effort: 'Xhigh', status, limits }), NOW))
+  expect(line('busy')).toBe('ana@example* | Opus 5.5 Xhigh | ● busy | H 31% (3h 48m)')
+  expect(line('idle')).toBe('ana@example* | Opus 5.5 Xhigh | ○ idle | H 31% (3h 48m)')
+  expect(line('')).toBe('ana@example* | Opus 5.5 Xhigh | H 31% (3h 48m)')
+  expect(textOf(viewOf(lineOf({ status: 'runs' }), NOW))).toBe('● runs')
+  // Every status is one dot and four letters: the line's width does not change with it.
+  expect(roomNeeded(viewOf(lineOf({ model: 'Opus 5.5', status: 'busy' }), NOW))).toBe(roomNeeded(viewOf(lineOf({ model: 'Opus 5.5', status: 'runs' }), NOW)))
+})
+
+test('the status follows the state the engine reports, as claude-sessions shows it', () => {
+  expect(statusOf('busy', false)).toBe('busy')
+  expect(statusOf('busy', true)).toBe('busy')
+  expect(statusOf('waiting', false)).toBe('busy') // its dialog covers the line until answered
+  expect(statusOf('idle', false)).toBe('idle')
+  expect(statusOf('idle', true)).toBe('runs')
+  expect(statusOf('compacting', false)).toBe('runs') // a state it does not know
+  expect(statusOf('', false)).toBe('')
 })

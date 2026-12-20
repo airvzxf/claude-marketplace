@@ -22,6 +22,35 @@ export const ROSE = '#b48a9b'
 
 export const colorFor = (percent: number) => (percent >= 90 ? RED : percent >= 75 ? ORANGE : percent >= 50 ? YELLOW : WHITE)
 
+/**
+ * The session's status as the line shows it, each with its dot and color, as `claude-sessions` lists them:
+ * `busy` in a turn (green), `runs` idle but with agents or shell commands still at work (blue), `idle`
+ * (gray, an open dot).
+ */
+export const STATUSES: Record<string, { dot: string; color: string }> = {
+  busy: { dot: '●', color: '#98c379' },
+  runs: { dot: '●', color: '#61afef' },
+  idle: { dot: '○', color: '#808080' }
+}
+
+/** "● busy": the status's dot and word; '' for none. */
+export const statusText = (status: string) => (status ? `${STATUSES[status]?.dot ?? '●'} ${status}` : '')
+
+/**
+ * The status to show for the state the engine reports of the session (`busy`, `waiting`, `idle`), as
+ * `claude-sessions` tells it: an idle session that still has work going on runs, and so does a state it
+ * does not know; '' when it reports none. Waiting for the person's answer is still the turn's work: the
+ * dialog that asks covers the line until it is answered.
+ */
+export function statusOf (state: string, isWorking: boolean) {
+  if (state === '') return ''
+  if (state === 'busy' || state === 'waiting') return 'busy'
+  return state === 'idle' && !isWorking ? 'idle' : 'runs'
+}
+
+/** The shells Claude Code runs a command in: one still open past the turn is a command at work. */
+export const SHELLS = new Set(['zsh', 'bash', 'sh', 'fish', 'dash'])
+
 /** "claude-opus-5-5[1m]" → "Opus 5.5"; an id it does not know stays as it is. */
 export function modelName (id: string) {
   const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[.*\])?$/.exec(id)
@@ -155,8 +184,8 @@ export const NOT_OPEN = 'N/A'
 /** "H 15%", or "H N/A" for a window that is not open. */
 export const percentOf = (part: Part) => (part.percent === null ? NOT_OPEN : `${Math.round(part.percent)}%`)
 
-/** What the line draws: the account, the model and its effort, each percentage, and how long ago the windows were read ('' unknown). */
-export type View = { account: string; model: string; effort: string; parts: Part[]; age: string }
+/** What the line draws: the account, the model and its effort, the session's status, each percentage, and how long ago the windows were read ('' unknown). */
+export type View = { account: string; model: string; effort: string; status: string; parts: Part[]; age: string }
 
 /** The percentages to draw, each with its letter and what goes in its parentheses. */
 export function partsOf ({ context, limits }: Line, now: number): Part[] {
@@ -181,11 +210,12 @@ export const viewOf = (line: Line, now: number): View => ({
   account: line.account,
   model: line.model,
   effort: line.effort,
+  status: line.status,
   parts: partsOf(line, now),
   age: line.readAt === undefined || line.limits.length === 0 ? '' : until(now - line.readAt)
 })
 
-export const isEmpty = (view: View) => !view.account && !view.model && view.parts.length === 0
+export const isEmpty = (view: View) => !view.account && !view.model && !view.status && view.parts.length === 0
 
 /** The model's name, then its effort after a space. */
 export const headOf = ({ model, effort }: View) => (model && effort ? `${model} ${effort}` : model)
@@ -197,6 +227,7 @@ export const textOf = (view: View) =>
   [
     ...(view.account ? [view.account] : []),
     ...(view.model ? [headOf(view)] : []),
+    ...(view.status ? [statusText(view.status)] : []),
     ...view.parts.map(p => `${p.label} ${percentOf(p)}${p.detail ? ` (${p.detail})` : ''}`),
     ...(view.age ? [`${view.age}${AGO}`] : [])
   ].join(BETWEEN)

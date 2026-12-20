@@ -1,11 +1,11 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderNode, RenderViewport, SessionContextUsage } from 'claude-code'
+import type { EngineInterface, Register, RenderNode, RenderViewport, SessionContextUsage, SessionState } from 'claude-code'
 
 import type { Account, Limit, Line } from '../types'
-import { AGO, BETWEEN, MUTED, WHITE, ROSE, accountName, accountOf, colorFor, percentOf, effortName, effortOfCommand, isEmpty, mergeLimits, modelName, roomNeeded, textOf, viewOf, widthOf, windowsOf } from './format'
+import { AGO, BETWEEN, MUTED, WHITE, ROSE, SHELLS, STATUSES, accountName, accountOf, colorFor, percentOf, effortName, effortOfCommand, isEmpty, mergeLimits, modelName, roomNeeded, statusOf, statusText, textOf, viewOf, widthOf, windowsOf } from './format'
 import type { View } from './format'
 
-const EMPTY: Line = { account: '', model: '', effort: '', context: null, limits: [] }
+const EMPTY: Line = { account: '', model: '', effort: '', status: '', context: null, limits: [] }
 const line = atom({ plugin: 'usage-line', key: 'line' } as const, EMPTY)
 const tick = atom({ plugin: 'usage-line', key: 'tick' } as const, 0) // redraws the countdowns
 
@@ -73,6 +73,13 @@ let readingAt: number | undefined
 // The accounts of the requests out now: a response under another account than `readingId` may replace
 // what the engine holds at any moment, so until it is back, the engine's windows belong to no one sure.
 let pending: string[] = []
+// Looks at the session's status started so far: only the latest writes it, so a slow one never puts back
+// a status a newer one has replaced.
+let looks = 0
+// The one ask for the session's children going on, shared by every look meanwhile: two at once would each
+// find the other's `sh` before it becomes `pgrep`. False once the host cannot answer it (no `pgrep`).
+let probe: Promise<string[]> | undefined
+let canProbe = true
 
 const idOf = (a: Account | undefined) => a?.id ?? ''
 // Each account keeps its windows under its own keys; with no login record, the keys of no account.
@@ -99,6 +106,43 @@ async function activeAccount ($: EngineInterface) {
   account = accountOf(JSON.parse(await $.fs.read(configPath)))
   configMtime = mtimeMs
   return account
+}
+
+/**
+ * The names of the commands the session's process runs now, from one `pgrep` of the children of the parent
+ * of the command that asks: the session's process. `exec` makes `pgrep` that command, and `pgrep` leaves
+ * itself out. Rejects where `sh` cannot start; where `pgrep` is missing or refuses `-P`, it says so once
+ * and is not asked again.
+ */
+async function childrenOf ($: EngineInterface) {
+  const { exitCode, stdout } = await $.process.run(['sh', '-c', 'exec pgrep -l -P "$PPID"'], { timeoutMs: 5000 })
+  if (exitCode > 1) canProbe = false
+  return stdout.split('\n').map(row => row.trim().split(/\s+/)[1]).filter((name): name is string => Boolean(name))
+}
+
+/**
+ * Whether work goes on while the session is idle: one of its agents at work, or a shell of its own still
+ * open, as a command left in the background keeps one (where processes cannot be read, agents alone).
+ */
+async function isWorking ($: EngineInterface, platform: string | undefined) {
+  const agents = await $.agent.list().catch(() => [])
+  if (agents.some(a => a.status === 'running' || a.status === 'pending' || a.status === 'waiting')) return true
+  if (platform === 'windows' || !canProbe) return false
+  probe ??= childrenOf($).finally(() => (probe = undefined))
+  const children = await probe.catch(() => [])
+  return children.some(name => SHELLS.has(name))
+}
+
+/**
+ * The session's status, from the engine's own record of it (the one given, or what it says now), and the
+ * work an idle one still has going; none when the engine says none, never the one shown before.
+ */
+async function look ($: EngineInterface, state?: SessionState['status']) {
+  const n = ++looks
+  const info = await $.session.info().catch(() => undefined)
+  const status = state ?? info?.state?.status ?? ''
+  const working = status === 'idle' && (await isWorking($, info?.platform))
+  if (n === looks) await show($, { status: statusOf(status, working) })
 }
 
 /** The account the engine's windows now belong to, or undefined while a request under another may be replacing them. */
@@ -205,6 +249,7 @@ async function sync ($: EngineInterface) {
     await follow($).catch(() => {})
     await head($).catch(() => {})
     await measure($).catch(() => {})
+    await look($).catch(() => {})
   } finally {
     isSyncing = false
   }
@@ -246,11 +291,12 @@ function place ($: EngineInterface, below: boolean) {
 }
 
 /**
- * The line itself: the account, the model and its effort, then each letter and percentage with its details in
- * parentheses, then how long ago the windows were read. The numbers are white (a percentage takes
- * its warning color); the account's words, its name, H, W and `ago`, are rose; the rest is gray.
+ * The line itself: the account, the model and its effort, the session's status, then each letter and percentage
+ * with its details in parentheses, then how long ago the windows were read. The numbers are white (a percentage
+ * takes its warning color); the account's words, its name, H, W and `ago`, are rose; the status, dot and word,
+ * takes its own color; the rest is gray.
  */
-function draw ($: EngineInterface, e: Parameters<EngineInterface['ui']['resolve']>[0], { account, model, effort, parts, age }: View) {
+function draw ($: EngineInterface, e: Parameters<EngineInterface['ui']['resolve']>[0], { account, model, effort, status, parts, age }: View) {
   const { Box, Text } = $.ui.resolve(e)
   return (
     <Box flexDirection="row">
@@ -258,9 +304,11 @@ function draw ($: EngineInterface, e: Parameters<EngineInterface['ui']['resolve'
       {account && model ? <Text color={MUTED}>{BETWEEN}</Text> : null}
       {model ? <Text color={WHITE}>{model}</Text> : null}
       {model && effort ? <Text color={MUTED}> {effort}</Text> : null}
+      {status && (account || model) ? <Text color={MUTED}>{BETWEEN}</Text> : null}
+      {status ? <Text color={STATUSES[status]?.color ?? MUTED} bold={status !== 'idle'}>{statusText(status)}</Text> : null}
       {parts.map((part, i) => (
         <Box key={part.label} flexDirection="row">
-          {account || model || i > 0 ? <Text color={MUTED}>{BETWEEN}</Text> : null}
+          {account || model || status || i > 0 ? <Text color={MUTED}>{BETWEEN}</Text> : null}
           <Text color={part.label === 'C' ? MUTED : ROSE}>{part.label} </Text>
           <Text color={part.percent === null ? MUTED : colorFor(part.percent)}>{percentOf(part)}</Text>
           {part.detail ? <Text color={MUTED}> ({part.detail})</Text> : null}
@@ -282,6 +330,9 @@ export const register: Register = (on, options) => {
   readingId = undefined
   readingAt = undefined
   pending = []
+  looks = 0
+  probe = undefined
+  canProbe = true
   current = EMPTY
   last = ''
   settingEffort = undefined
@@ -304,8 +355,17 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The status as it changes (a prompt sent, a turn over), drawn at once rather than at the next look.
+  // The hooks beneath hear it first: the look, which may ask for the session's children, holds none of them back.
+  on('session.state', async ($, e, next) => {
+    const result = await next(e)
+    await look($, e.status).catch(() => {})
+    return result
+  })
+
   on('session.end', ($, e, next) => {
     isInteractive = false
+    looks++ // a look still going writes nothing after the end
     timers.forEach(t => t.cancel())
     timers = []
     return next(e)

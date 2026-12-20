@@ -11,13 +11,15 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string; read
 export type Account = { id: string; email: string; usage?: { limits: Limit[]; readAt: number } }
 
 /**
- * What the line shows: the active account as the line names it ('' none), the model's name and effort, the context window's fill (null until a response),
+ * What the line shows: the active account as the line names it ('' none), the model's name and effort, the
+ * session's status (`busy`, `runs`, `idle`; '' unknown), the context window's fill (null until a response),
  * the windows and when they were last read (ms since the epoch, absent until a response reports them).
  */
 export type Line = {
   account: string
   model: string
   effort: string
+  status: string
   context: { percent: number; tokens: number; window: number } | null
   limits: Limit[]
   readAt?: number

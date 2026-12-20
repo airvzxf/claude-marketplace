@@ -27,6 +27,8 @@ Every open session redraws its line from what they share, every two seconds. Whe
 
 The numbers are white: the age, and each percentage until it turns yellow from 50%, orange from 75% and red from 90%. The account, `H`, `W` and `ago`, what belongs to the account and is shared across sessions, are a dim rose, so they read as one group. The status takes its own color, dot and word alike. The separators, the effort, `C` and the details in parentheses stay in a light gray so the numbers stand out.
 
+CI checks it with Claude Code 2.1.353; a version that lacks the `session.state` event does not load it.
+
 ```
 /plugin install usage-line --marketplace airvzxf/claude-marketplace
 ```

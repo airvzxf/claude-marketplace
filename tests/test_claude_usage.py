@@ -222,14 +222,37 @@ class Accounts(UsageCase):
         return self.bash('load_accounts; printf "%s\\n" "${ACCOUNTS[@]}"', check=False)
 
     def test_reads_names_and_providers(self):
-        self.conf.write_text("# mine\nwork claude\n\n  home  agy  extra words\n")
+        self.conf.write_text(
+            "# mine\n"
+            "work claude extra ignored\n\n"
+            "  home  agy  \n"
+            "agy-gemini  agy  gemini-4-hydrogen-low  Gemini Models  \n"
+            "agy-claude  agy  claude-sonnet-5-5-low  Claude and GPT models\n"
+        )
         r = self.accounts()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.split(), ["work:claude", "home:agy"])
+        self.assertEqual(r.stdout.splitlines(), [
+            "work|claude||",
+            "home|agy||",
+            "agy-gemini|agy|gemini-4-hydrogen-low|Gemini Models",
+            "agy-claude|agy|claude-sonnet-5-5-low|Claude and GPT models",
+        ])
+
+    def test_select_account_applies_agy_overrides_and_defaults(self):
+        out = self.out(
+            'select_account g agy; printf "%s|%s\\n" "$AGY_MODEL" "$AGY_GROUP"\n'
+            'select_account c agy claude-sonnet-5-5-low "Claude and GPT models"; '
+            'printf "%s|%s\\n" "$AGY_MODEL" "$AGY_GROUP"'
+        )
+        self.assertEqual(out.splitlines(), [
+            "gemini-4-hydrogen-low|Gemini Models",
+            "claude-sonnet-5-5-low|Claude and GPT models",
+        ])
 
     def test_rejects_bad_lines(self):
         for line, err in (("work openai", "provider must be claude or agy"),
                           ("../x claude", "invalid account name"),
+                          ("g agy bad/model", "invalid agy model"),
                           ("# only a comment", "no accounts")):
             self.conf.write_text(line + "\n")
             r = self.accounts()
@@ -240,6 +263,54 @@ class Accounts(UsageCase):
         r = self.accounts()
         self.assertEqual(r.returncode, 64)
         self.assertIn("no account list", r.stderr)
+
+
+class AgyUsageParsing(UsageCase):
+    SAMPLE = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0.12, "reset_time": "2026-12-21T09:02:40Z"},
+                            {"window": "5h", "remaining_fraction": 0.81, "reset_time": "2026-12-21T03:23:09Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-24T00:42:09Z"},
+                            {"window": "5h", "disabled": True, "remaining_fraction": 1},
+                        ],
+                    },
+                ],
+            },
+        },
+    }
+
+    def fetch_group(self, group):
+        fake_agy = self.home / "agy"
+        fake_agy.write_text(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(self.SAMPLE)}\nEOF\n")
+        fake_agy.chmod(0o755)
+        body = (
+            f'PATH="{self.home}:$PATH"\n'
+            f'select_account x agy claude-sonnet-5-5-low "{group}"\n'
+            'fetch_usage_agy\n'
+        )
+        return json.loads(self.out(body))
+
+    def test_parses_gemini_group(self):
+        data = self.fetch_group("Gemini Models")
+        self.assertEqual(data["five_hour"], {"utilization": 19, "resets_at": "2026-12-21T03:23:09Z"})
+        self.assertEqual(data["seven_day"], {"utilization": 88, "resets_at": "2026-12-21T09:02:40Z"})
+
+    def test_parses_claude_group_with_disabled_5h_bucket(self):
+        data = self.fetch_group("Claude and GPT models")
+        self.assertEqual(data["five_hour"], {"utilization": 0, "resets_at": None})
+        self.assertEqual(data["seven_day"], {"utilization": 100, "resets_at": "2026-12-24T00:42:09Z"})
 
 
 if __name__ == "__main__":

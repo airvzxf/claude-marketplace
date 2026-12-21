@@ -13,10 +13,13 @@ export const projectSlug = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
 
 /** Where the handoff skill's text names this session's folder; the mod fills it in. */
 export const FOLDER_PLACEHOLDER = '@HANDOFF_FOLDER@'
+/** Where it names whether the plugin goes on alone after a handoff: `on` or `off`. */
+export const ALONE_PLACEHOLDER = '@HANDOFF_ALONE@'
 
-/** The skill's text with the session's folder in place of the placeholder, quoted for single quotes in a shell. */
-export const fillFolder = (text: string, folder: string) =>
-  text.replaceAll(FOLDER_PLACEHOLDER, folder.replaceAll("'", "'\\''"))
+/** The skill's text with the session's folder, quoted for single quotes in a shell, and mode; without a folder, its placeholder stays. */
+export const fillSkill = (text: string, folder: string | undefined, alone: boolean) =>
+  text.replaceAll(FOLDER_PLACEHOLDER, folder?.replaceAll("'", "'\\''") ?? FOLDER_PLACEHOLDER)
+    .replaceAll(ALONE_PLACEHOLDER, alone ? 'on' : 'off')
 
 /** The root of every project's handoffs: `$XDG_STATE_HOME/claude-handoffs`, else `~/.local/state/claude-handoffs`. */
 export const handoffRoot = (xdgStateHome: string | undefined, home: string) =>
@@ -51,13 +54,15 @@ export function personNote (level: Level, tokens: number, limits: Limits): strin
     : `Context ~${k(tokens)}k tokens (warning at ${k(limits.warn)}k). Plan a /handoff at the end of the current task.`
 }
 
-/** The rule every session gets, so the plugin works without a line in CLAUDE.md. */
-export const BOUNDARY_RULE =
+/** The rule every session gets, so the plugin works without a line in CLAUDE.md; `alone` when the plugin goes on by itself. */
+export const boundaryRule = (alone: boolean) =>
   'Handoff rule (handoff plugin): at every task boundary, whatever the context size, run the handoff skill ' +
   'instead of starting the next task or asking the user what to do next; put that question in the handoff. ' +
   'A task boundary is when the task is finished and validated. A task includes its routine follow-up chain ' +
   '(commit, push, pull request, CI, merge, pull, tag or release and its CI): never hand off between its links. ' +
-  'Then tell the user to run /clear and type "continue".'
+  (alone
+    ? 'If the handoff says the work can continue alone, the plugin clears the session and resumes it by itself.'
+    : 'Then tell the user to run /clear and type "continue".')
 
 /** The first `# ` heading of a handoff, its title. */
 export function titleOf (text: string): string {

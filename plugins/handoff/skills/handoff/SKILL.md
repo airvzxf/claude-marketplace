@@ -58,7 +58,7 @@ limit may cut a chain, at a clean link (CI finished, not running).
 Write it even when nothing is pending: the next session starts from its
 summary, so the user can begin something new with the context of this one.
 
-## Mode 1: `resume [file]`
+## Mode 1: `resume [file] [unattended]`
 
 When the first argument is `resume`, or the user asks to continue previous
 work:
@@ -81,7 +81,21 @@ work:
    this work.
 4. Say in two or three lines where the work stands and what the next step
    is.
-5. Open questions come before any work. If "Open questions" lists
+5. With `unattended`, the plugin started this session by itself and the user
+   may not be there. Skip the rest of this point: do not ask the open
+   questions, carry them unchanged to the next handoff, and go to point 6.
+   - Do only what the handoff says and what the user already allowed for this
+     work, push, pull request, merge and release included. Never do on your
+     own a step that needs a permission the user has not given (it is in
+     "Lasting facts" when they gave it).
+   - A next step or a task that waits on a question (`After Qn`,
+     `blocked: Qn`, "ask the user") still waits. If the next step turns out
+     to need an answer or a permission, do not guess: do what does not depend
+     on it, then write the handoff with the question and
+     `Continue alone: no`. Do the same, before any work, when point 3 found a
+     mismatch you cannot explain.
+
+   Without it, open questions come before any work. If "Open questions" lists
    anything other than `None`:
    - Ask every question with options through the AskUserQuestion tool, in
      the same order and with the same options (recommended one first),
@@ -178,6 +192,7 @@ a brief for a colleague, not a log. Facts the next session can get from
 
 - Date: <YYYY-mm-dd HH:MM>  Directory: <cwd>  Branch: <branch> @ <short sha>
 - Original request: <the user's request, in their words; shortened only if long>
+- Continue alone: yes | no (<why>)
 
 ## Status
 | # | Task | Status | Evidence |
@@ -212,6 +227,17 @@ a brief for a colleague, not a log. Facts the next session can get from
 Rules for the content:
 
 - Every "done" row has evidence: the command and its result, or a commit.
+- `Continue alone` is read by the plugin: write `yes` or `no (<why>)`, those
+  words in English, the reason in the user's language. Going on alone is
+  @HANDOFF_ALONE@ in this session; when it is on, the user turned it on so that
+  the tasks they already asked for follow one another, each in its own session,
+  without them. So the default is `yes` while such a task is left. Write `no`
+  only when no such task is left, or when the next step was never asked for,
+  waits on an open question, needs a permission the user has not given, or
+  something of this session is still running or failing.
+  These are not reasons for `no`: "one task per session" or "only task 1 now"
+  (the next session is the next task's turn), an open question that blocks
+  only a later task, or not having asked "shall I start task 2?".
 - Write what remains as concrete tasks, not "continue the work".
 - Every question for the user goes under "Open questions", never only
   in "Status" or "Next step"; those only point to it
@@ -231,8 +257,8 @@ Rules for the content:
 - A handoff written at a task boundary with no known next task still has
   a "Open questions" entry: "What is next?" with the options you would
   have offered (recommended first), or `discussion` if there are none.
-- If `$ARGUMENTS` holds a note (anything other than `resume`), add it under
-  "Next step".
+- If `$ARGUMENTS` holds a note (anything other than a `resume` call),
+  add it under "Next step".
 
 ### Step 4: tell the user
 
@@ -241,5 +267,11 @@ the state in one line, how many open questions there are ("2 questions are
 open; I will ask them when we resume.", or none), and:
 
 > Run `/clear` and type **continue** (or `/handoff resume`), in the user's language.
+
+Continuing alone is @HANDOFF_ALONE@. If it is on and the handoff says
+`Continue alone: yes`, say instead that the work goes on by itself in a new
+session, and that typing anything keeps this one. After the handoff is
+written, do nothing else in this turn: a later change makes it stale, and
+then it must be written again.
 
 Do not paste the handoff into the chat.

@@ -1,17 +1,18 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import { resume } from './register'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
 
-function world (on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>) {
+function world (on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true) {
   mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state' })
   // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
   on('session.root', () => ({ value: root }))
   on('fs.stat', (_, e) => ({
     value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: e.path === '/link/app', realPath: e.path === '/link/app' ? '/work/app' : e.path }
   }))
-  on('clock.now', () => ({ value: NOW }))
+  if (isFrozen) on('clock.now', () => ({ value: NOW })) // else the test brings its own clock
   on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, ...context }, rateLimits: [] } }))
   on('ui.log', (_, e) => {
     logs.push(e.text)
@@ -140,4 +141,167 @@ test('the tool call that writes the handoff gets the facts of the one it claimed
   expect(files[`${FOLDER}/20261221-120000-bbbbbbbb.md`]).toContain(
     '## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] Una vieja.\n- F2 [2026-12-21 bbbbbbbb] Una nueva.\n\n## Pitfalls')
   expect(await write()).toEqual([])
+})
+
+const alone = { options: { autoContinue: true, autoDelaySeconds: 3 } }
+const PATH = `${FOLDER}/20261205-114800-aaaaaaaa.md`
+const HANDOFF = '# Ship it\n\n- Date: today\n- Continue alone: yes\n\n## Next step\nTask 2.\n'
+
+/** The session `aaaaaaaa` ends a turn that wrote its handoff; `run` answers the resume command. */
+function idleWorld (on: On, over: { handoff?: string; draft?: string } = {}) {
+  const calls: string[] = []
+  const clock = mock.clock(on, { now: NOW - 60_000 }) // the turn starts a minute before the handoff
+  const files = { [PATH]: over.handoff ?? HANDOFF }
+  const logs = world(on, {}, [], '/work/app', files, false)
+  on('session.id', () => ({ value: 'aaaaaaaa-0000' }))
+  on('prompt.read', () => ({ value: { text: over.draft ?? '', cursor: 0 } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.notify', (_, e) => {
+    calls.push(`notify ${e.text}`)
+    return { value: { isSent: true, channel: 'test' } } as never
+  })
+  on('session.load', () => {
+    calls.push('load')
+    return { skip: 'a dialog is open' } // only the engine may answer a new session's id
+  })
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  return { calls, logs, clock, files }
+}
+/** A turn of the main loop that ends, and the session going idle. */
+async function turn ($: any, reason = 'answer') {
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1, isAborted: reason === 'aborted', reason })
+  await $.session.state({ status: 'idle' })
+}
+
+test('alone: after the pause it clears the session, and a refusal is told', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await turn($)
+  expect(w.calls).toEqual([])
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+  expect(w.logs).toEqual([`Handoff ready, waiting for you: a dialog is open. ${PATH}`])
+})
+
+test('alone: text typed in the box during the pause keeps the session', alone, async ($, on) => {
+  const w = idleWorld(on, { draft: 'wait' })
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([`Handoff ready, waiting for you: there is text in the prompt box. ${PATH}`])
+})
+
+test('alone: a prompt during the pause keeps the session', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await turn($)
+  await $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } } as never)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+})
+
+test('alone: a handoff that needs the person stops, once, and says why', alone, async ($, on) => {
+  const w = idleWorld(on, { handoff: HANDOFF.replace('yes', 'no (falta elegir la licencia)') })
+  await turn($)
+  await $.session.state({ status: 'idle' })
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([`Handoff ready, waiting for you: falta elegir la licencia. ${PATH}`])
+})
+
+test('alone: the same file, written again in a later turn, is looked at again', alone, async ($, on) => {
+  const w = idleWorld(on, { handoff: HANDOFF.replace('yes', 'no (Q1)') })
+  await turn($)
+  w.files[PATH] = HANDOFF
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('alone: the session limit stops it before the pause', { options: { ...alone.options, maxAutoSessions: 0 } }, async ($, on) => {
+  const w = idleWorld(on)
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs[0]).toContain('0 session(s) in a row without you')
+})
+
+/** The new session: each run of a command answers the next of `answers`. */
+function newSession (answers: (Error | undefined)[], draft = '', isFilled = true) {
+  const calls: string[] = []
+  const say = (what: string) => async (text: unknown) => {
+    calls.push(`${what} ${typeof text === 'object' ? JSON.stringify(text) : text}`)
+  }
+  const $ = {
+    clock: { sleep: say('sleep') },
+    command: {
+      run: async (c: { command: string; args: string }) => {
+        calls.push(`/${c.command} ${c.args}`)
+        const answer = answers.shift()
+        if (answer) throw answer
+      }
+    },
+    prompt: { fill: async (text: unknown) => (await say('fill')(text), { isFilled }), read: async () => ({ text: draft, cursor: 0 }) },
+    ui: { log: say('log'), notify: say('notify') }
+  }
+  return { calls, $: $ as never }
+}
+const state = () => ({ enabled: true, max: 10, delayMs: 0, moves: 0, background: 0, rotations: 1 })
+
+test('alone: the new session resumes the handoff, again if it was refused once', async () => {
+  const w = newSession([new Error('busy'), undefined])
+  await resume(w.$, state(), '/h/1.md')
+  const command = '/handoff:handoff resume /h/1.md unattended'
+  expect(w.calls).toEqual([command, 'log Could not resume the handoff: Error: busy', 'sleep 1000', command])
+})
+
+test('alone: a new session that keeps refusing gets the command in the box, with a notice', async () => {
+  const no = new Error('no')
+  const w = newSession([no, no, no])
+  await resume(w.$, state(), '/h/1.md')
+  expect(w.calls.filter(c => c.startsWith('/handoff')).length).toBe(3)
+  expect(w.calls).toContain('fill {"text":"/handoff:handoff resume /h/1.md"}')
+  expect(w.calls.at(-1)).toContain('press Enter to resume')
+})
+
+test('alone: when the person is writing in the new session, it neither starts nor replaces the text', async () => {
+  const w = newSession([], 'hold on')
+  await resume(w.$, state(), '/h/1.md')
+  expect(w.calls.some(c => c.startsWith('/handoff') || c.startsWith('fill'))).toBe(false)
+  expect(w.calls.at(-1)).toContain('type "continue" to resume')
+})
+
+test('alone: a box that takes no text is not said to hold the command', async () => {
+  const no = new Error('a dialog is open')
+  const w = newSession([no, no, no], '', false)
+  await resume(w.$, state(), '/h/1.md')
+  expect(w.calls.at(-1)).toContain('type "continue" to resume')
+})
+
+test('alone: an edit after the handoff stops it, a subagent\'s too; writing the handoff is not one', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const edit = (file_path: string) => $.classic.PostToolUse({ tool_name: 'Edit', tool_input: { file_path }, tool_response: '', tool_use_id: 't', agent_id: 'a1' } as never)
+  await $.turn.start({ text: 'go', turnId: 't1' } as never)
+  await w.clock.advance(120_000) // past the handoff's own time
+  await edit(PATH)
+  await edit('C:\\state\\claude-handoffs\\x\\1.md')
+  await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await $.session.state({ status: 'idle' })
+  expect(w.logs).toEqual([]) // it is going on
+  await edit('/work/app/a.py')
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs[0]).toContain('files changed after the handoff was written')
+})
+
+test('off by default: a handoff changes nothing, and the rule says to run /clear', async ($, on) => {
+  const w = idleWorld(on)
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([])
+  const [text] = (await $.classic.SessionStart({ source: 'compact', cwd: '/work/app' } as never)).additionalContext ?? []
+  expect(text).toContain('Then tell the user to run /clear')
 })

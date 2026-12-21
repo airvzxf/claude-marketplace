@@ -4,7 +4,7 @@ import { expect, mock, test } from 'claude-code/testing'
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
 
-function world (on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app') {
+function world (on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>) {
   mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state' })
   // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
   on('session.root', () => ({ value: root }))
@@ -18,6 +18,10 @@ function world (on: On, context: { tokens?: number }, logs: string[] = [], root 
     return { value: undefined }
   })
   on('fs.list', (_, e) => {
+    if (files) {
+      const names = Object.keys(files).filter(path => path.slice(0, path.lastIndexOf('/')) === e.path).map(path => path.slice(path.lastIndexOf('/') + 1))
+      return { value: names.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: NOW, isLink: false })) }
+    }
     if (e.path !== FOLDER) throw new Error('ENOENT')
     return {
       value: [
@@ -27,7 +31,7 @@ function world (on: On, context: { tokens?: number }, logs: string[] = [], root 
       ]
     }
   })
-  on('fs.read', () => ({ value: '# Ship the guard\n\n- Date: today\n' }))
+  on('fs.read', (_, e) => ({ value: files?.[e.path] ?? '# Ship the guard\n\n- Date: today\n' }))
   // No settings hook beneath: each classic event answers nothing of its own.
   for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
   on('skill.prompt', (_, e) => ({ text: e.text }))
@@ -114,4 +118,26 @@ test('the handoff skill gets this session\'s folder, links resolved', async ($, 
   expect((await $.skill.prompt(skill)).text).toBe(`d='${FOLDER}'\ncd sub`)
   const other = { skill: 'commit', text: 'Write the commit.' } as never
   expect((await $.skill.prompt(other)).text).toBe('Write the commit.')
+})
+
+test('the tool call that writes the handoff gets the facts of the one it claimed, once', async ($, on) => {
+  const files: Record<string, string> = {
+    [`${FOLDER}/20261221-120000-bbbbbbbb.md`]: '# Go on\n\n## Lasting facts\n- Una nueva.\n\n## Pitfalls\n- none\n',
+    [`${FOLDER}/archive/20261220-120000-aaaaaaaa.claimed-bbbbbbbb.md`]: '# Before\n\n## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] Una vieja.\n',
+    [`${FOLDER}/archive/20261220-110000-cccccccc.claimed-dddddddd.md`]: '# Other\n\n## Lasting facts\n- F1 [2026-12-20 cccccccc] De otra sesión.\n'
+  }
+  on('fs.write', (_, e) => {
+    files[e.path] = e.text
+    return { value: undefined }
+  })
+  world(on, {}, [], '/work/app', files)
+  const write = async (over = {}) => (await $.classic.PostToolUse({
+    tool_name: 'Bash', tool_input: {}, tool_response: '', tool_use_id: 't', session_id: 'bbbbbbbb-0000', ...over
+  } as never)).additionalContext ?? []
+
+  expect(await write({ agent_id: 'a1' })).toEqual([])
+  expect((await write())[0]).toContain('1 carried, 1 new (F2), 0 retired')
+  expect(files[`${FOLDER}/20261221-120000-bbbbbbbb.md`]).toContain(
+    '## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] Una vieja.\n- F2 [2026-12-21 bbbbbbbb] Una nueva.\n\n## Pitfalls')
+  expect(await write()).toEqual([])
 })

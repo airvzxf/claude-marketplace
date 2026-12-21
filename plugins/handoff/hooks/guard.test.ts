@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { DEFAULT_LIMITS, fillFolder, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, titleOf } from './guard'
+import { DEFAULT_LIMITS, fillFolder, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, section, titleOf } from './guard'
 
 test('the folder of a working directory replaces every character but letters and digits', async () => {
   expect(projectSlug('/home/me/my_proj.v2')).toBe('-home-me-my-proj-v2')
@@ -58,4 +58,11 @@ test('without a previous session every handoff is listed, and none gives no noti
   const notice = handoffNotice([{ path: '/h/x-aaaaaaaa.md', title: 'T', ageMs: 0 }], undefined) ?? ''
   expect(notice.startsWith('Open handoffs from other sessions')).toBe(true)
   expect(handoffNotice([], 'aaaaaaaa')).toBe(undefined)
+})
+
+test('a section ends at the next heading, and is empty when missing', async () => {
+  const text = '# Goal\n\n## Next step\n\nTask 2.\n### Detail\nMore.\n\n## Verify\n`true`\n'
+  expect(section(text, 'Next step')).toBe('Task 2.\n### Detail\nMore.')
+  expect(section(text, 'Verify')).toBe('`true`')
+  expect(section(text, 'Lasting facts')).toBe('')
 })

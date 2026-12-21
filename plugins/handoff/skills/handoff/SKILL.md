@@ -77,6 +77,8 @@ work:
    `git status --short`, `git log --oneline -5` and the "Verify" command
    from the handoff. Report any mismatch (unexpected commits, dirty files,
    a failing check) before doing anything else.
+   Its "Lasting facts" are the lasting facts of every earlier session of
+   this work.
 4. Say in two or three lines where the work stands and what the next step
    is.
 5. Open questions come before any work. If "Open questions" lists
@@ -123,13 +125,53 @@ work:
   AskUserQuestion before writing the file, and record the answer under
   "Decisions and constraints".
 
-### Step 2: write the file
+### Step 2: the lasting facts
+
+The handoff is rewritten at every session, so what it leaves out is gone
+for good. Facts that outlive the current task live in its "Lasting facts"
+section, and the plugin carries them: as soon as you write the file, it puts
+there every line of the handoff this session resumed, numbered `F1`, `F2`...
+Do not copy those lines. Write in the section only what changed:
+
+    - <new fact, with its exact names, numbers and reason>
+    - retire F7: <why>
+
+Add one line per new fact, whether or not the next step needs it: only this
+section is carried, and a fact written only under "Decisions and constraints"
+is lost at the next rewrite. A lasting fact is what the user said about how
+they want to work, what they allowed or forbade, limits, people, dates,
+equipment and places; a decision whose reason the code does not show;
+something tried and ruled out, with its result. Not: which task was asked for
+or done, how the code behaves, what `git log` or the code shows, an
+instruction meant for one session only, or what a line already says.
+
+Retire a line only when a new one replaces it, when it was wrong, when the
+user takes it back, or when the work it belongs to is finished; how the user
+works and what they forbid stays from one piece of work to the next. In doubt,
+keep it. The line that replaces another says the whole fact again, with
+everything of the old one that still holds, not only what changed.
+
+Never put secrets, tokens or e-mail addresses in it. If one got in, delete its
+line, first from the claimed copy and this session's archived handoffs, then
+from the open one, and write no `retire` line for it: that line would quote it.
+
+A handoff written before this section existed has no "Lasting facts", so the
+plugin has nothing to carry from it. When the one this session resumed (its
+claimed copy, `"$d"/archive/*.claimed-$sid8.md`) has no such section, read its
+"Decisions and constraints" and the answers under its "Open questions" again,
+and add a line here for each lasting fact that still holds. Those have no
+number yet, so there is nothing to retire: leave out what no longer holds.
+
+If the first command said that the plugin did not fill in the folder, nobody
+carries them: copy every line yourself, word for word.
+
+### Step 3: write the file
 
 Move any open handoff of this session (`"$d"/*-$sid8.md`) to `archive/`.
 Then write `"$d/$(date +%Y%m%d-%H%M%S)-$sid8.md"` with exactly these
-sections. Keep it under about 80 lines: it is a brief for a colleague, not
-a log. Facts the next session can get from `git log` or the code do not go
-in.
+sections. Keep it under about 80 lines, not counting "Lasting facts": it is
+a brief for a colleague, not a log. Facts the next session can get from
+`git log` or the code do not go in.
 
 ```markdown
 # <goal in one line>
@@ -152,7 +194,10 @@ in.
 <the one next task, concrete enough to start without asking, with its whole chain if it has one ("... → commit → PR → CI → merge → release"); if it depends on a question: "After Q1: ..."; if all that is left is asking what is next: "After Q1">
 
 ## Decisions and constraints
-- <decisions taken and why; user preferences; things ruled out>
+- <only what serves the next step alone; anything that outlives it goes in "Lasting facts", even when the next step needs it too>
+
+## Lasting facts
+- <only the new facts and the `retire F7: <why>` lines, or `None`; the plugin adds the earlier ones>
 
 ## Pitfalls
 - <traps found: flaky tests, commands that need flags, files not to touch>
@@ -180,7 +225,8 @@ Rules for the content:
 - Never put secrets, tokens or e-mail addresses in the file.
 - Do not copy rules that already reach every session (CLAUDE.md, memory,
   skills, such as commit signatures or CI rules): the next session gets
-  them anyway. Only write decisions and preferences from this conversation.
+  them anyway. Only write decisions and preferences from this conversation;
+  the plugin keeps the earlier ones in "Lasting facts".
 - Results already given to the user are "done", not "pending".
 - A handoff written at a task boundary with no known next task still has
   a "Open questions" entry: "What is next?" with the options you would
@@ -188,7 +234,7 @@ Rules for the content:
 - If `$ARGUMENTS` holds a note (anything other than `resume`), add it under
   "Next step".
 
-### Step 3: tell the user
+### Step 4: tell the user
 
 Answer in at most five lines, without asking any question: the file path,
 the state in one line, how many open questions there are ("2 questions are

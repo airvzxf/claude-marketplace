@@ -20,8 +20,8 @@
     {
       "name": "handoff",
       "source": "./plugins/handoff",
-      "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; a context guard warns the model and you as the context grows.",
-      "version": "0.1.2",
+      "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; a context guard warns the model and you as the context grows.",
+      "version": "0.2.0",
       "category": "productivity"
     },
     {

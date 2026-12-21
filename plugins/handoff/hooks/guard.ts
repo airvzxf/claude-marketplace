@@ -67,6 +67,29 @@ export function titleOf (text: string): string {
   return '(no title)'
 }
 
+/** Where a `## ` section's heading is and where the next one starts (the end without one); undefined when missing. */
+export function boundsOf (lines: readonly string[], name: string): { start: number; end: number } | undefined {
+  // A heading inside a code block is not one; with a block left open, no telling, so every heading counts.
+  const isFence = (line: string) => /^\s*(```|~~~)[^`]*$/.test(line)
+  const arePaired = lines.filter(isFence).length % 2 === 0
+  let start = -1
+  let inFence = false
+  for (const [i, line] of lines.entries()) {
+    if (arePaired && isFence(line)) inFence = !inFence
+    if (inFence || !line.startsWith('## ')) continue
+    if (start >= 0) return { start, end: i }
+    if (line.trim() === `## ${name}`) start = i
+  }
+  return start < 0 ? undefined : { start, end: lines.length }
+}
+
+/** A `## ` section's text, without the blank lines around it; empty when missing. */
+export function section (text: string, name: string): string {
+  const lines = text.split('\n')
+  const at = boundsOf(lines, name)
+  return at ? lines.slice(at.start + 1, at.end).join('\n').replace(/^(\s*\n)+/, '').trimEnd() : ''
+}
+
 /**
  * The notice about the open handoffs of this folder, newest first, pointing at the one the previous
  * session of this Claude Code process left when there is one; undefined when there are none.

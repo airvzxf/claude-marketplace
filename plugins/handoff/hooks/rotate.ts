@@ -1,0 +1,62 @@
+// When a session may go on alone: clear itself and resume its own handoff. Kept apart from the engine
+// so it can be tested alone. Every doubt ends in "stop": the person then goes on by hand, as without this.
+
+import { section } from './guard'
+
+export type Facts = {
+  /** The session's own open handoff, when there is one. */
+  handoff?: { path: string; mtimeMs: number; text: string }
+  /** The last turn of the main loop: when its prompt entered, and how it ended. */
+  turn?: { startedAt: number; reason?: string }
+  /** When a file other than a handoff was last edited. */
+  lastEditAt?: number
+  /** Background work still alive when the turn stopped. */
+  background: number
+  /** The text in the prompt box. */
+  draft: string
+  /** Sessions this process started alone since the person last wrote. */
+  rotations: number
+  maxRotations: number
+  /** The "Next step" of the handoff the last rotation resumed. */
+  previousStep?: string
+}
+
+export type Decision =
+  | { action: 'none' }
+  | { action: 'stop'; path: string; reason: string }
+  | { action: 'rotate'; path: string; step: string }
+
+/** The header line `- Continue alone: yes | no (<why>)`; undefined when missing. */
+export function continueAlone (text: string): { yes: boolean; why: string } | undefined {
+  const head = text.split('\n## ')[0] ?? ''
+  const value = /^- Continue alone:(.*)$/m.exec(head)?.[1]?.replace(/[*`]/g, '').trim()
+  if (value === undefined) return undefined
+  const yes = /^yes\b/i.test(value) && !value.includes('|')
+  return { yes, why: yes ? '' : value.replace(/^no\b[\s:,.;—-]*/i, '').replace(/^\((.*)\)\.?$/, '$1') }
+}
+
+/** A next step that opens by waiting on a question ("After Q1", "Blocked: Q1"), in the languages seen; one that only names it goes on. */
+const WAITS = /^[\W_]*(?:(?:after|once|when|wait(?:s|ing)?|tras|después de|cuando|esper(?:a|ar|ando))\s[^.:;,\n]*|(?:blocked|bloquead[oa])\b[^.;,\n]*)\bQ\d+\b/i
+
+export function decide (f: Facts): Decision {
+  const { handoff, turn } = f
+  // A handoff older than the last prompt belongs to a turn already left behind: the person went on here.
+  if (!handoff || !turn || handoff.mtimeMs < turn.startedAt || turn.reason === 'aborted') return { action: 'none' }
+  const stop = (reason: string): Decision => ({ action: 'stop', path: handoff.path, reason })
+  if (turn.reason !== 'answer') return stop(`the turn ended with: ${turn.reason ?? 'no answer'}`)
+  const alone = continueAlone(handoff.text)
+  if (!alone) return stop('the handoff does not say whether the work can continue alone')
+  if (!alone.yes) return stop(alone.why || 'the handoff needs you')
+  const step = section(handoff.text, 'Next step')
+  if (!step) return stop('the handoff has no next step')
+  if (WAITS.test(step)) return stop('the next step depends on an open question')
+  if (f.lastEditAt !== undefined && f.lastEditAt > handoff.mtimeMs) return stop('files changed after the handoff was written')
+  if (f.background > 0) return stop(`${f.background} background task(s) still running`)
+  if (step === f.previousStep) return stop('the next step is the same as in the previous handoff')
+  if (f.rotations >= f.maxRotations) return stop(`${f.rotations} session(s) in a row without you`)
+  if (f.draft.trim()) return stop('there is text in the prompt box')
+  return { action: 'rotate', path: handoff.path, step }
+}
+
+/** The origins of a prompt that a person wrote, here or from another device. */
+export const isPerson = (kind: string) => kind === 'composer' || kind === 'bridge' || kind === 'channel'

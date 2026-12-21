@@ -1,7 +1,7 @@
 {
   "name": "handoff",
-  "version": "0.2.0",
-  "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; a context guard warns the model and you as the context grows.",
+  "version": "0.3.0",
+  "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",
   "repository": "https://github.com/airvzxf/claude-marketplace",
@@ -19,6 +19,24 @@
       "title": "Context hard limit (tokens)",
       "description": "Context size at which the model is told not to start the next task and to hand off now. 0 turns it off.",
       "default": 150000
+    },
+    "autoContinue": {
+      "type": "boolean",
+      "title": "Continue alone after a handoff",
+      "description": "When a handoff says the next step needs nothing from you, clear the session and resume the work in a new one. Terminal only.",
+      "default": false
+    },
+    "maxAutoSessions": {
+      "type": "number",
+      "title": "Sessions in a row without you",
+      "description": "How many sessions it may start alone before it waits for a prompt of yours.",
+      "default": 10
+    },
+    "autoDelaySeconds": {
+      "type": "number",
+      "title": "Pause before continuing (seconds)",
+      "description": "Time to read the last answer; text in the prompt box, or a prompt, keeps the session.",
+      "default": 10
     }
   }
 }

@@ -1,0 +1,60 @@
+import { expect, test } from 'claude-code/testing'
+import { continueAlone, decide, type Facts } from './rotate'
+
+const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
+  `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
+const facts = (over: Partial<Facts> = {}, handoff = text()): Facts => ({
+  handoff: { path: '/h/1-aaaaaaaa.md', mtimeMs: 200, text: handoff },
+  turn: { startedAt: 100, reason: 'answer' },
+  background: 0,
+  draft: '',
+  rotations: 0,
+  maxRotations: 10,
+  ...over
+})
+const reason = (f: Facts) => {
+  const d = decide(f)
+  return d.action === 'stop' ? d.reason : d.action
+}
+
+test('a handoff written in the turn that just ended, with work left, rotates', () => {
+  expect(decide(facts())).toEqual({ action: 'rotate', path: '/h/1-aaaaaaaa.md', step: 'Task 3: add slugify.' })
+})
+
+test('no handoff, an older one or an interrupted turn does nothing', () => {
+  expect(decide(facts({ handoff: undefined }))).toEqual({ action: 'none' })
+  expect(decide(facts({ turn: { startedAt: 201, reason: 'answer' } }))).toEqual({ action: 'none' })
+  expect(decide(facts({ turn: { startedAt: 100, reason: 'aborted' } }))).toEqual({ action: 'none' })
+  expect(decide(facts({ turn: undefined }))).toEqual({ action: 'none' })
+})
+
+test('the handoff decides: only a clear yes continues', () => {
+  expect(reason(facts({}, text('no (Q1 blocks the next step)')))).toBe('Q1 blocks the next step')
+  expect(reason(facts({}, text('no')))).toBe('the handoff needs you')
+  expect(reason(facts({}, text('yes | no (<why>)')))).toContain('yes | no')
+  expect(reason(facts({}, text().replace(/- Continue.*\n/, '')))).toContain('does not say')
+  expect(continueAlone(text('**yes**'))?.yes).toBe(true)
+  expect(continueAlone(`${text().replace(/- Continue.*\n/, '')}\n- Continue alone: yes\n`)).toBeUndefined()
+})
+
+test('a next step that is missing or waits on a question stops, whatever the header says', () => {
+  expect(reason(facts({}, text('yes', '')))).toBe('the handoff has no next step')
+  for (const step of ['After Q1: publish.', '**After Q1**', 'Después de responder Q2, publicar.', 'Wait for Q1.', '`blocked: Q1`', 'Bloqueada por Q3']) {
+    expect(reason(facts({}, text('yes', step)))).toBe('the next step depends on an open question')
+  }
+  expect(decide(facts({}, text('yes', 'Task 2: median(xs), then commit. Q1 (license) blocks nothing.'))).action).toBe('rotate')
+  expect(decide(facts({}, text('yes (task 2 was asked for)', 'When the parser fails, print the line. Q1 can wait.'))).action).toBe('rotate')
+})
+
+test('an error, live background work, late edits and a draft stop', () => {
+  expect(reason(facts({ turn: { startedAt: 100, reason: 'error' } }))).toBe('the turn ended with: error')
+  expect(reason(facts({ background: 2 }))).toBe('2 background task(s) still running')
+  expect(reason(facts({ lastEditAt: 201 }))).toBe('files changed after the handoff was written')
+  expect(decide(facts({ lastEditAt: 199 })).action).toBe('rotate')
+  expect(reason(facts({ draft: 'wait' }))).toBe('there is text in the prompt box')
+})
+
+test('loops stop: too many sessions alone, or the same next step twice', () => {
+  expect(reason(facts({ rotations: 10 }))).toBe('10 session(s) in a row without you')
+  expect(reason(facts({ previousStep: 'Task 3: add slugify.' }))).toContain('same as in the previous handoff')
+})

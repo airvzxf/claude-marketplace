@@ -23,6 +23,7 @@ from unittest import mock
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/agent-box"
 COMMAND = PLUGIN / "bin/agent-box"
 SID = "96e613c0-fc8d-442d-9169-37f40f00a48f"
+HINT = "agent-box open podman --resume <its id>"
 LATER = int(time.time() * 1000) + 8 * 3_600_000      # a login that nobody needs to renew yet
 
 spec = importlib.util.spec_from_file_location("bridge", PLUGIN / "lib/bridge.py")
@@ -242,12 +243,15 @@ class Sessions(BridgeCase):
             (bridge.SESSIONS / "77.json").write_text("{}")
             self.bridge.copied[77] = {}
         self.bridge.copy_sessions = copy
+        said = []
+        self.bridge.log = said.append
         for name in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             self.addCleanup(signal.signal, name, signal.getsignal(name))
         with mock.patch("os.getppid", side_effect=[1, 1, 2]), mock.patch("os._exit", side_effect=SystemExit), \
                 redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             self.bridge.run()
         self.assertEqual(list(bridge.SESSIONS.iterdir()), [])
+        self.assertIn("its agent-box was killed", said[-1])
 
 
 class CommandCase(unittest.TestCase):
@@ -564,11 +568,80 @@ class Command(CommandCase):
         names = [args[i + 1] for i, a in enumerate(args) if a == "-e"]
         self.assertIn("MINIMAX_API_KEY", names)
         self.assertNotIn("GITHUB_TOKEN", names)
+        self.assertNotIn("AGENT_BOX_LENT", names)
         self.assertNotIn("key-1", "\0".join(args))
         self.assertEqual(args[-2:], ["--resume", SID])
         self.assertEqual(json.loads((box / "home/.claude/.credentials.json").read_text()),
                          {"claudeAiOauth": login("one", LATER) | {"refreshToken": None}})
-        self.assertIn("agent-box open podman --resume", r.stderr)
+        self.assertIn(HINT, r.stderr)
+        self.assertEqual((box / "bridge.log").read_text(), "")
+
+    def open_boxes(self):
+        """Boxes that hide nothing: the command runs here, with the variables that the real ones would give it."""
+        self.claude()
+        self.fake("podman", '[ "$1" = run ] || exit 0\nvars=()\n'
+                            'until [[ $1 == localhost/agent-box/* ]]; do\n'
+                            '  if [ "$1" = -e ]; then case $2 in *=*) vars+=("$2");; *) vars+=("$2=${!2}");; esac; fi; shift\n'
+                            'done; shift\nexec env -i "PATH=$PATH" "${vars[@]}" "$@"')
+        srt = self.home / ".config/nvm/srt/dist/cli.js"      # in one of the folders that `check` looks at
+        srt.parent.mkdir(parents=True)
+        srt.write_text('#!/usr/bin/env bash\nexec bash -c "$4"\n')
+        srt.chmod(0o755)
+        (self.bin / "srt").symlink_to(srt)
+        for name in ("bwrap", "socat", "rg", "curl"):
+            self.fake(name, "exit 1")
+        self.env["XDG_CONFIG_HOME"] = str(self.tmp / "config")
+        settings = self.tmp / "config/agent-box" / self.box.parent.parent.relative_to(self.boxes)
+        settings.mkdir(parents=True)
+        return settings / "srt.read"
+
+    def test_check_tells_what_is_lent_from_what_leaks(self):
+        lend = self.open_boxes()
+        for path in (".config/mine/skills", "Downloads/a/lent [1]", ".docker", "Documents"):
+            (self.home / path).mkdir(parents=True)
+            (self.home / path / "file").touch()
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude/skills").symlink_to(self.home / ".config/mine/skills")
+
+        def seen(kind, folder):
+            [line] = [x for x in self.run_box("check", kind).stdout.splitlines() if f" see ~/{folder} of the owner" in x]
+            return line
+        lend.write_text("~/Downloads/a/lent [1]\n~/.docker\n~/Downloads/a/lent [1]\n")
+        self.assertEqual(seen("srt", ".config"), "ok  no  see ~/.config of the owner, besides ~/.config/mine/skills, "
+                                                 "besides ~/.config/nvm/srt")
+        self.assertEqual(seen("srt", "Downloads"), "ok  no  see ~/Downloads of the owner, besides ~/Downloads/a/lent [1]")
+        self.assertEqual(seen("srt", ".ssh"), "ok  no  see ~/.ssh of the owner")
+        self.assertEqual(seen("srt", "Documents"), "BAD yes  see ~/Documents of the owner")
+        self.assertEqual(seen("srt", ".docker"), "BAD yes  see ~/.docker of the owner")      # lent, but whole
+        for name in ("Downloads/b", "Downloads/.b", "Downloads/a/lent 1", "Downloads/a/lent [1] b"):
+            with self.subTest(name):
+                (self.home / name).mkdir()
+                self.assertTrue(seen("srt", "Downloads").startswith("BAD yes "), "not seen")
+                (self.home / name).rmdir()
+        with self.subTest("a dangling link"):
+            (self.home / "Downloads/link").symlink_to("/nowhere")
+            self.assertTrue(seen("srt", "Downloads").startswith("BAD yes "), "not seen")
+            (self.home / "Downloads/link").unlink()
+        with self.subTest("a folder that cannot be listed"):
+            (self.home / "Downloads/a").chmod(0o111)
+            self.addCleanup((self.home / "Downloads/a").chmod, 0o755)
+            self.assertTrue(seen("srt", "Downloads").startswith("BAD yes "), "not seen")
+        lend.write_text("~/.config\n")          # whole, and all that it holds is lent by itself too
+        self.assertTrue(seen("srt", ".config").startswith("BAD yes "))
+        self.assertTrue(seen("podman", ".config").startswith("BAD yes "))       # that box is not given srt
+        shutil.rmtree(self.home / ".config/nvm")
+        self.assertEqual(seen("podman", ".config"), "ok  no  see ~/.config of the owner, besides ~/.config/mine/skills")
+
+    def test_the_hint_to_resume_needs_a_box_that_started(self):
+        lend = self.open_boxes()
+        self.fake("claude", "exit 0")
+        r = self.run_box("open", "srt")
+        self.assertIn(HINT.replace("podman", "srt"), r.stderr)
+        lend.write_text("~/nowhere\n")
+        r = self.run_box("open", "srt")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("there is no ~/nowhere", r.stderr)
+        self.assertNotIn("--resume", r.stderr)
 
     def test_a_box_is_open_once(self):
         self.claude()
@@ -666,6 +739,8 @@ class Command(CommandCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         with self.subTest("the bridge"):
             self.assertTrue(ended, "still running")
+            [log] = self.boxes.rglob("bridge.log")
+            self.assertEqual(log.read_text().count("its agent-box was killed"), 1)
 
     def test_a_command_killed_before_its_bridge_looks_does_not_leave_it_running(self):
         """By then the bridge has another parent already, so the one it finds when it starts tells it nothing."""
@@ -688,6 +763,7 @@ class Command(CommandCase):
         r = self.run_box("open", "podman")
         self.assertEqual(r.returncode, 1)
         self.assertIn("the bridge did not start: see ", r.stderr)
+        self.assertNotIn("--resume", r.stderr)
         [log] = self.boxes.rglob("bridge.log")
         self.assertIn("not started by its agent-box", log.read_text())
         self.assertFalse((self.home / "open").exists())

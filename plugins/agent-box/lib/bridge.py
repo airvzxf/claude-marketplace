@@ -274,6 +274,8 @@ class Bridge:
             for _ in range(5):
                 if not self.over:
                     time.sleep(0.1)
+        if not self.over:
+            self.log("its agent-box was killed: the bridge ends, and what is left of the box goes on without it")
         self.finish()
 
 

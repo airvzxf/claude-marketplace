@@ -28,12 +28,16 @@ Run it from your own clone, whose `origin` is the project. Two boxes of a projec
 Settings of a project, outside its repository, in ~/.config/agent-box/<host>/<owner>/<repo>/:
   Containerfile   the tools of the Podman box
   srt.domains     more domains the srt box can reach, one per line
-  srt.read        more files or folders of yours the srt box can read, one per line (`~/.rustup`)
+  srt.read        more files or folders of yours the srt box can read, one per line, that start with `/` or
+                  `~/`. A pattern lends each of its matches: `~/.rustup/toolchains/*`
+The last two can also be in ~/.config/agent-box/, for all the projects. A project that has its own file, even an empty
+one, does not use the general file of that name.
 The boxes live in ~/.local/state/agent-box/<host>/<owner>/<repo>/{srt,podman}/.
 EOU
 }
 
-die() { echo "agent-box: $*" >&2; exit 1; }
+warn() { echo "agent-box: $*" >&2; }
+die() { warn "$@"; exit 1; }
 need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which is not installed"; done; }
 # A command that does not inherit our locks, which stay ours. What it leaves running, such as the daemon that git starts
 # for `credential.helper=cache`, would hold them for as long as it lives.
@@ -44,8 +48,26 @@ unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
 # before git returns: left in the background, it would still write there after this command ends.
 g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; unlocked git --git-dir="$MIRROR" -c core.quotePath=false -c gc.autoDetach=false "$@" )
-# The entries of a settings file: no comments, no blank lines.
-entries() { [ ! -f "$1" ] || sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' "$1"; }
+# The entries of the settings file $1 of the srt box, in ENTRIES: no comments, no blank lines. FILE is the one that counts:
+# the project's, or else the one for all the projects. One that is there and cannot be read is an error: taken for
+# missing, the general one would open what the project's closes. A `#` inside a name is part of it: cut there, the entry
+# would lend the folder that holds it.
+entries() {
+  local at text
+  ENTRIES=()
+  for FILE in "$SETTINGS/$1" "$CONFIG/$1"; do
+    at=$FILE
+    until [ -e "$at" ] || [ -L "$at" ]; do at=$(dirname -- "$at"); done
+    if [ "$at" = "$FILE" ]; then
+      if [ ! -f "$FILE" ] || [ ! -r "$FILE" ]; then die "$FILE is not a file that can be read"; fi
+      text=$(sed -E 's/(^|[[:space:]])#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' "$FILE") || die "$FILE cannot be read"
+      [ -z "$text" ] || mapfile -t ENTRIES <<< "$text"
+      return
+    fi
+    # A folder on the way that cannot be entered hides whether the file is there.
+    if [ ! -d "$at" ] || [ ! -x "$at" ]; then die "cannot look for $FILE: $at is not a folder that can be entered"; fi
+  done
+}
 
 # Which project this is, from the `origin` of the clone we are in.
 project() {
@@ -136,6 +158,59 @@ report() {
 
 # A path that the box finds at the same place in its own home folder.
 link() { LINKS+="$HOME_IN/$1"$'\t'"$2"$'\n'; }
+
+# What the pattern $1 matches, each with a NUL after it, by the plain rules of bash, whatever the environment says
+# (BASHOPTS, GLOBIGNORE). The value of a variable is matched but never run: `$(...)` in it is text.
+matches() (
+  IFS=''
+  set +f; unset GLOBIGNORE; shopt -u dotglob extglob failglob globstar nocaseglob
+  for x in $1; do
+    case $x/ in */./*|*/../*) continue;; esac   # `.*` finds them in a bash older than 5.2
+    if [ -e "$x" ] || [ -L "$x" ]; then printf '%s\0' "$x"; fi
+  done
+)
+
+# Let the srt box read the path $1. $2 is how the messages call it. Fails if there is nothing there, or if it cannot be
+# lent, and then `why` tells the reason.
+lend_path() {
+  local path=$1 real
+  why=''
+  IFS='' read -r -d '' real < <(readlink -ez -- "$path") || return 1   # `$(...)` would drop a line break at the end
+  # The `/` goes inside the quotes: with it outside, bash does not match a `real` that is `/`.
+  case $(readlink -f "$HOME")/ in "${real%/}/"*) die "$FILE: $2 would show your whole home folder";; esac
+  case $(readlink -m "$HOME/.claude/.credentials.json")/ in "${real%/}/"*) die "$FILE: $2 would show your login";; esac
+  if [[ $path$real == *[$'\t\n']* ]]; then why='a tab or a line break in its name, or in that of what it leads to'; return 1; fi
+  READ+=("$real"); [ "${path#"$HOME"/}" = "$path" ] || link "${path#"$HOME"/}" "$real"
+}
+
+# Let the srt box read what the entry $1 of `srt.read` names: a path, or each match of a pattern.
+lend_entry() {
+  local path plain at x found why lent=''
+  case $1 in /*) path=$1;; \~/*) path=$HOME/${1#\~/};; *) die "$FILE: $1 has to start with / or ~/";; esac
+  plain=$(realpath -ms -- "$path")   # as written, but without a `/` at the end, `//` or `..`
+  if [ -e "$plain" ] || [ -L "$plain" ] || [[ $plain != *[*?[]* ]]; then
+    if lend_path "$plain" "$1"; then lent=1; elif [ -n "$why" ]; then die "$FILE: $1 cannot be lent: $why"; fi
+  else
+    at=$plain
+    while [[ $at == *[*?[]* ]]; do   # the folder of each part, from the last one to the first with a wildcard
+      at=${at%/*}
+      mapfile -d '' -t found < <(matches "$at/" | xargs -0r readlink -ez --)
+      for x in "${found[@]}"; do
+        case $HOME/ in "${x%/}/"*) die "$FILE: $1 has a wildcard right in your home folder, or above it, and could show nearly all of it: write the names";; esac
+      done
+    done
+    [[ $path != */ ]] || plain+=/   # with it, bash matches folders only
+    mapfile -d '' -t found < <(matches "$plain")
+    for x in "${found[@]}"; do
+      x=${x%/}
+      if lend_path "$x" "$1 ($x)"; then lent=1; else warn "$FILE: $1: ${x@Q} is left out: ${why:-a link to nothing}"; fi
+    done
+  fi
+  [ -z "$lent" ] || return 0
+  # Not every machine has all that the general file names.
+  [ "$FILE" = "$CONFIG/srt.read" ] || die "$FILE: there is no $1"
+  warn "$FILE: there is no $1: the box opens without it"
+}
 
 open_box() {
   local claude agy='' slug x real note hint=''
@@ -243,28 +318,22 @@ finish() {
 }
 
 run_srt() {
-  local x srt pkg entry path real own=$LINKS domains=(api.anthropic.com '*.claude.com' claude.ai)
+  local x srt pkg own=$LINKS domains=(api.anthropic.com '*.claude.com' claude.ai)
   srt=$(readlink -f "$(command -v srt)"); pkg=${srt%/dist/*}
   [ "$pkg" != "$srt" ] || die "$srt is not the one of @anthropic-ai/sandbox-runtime"
   [ ! -e "$HOME/.mmx/config.json" ] && [ -z "${MINIMAX_API_KEY:-}" ] || domains+=(api.minimax.io)
-  while IFS= read -r entry; do domains+=("$entry"); done < <(entries "$SETTINGS/srt.domains")
-  LINKS=''
-  while IFS= read -r entry; do
-    path=$(realpath -ms -- "${entry/#\~\//$HOME/}")   # as written, but without a `/` at the end, `//` or `..`
-    real=$(readlink -e "$path") || die "$SETTINGS/srt.read: there is no $entry"
-    # The `/` goes inside the quotes: with it outside, bash does not match a `real` that is `/`.
-    case $(readlink -f "$HOME")/ in "${real%/}/"*) die "$SETTINGS/srt.read: $entry would show your whole home folder";; esac
-    case $(readlink -m "$HOME/.claude/.credentials.json")/ in "${real%/}/"*) die "$SETTINGS/srt.read: $entry would show your login";; esac
-    READ+=("$real"); [ "${path#"$HOME"/}" = "$path" ] || link "${path#"$HOME"/}" "$real"
-  done < <(entries "$SETTINGS/srt.read")
+  entries srt.domains; domains+=("${ENTRIES[@]}")
+  entries srt.read; LINKS=''
+  for x in "${ENTRIES[@]}"; do lend_entry "$x"; done
   LINKS=$own$(printf %s "$LINKS" | LC_ALL=C sort)$'\n'   # a folder before what is in it, and those of the box before all
   RUN=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/agent-box.XXXXXX")   # srt's proxy sockets: a short path that the box can see
   READ+=("$pkg" "$RUN")
   list() { jq -nc '$ARGS.positional' --args -- "$@"; }
   jq -n --argjson domains "$(list "${domains[@]}")" --argjson denyRead "$(list "${PRIVATE[@]}" /run/user)" \
     --argjson allowRead "$(list "${READ[@]}")" --argjson allowWrite "$(list "${WRITE[@]}")" \
-    '{network: {allowedDomains: $domains, deniedDomains: []},
-      filesystem: {$denyRead, $allowRead, $allowWrite, denyWrite: []}}' > "$W/srt.json"
+    'def names: map({path: ., literal: true});   # or srt takes a `*`, `?` or `[` in a name for a pattern
+     {network: {allowedDomains: $domains, deniedDomains: []},
+      filesystem: {denyRead: ($denyRead | names), allowRead: ($allowRead | names), allowWrite: ($allowWrite | names), denyWrite: []}}' > "$W/srt.json"
   VARS+=("AGENT_BOX_LINKS=$LINKS" "PATH=$PATH" "TMPDIR=$RUN")
   starting
   launch srt_box

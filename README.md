@@ -144,8 +144,38 @@ agent-box publish srt fix/retry-loop <commit>  # sign, push and open the pull re
 - **What goes in**: the Claude login, without the token that renews it (the host renews it and the box gets the new one), and, read-only, your `CLAUDE.md`, `settings.json`, plugins, skills, agents, commands, hooks and rules. The box writes only in its own folder, its own transcripts and its own `handoff` briefs. `agent-box check srt|podman` tries from inside what it should and should not reach.
 - **What comes out**: only the commit that `show` printed can be published, even if the box went on working. `show` marks what deserves a look (workflows, build scripts, agent instructions, links, binaries, someone else as the author, invisible characters). A second `publish` adds commits without rewriting those already out (it says so when the box itself changed them), and never overwrites a push of someone else.
 - **Works with the other plugins**: `sessions` and `handoff-watch` see the sessions of a box; `second-opinion` reaches Gemini through a bridge on the host, because `agy` keeps its login in the desktop's keyring.
-- **Settings of a project**, in `~/.config/agent-box/<host>/<owner>/<repo>/`: `Containerfile`, `srt.domains` (more domains) and `srt.read` (more files or folders it can read).
-- **Limits**: the token of the Claude login, which works for a few hours, the MiniMax key if you have one, and everything in what goes in (a key in the `env` of `settings.json`, for example) can be read inside the box, and in `podman` the network is open: a box protects the rest of your files and your GitHub account, not those. Read the diff before you publish: the code will run in your CI. With no other session of yours open, the login is renewed by one short Haiku question from the host, about every eight hours.
+- **Settings**, outside the repository. Those of a project are in `~/.config/agent-box/<host>/<owner>/<repo>/`: `Containerfile`, `srt.domains` (more domains) and `srt.read` (more files or folders it can read, from `/` or `~/`). The last two can also be in `~/.config/agent-box/`, for all the projects.
+  - **Which file counts**: for each of the two names, the project's if it has one, or else the general one; they are never added up. So a project's file has to repeat what it still needs from the general one, and an empty one closes that box again. Without any file, the box gets nothing more. A `#` starts a comment only at the start of a line or after a space.
+  - **Patterns** in `srt.read`: `*`, `?` and `[...]`, as in bash, lend each match by itself. A hidden name needs its dot in the pattern, and a wildcard right in your home folder or above it (`~/*`, `~/*/x`) is refused. What the general file names and this machine does not have is a warning; in a project's file it is an error.
+  - **An example** for all the projects: take the lines of what you use. `~/.config/agent-box/srt.read`:
+
+    ```
+    # Rust, from the installer of rustup.rs
+    ~/.rustup/toolchains/*
+    ~/.rustup/settings.toml
+    ~/.cargo/bin/*
+    # Node: nothing, if it is the system's
+    # Python: nothing, if it is the system's
+    ```
+
+    and `~/.config/agent-box/srt.domains`:
+
+    ```
+    # Rust
+    index.crates.io
+    static.crates.io
+    static.rust-lang.org
+    # Node
+    registry.npmjs.org
+    # Python
+    pypi.org
+    files.pythonhosted.org
+    ```
+
+  - **Why `/*`**: the folder itself stays the box's own, so `cargo install` and `rustup toolchain install` can write there. `settings.toml` brings your default toolchain, which the box cannot change.
+  - **What else to lend**: programs from nvm, mise or pyenv live in your home folder too, so lend their folders. Binaries that a package downloads from GitHub, and git dependencies, need domains that are better set in each project.
+  - **Never lend** `~/.cargo` whole, `~/.cargo/*` or `~/.npmrc`: they hold your keys. Nor `~/.cargo/registry` or `~/.npm`: the package manager has to write there, and breaks. Without them it uses the box's own.
+- **Limits**: the token of the Claude login, which works for a few hours, the MiniMax key if you have one, and everything in what goes in (a key in the `env` of `settings.json`, for example) can be read inside the box, and in `podman` the network is open: a box protects the rest of your files and your GitHub account, not those. A registry that accepts uploads (`registry.npmjs.org`) is also a way out for what the box can read. Read the diff before you publish: the code will run in your CI. With no other session of yours open, the login is renewed by one short Haiku question from the host, about every eight hours.
 - **Needs**: Linux, the native Claude Code signed in with a subscription, `git`, `jq`, `python3` and `flock`; `bwrap` for `show`; `bwrap` and `xdg-dbus-proxy` for `agy`; `gh` for `publish`. For `srt`: `npm install -g @anthropic-ai/sandbox-runtime` (tried with 0.0.84), `bwrap`, `socat` and `rg`. For `podman`: Podman, rootless. Ubuntu 24.04 and later block the user namespaces that `bwrap` needs until you allow them (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
 
 Claude Code gets the command and a skill for the host's side from the plugin. To open a box from your terminal, link the command into your `PATH`:

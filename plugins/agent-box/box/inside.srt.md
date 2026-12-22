@@ -1,2 +1,4 @@
 - The network reaches only a list of domains, which the owner can extend. Unix sockets are blocked, so there is no D-Bus.
+- Before an install, ask for its registry: `curl -sSI -m 10 https://<registry>/`. With `blocked-by-allowlist` in the answer, do not try the install (`npm ci` would hang): say so, and go on with the checks that do not need it.
+- When rustup has no default toolchain, set `RUSTUP_TOOLCHAIN` to one of `rustup toolchain list`: any other is a download. A lent toolchain is read-only: a component or a target that it lacks cannot be added, so say it in the report.
 - Some names that do not exist in the project (`.bashrc`, `.gitmodules`, `.idea`, `.mcp.json`, `.vscode`...) appear as device files in the clone. Never use `git add -A` or `git add .`: add files by name. A "Permission denied" on `.gitmodules` during `git fetch` is harmless.

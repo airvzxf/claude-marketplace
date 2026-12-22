@@ -70,6 +70,8 @@ it without that risk.
 
 - `agent-box check <srt|podman>` tries from inside what the box should and should not reach.
 - A missing tool in Podman: add it to `~/.config/agent-box/<host>/<owner>/<repo>/Containerfile`, then `agent-box build`.
-- A blocked domain in srt: one per line in `srt.domains`, in that same folder; files of the user to read: `srt.read`.
+- A blocked domain in srt: one per line in `srt.domains`, in that same folder; files of the user to read: `srt.read`,
+  a path or a pattern per line. What all the projects need goes in the files of the same name in `~/.config/agent-box/`.
+  A project's file replaces the general one of its name, so it has to repeat what it still needs from it.
   Widening what a box reaches is the user's decision: ask first.
 - The bridge's log (login, `agy`): `~/.local/state/agent-box/<host>/<owner>/<repo>/<srt|podman>/bridge.log`.

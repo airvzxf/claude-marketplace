@@ -9,7 +9,8 @@ cp --remove-destination "$AGENT_BOX_FOLDER/claude.json" "$HOME/.claude.json"
 laid=$'\n'   # the links of this time
 
 # Whether the link $1 leads out of the folder of the box: a link of before. What the box wrote through it did not stay.
-of_before() { [[ $(readlink -m "$1") != "$(readlink -m "$AGENT_BOX_FOLDER")"/* ]]; }
+# One that leads to itself is not: GNU `readlink` prints it, and that of uutils fails.
+of_before() { local to; to=$(readlink -m "$1") && [[ $to != "$(readlink -m "$AGENT_BOX_FOLDER")"/* ]]; }
 
 # Make the folders on the way to $1. Fails if one of them is a file, or a link of this time.
 way() {
@@ -51,6 +52,12 @@ while IFS=$'\t' read -r link real; do
     [ ! -w "$real" ] || { echo "agent-box: move it away from $link and open the box again" >&2; exit 1; }
   fi
 done <<< "$AGENT_BOX_LINKS"
+
+# A link of before to what is gone, or is not lent any more, would keep a name that the box may need: rustup lists the
+# toolchain and cannot install it. A link that leads nowhere inside the folder of the box is the box's own.
+find "$HOME" -type l -xtype l -print0 2>/dev/null | while IFS='' read -r -d '' link; do
+  ! of_before "$link" || printf '%s\0' "$link"
+done | xargs -0r rm -f -- || true
 
 PATH=$HOME/.local/bin:$HOME/.cargo/bin:$PATH
 [ -z "${AGENT_BOX_BIN:-}" ] || PATH=$AGENT_BOX_BIN:$PATH

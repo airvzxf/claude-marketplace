@@ -862,6 +862,34 @@ class Command(CommandCase):
             self.assertIn(f"move it away from {link} ", self.lend(status=1)[0])
             self.assertTrue((link / "transcript").exists())
 
+    def test_a_link_of_before_to_nothing_goes_away(self):
+        """As the one to a toolchain that the owner deleted. What leads nowhere inside the folder of the box is its own."""
+        folder = self.lent_folder()
+        folder.chmod(0o755)
+        (folder / "old one").mkdir()
+        _, home = self.lend("~/a/*")
+        (folder / "old one").rmdir()
+        gone = {"line\nbreak 1": "/nowhere", " space ": "/nowhere/x y", "deep/er/up": "../" * 40 + "nowhere", "chain": " space "}
+        stay = {"later": "not yet", "deep/later": "../not yet", "absolute": home / "not\nyet", "loop": "loop",
+                "tmp": home.parent / "tmp/x", "good": folder / "b", "a/c": folder / "c"}
+        (home / "deep/er").mkdir(parents=True)
+        for name, target in (gone | stay).items():
+            if name != "a/c":
+                (home / name).symlink_to(target)
+        for name in ("line", "break 1", "space"):       # what a name read in pieces would take away
+            (home / name).touch()
+        closed = home / "closed"
+        closed.mkdir()
+        (closed / "link").symlink_to("/nowhere")
+        for mode in (0o000, 0o555):
+            closed.chmod(mode)
+            self.addCleanup(closed.chmod, 0o755)
+            self.lend("~/a/b")
+        self.assertEqual([x for x in ("a/old one", *gone) if (home / x).is_symlink()], [])
+        self.assertEqual([x for x in stay if not (home / x).is_symlink()], [])
+        self.assertEqual([x for x in ("line", "break 1", "space") if not (home / x).exists()], [])
+        self.assertEqual(sorted(x.name for x in folder.iterdir()), ["b", "c"])
+
     def test_the_login_cannot_be_lent(self):
         self.settings = self.open_boxes()
         (self.home / ".claude").mkdir()
@@ -873,6 +901,263 @@ class Command(CommandCase):
         for entry in ("~/", "/", "~/../"):
             with self.subTest(entry):
                 self.assertIn(f"{entry} would show your whole home folder", self.lend(entry, status=1)[0])
+
+    def settings_boxes(self):
+        """The `srt.read` of the project and the one for all the projects, neither written yet."""
+        self.project = self.open_boxes()
+        self.general = self.tmp / "config/agent-box/srt.read"
+        self.settings = self.general
+
+    def paths(self, *names):
+        for name in names:
+            (self.home / name).mkdir(parents=True)
+            (self.home / name / "file").touch()
+
+    def told(self):
+        """What the last box could read of ~/a, as srt was told, and the domains that are not always there.
+        Each path has to be told as a name: srt takes a wildcard in a plain text for a pattern."""
+        told = json.loads((self.box.parent / "srt.json").read_text())
+        for kind in ("denyRead", "allowRead", "allowWrite"):
+            for x in told["filesystem"][kind]:
+                path = x.get("path") if isinstance(x, dict) else x
+                self.assertIsInstance(path, str, kind)
+                self.assertEqual(x, {"path": path, "literal": True}, kind)
+        read = [x["path"].removeprefix(f"{self.home}/") for x in told["filesystem"]["allowRead"]]
+        return (sorted(x for x in read if x == "a" or x.startswith("a/")),
+                sorted(x for x in told["network"]["allowedDomains"] if x.endswith(".example")))
+
+    def links(self):
+        """The links in ~/a of the box, and where they lead."""
+        home = self.box.parent / "home"
+        return {str(x.relative_to(home)): os.readlink(x).removeprefix(f"{self.home}/")
+                for x in (home / "a").rglob("*") if x.is_symlink()}
+
+    def lent(self, *entries):
+        """Open a new box with this `srt.read`: what it says. What it lends has to be in ~/a, at the same place."""
+        shutil.rmtree(self.box.parent, ignore_errors=True)
+        said, _ = self.lend(*entries)
+        read, _ = self.told()
+        self.assertEqual(self.links(), {x: x for x in read})
+        return said, read
+
+    def refused(self, *entries):
+        """What an error says. srt is told nothing."""
+        (self.box.parent / "srt.json").unlink(missing_ok=True)
+        said, _ = self.lend(*entries, status=1)
+        self.assertFalse((self.box.parent / "srt.json").exists())
+        return said
+
+    def test_a_file_of_the_project_replaces_the_general_one_of_its_name(self):
+        self.settings_boxes()
+        self.paths("a/general", "a/project")
+        domains = self.general.with_name("srt.domains")
+        self.assertEqual(self.lent(), ("", []))
+        self.assertEqual(self.lent("# all", "~/a/general  # and more", ""), ("", ["a/general"]))
+        domains.write_text("general.example\n")
+        self.assertEqual(self.lent("~/a/general"), ("", ["a/general"]))
+        self.assertEqual(self.told()[1], ["general.example"])
+        self.settings = self.project
+        for entries, read in ((["~/a/project"], ["a/project"]), ([], []), (["# nothing", "", "  "], [])):
+            with self.subTest(entries):
+                self.assertEqual(self.lent(*entries), ("", read))
+                self.assertEqual(self.told()[1], ["general.example"])
+        self.project.with_name("srt.domains").write_text("project.example\n")
+        self.project.unlink()
+        self.settings = self.general
+        self.assertEqual(self.lent("~/a/general"), ("", ["a/general"]))
+        self.assertEqual(self.told()[1], ["project.example"])
+        self.project.with_name("srt.domains").write_text("# none\n")
+        self.lent("~/a/general")
+        self.assertEqual(self.told()[1], [])
+
+    def test_a_settings_file_that_cannot_be_read_is_an_error(self):
+        """Never as if it was not there, nor as if it was empty."""
+        self.settings_boxes()
+        self.paths("a/general")
+        self.lent("~/a/general")
+        hidden = self.tmp / "hidden"
+        hidden.write_text("~/a/general\n")
+        hidden.chmod(0)
+        for name in ("srt.read", "srt.domains"):
+            for path in (self.project.with_name(name), self.general.with_name(name)):
+                for what, make in {"a dangling link": lambda: path.symlink_to("/nowhere"), "a folder": path.mkdir,
+                                   "no permission": lambda: path.symlink_to(hidden)}.items():
+                    with self.subTest(what, path=path):
+                        self.general.write_text("~/a/general\n")
+                        path.unlink(missing_ok=True)
+                        make()
+                        (self.box.parent / "srt.json").unlink(missing_ok=True)
+                        r = self.run_box("open", "srt", "--", "true")
+                        self.assertEqual(r.returncode, 1)
+                        self.assertIn(f"{path} is not a file that can be read\n", r.stderr)
+                        self.assertFalse((self.box.parent / "srt.json").exists())
+                        path.rmdir() if what == "a folder" else path.unlink()
+        folder = self.project.parent
+        with self.subTest("a folder on the way without permission"):
+            folder.chmod(0o600)
+            self.addCleanup(lambda: folder.exists() and folder.chmod(0o755))
+            self.assertIn(f"cannot look for {folder}/srt.", self.refused("~/a/general"))
+            folder.chmod(0o755)
+        with self.subTest("a folder on the way that is a dangling link"):
+            folder.rmdir()
+            folder.symlink_to("/nowhere")
+            self.assertIn(f"cannot look for {folder}/srt.", self.refused("~/a/general"))
+        with self.subTest("a folder above all the settings without permission"):
+            folder.unlink()
+            config = self.tmp / "config"
+            config.chmod(0o600)
+            self.addCleanup(config.chmod, 0o755)
+            r = self.run_box("open", "srt", "--", "true")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"cannot look for {folder}/srt.domains: {config} is not a folder that can be entered\n", r.stderr)
+
+    def test_a_relative_folder_of_settings_follows_the_same_rules(self):
+        self.settings_boxes()
+        self.lent()
+        self.env["XDG_CONFIG_HOME"] = "relative/config"
+        self.assertEqual(self.run_box("open", "srt", "--", "true").returncode, 0)
+        folder = self.box / "relative"
+        folder.mkdir(mode=0o600)
+        self.addCleanup(folder.chmod, 0o755)
+        r = self.run_box("open", "srt", "--", "true")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("srt.domains: relative is not a folder that can be entered\n", r.stderr)
+
+    def test_a_comment_starts_at_the_start_or_after_a_space(self):
+        """Cut at any other `#`, an entry would lend the folder above what it names."""
+        self.settings_boxes()
+        self.paths("a/#one", "a/b#two", "a/b", "a/c")
+        self.general.with_name("srt.domains").write_text("one.example # why\n#two.example\n")
+        self.assertEqual(self.lent("~/a/#one", "~/a/b#two", "#~/a/b", " # ~/a/b"), ("", ["a/#one", "a/b#two"]))
+        self.assertEqual(self.told()[1], ["one.example"])
+        self.assertEqual(self.lent("~/a/b # why", "~/a/c\t#why # not"), ("", ["a/b", "a/c"]))
+        said, read = self.lent("~/a/#gone")
+        self.assertEqual(read, [])
+        self.assertIn("there is no ~/a/#gone: ", said)
+
+    def test_a_pattern_lends_each_of_its_matches(self):
+        self.settings_boxes()
+        self.paths("a/tools/one", "a/tools/one more", "a/tools/two", "a/tools/.hidden", "a/tools/.hid", "a/one/deep/x", "a/two/deep/x")
+        (self.home / "a/tools/other").touch()
+        tools = [f"a/tools/{x}" for x in ("one", "one more", "other", "two")]
+        for entry, read in {
+            "~/a/tools/*": tools, f"{self.home}/a/tools/*": tools, "~/a//tools/../tools/*": tools, "~/a/tools/**": tools,
+            "~/a/tools/one*": tools[:2], "~/a/tools/one ?ore": tools[1:2], "~/a/tools/[no]*": tools[:3],
+            "~/a/tools/*/": [x for x in tools if x != "a/tools/other"],        # folders only
+            "~/a/tools/.h*": ["a/tools/.hid", "a/tools/.hidden"], "~/a/tools/.*": ["a/tools/.hid", "a/tools/.hidden"],
+            "~/a/*/deep/x": ["a/one/deep/x", "a/two/deep/x"],
+        }.items():
+            with self.subTest(entry):
+                self.assertEqual(self.lent(entry), ("", read))
+        with self.subTest("whatever the shell of the owner exports"):
+            self.env |= {"BASHOPTS": "dotglob:extglob:failglob:globstar:nocaseglob", "GLOBIGNORE": "*two", "SHELLOPTS": "noglob"}
+            self.assertEqual(self.lent("~/a/tools/*"), ("", tools))
+            for entry in ("~/a/**/x", "~/a/tools/@(one|two)*", "~/a/tools/{one,two}*", "~/a/tools/ONE*"):
+                said, read = self.lent(entry)
+                self.assertEqual(read, [])
+                self.assertIn(f"there is no {entry}: the box opens without it\n", said)
+
+    def test_a_name_with_brackets_is_taken_as_written(self):
+        self.settings_boxes()
+        self.paths("a/lent [1]", "a/lent 1", "a/*", "a/b")
+        (self.home / "a/dead [1]").symlink_to("/nowhere")
+        self.paths("a/dead 1")
+        self.assertEqual(self.lent("~/a/lent [1]"), ("", ["a/lent [1]"]))
+        self.assertEqual(self.lent("~/a/*"), ("", ["a/*"]))
+        said, read = self.lent("~/a/dead [1]")
+        self.assertEqual(read, [])
+        self.assertIn("there is no ~/a/dead [1]: the box opens without it\n", said)
+        shutil.rmtree(self.home / "a/lent [1]")
+        self.assertEqual(self.lent("~/a/lent [1]"), ("", ["a/lent 1"]))
+
+    def test_what_is_missing_is_an_error_in_the_project_and_a_warning_in_general(self):
+        self.settings_boxes()
+        self.paths("a/b", "a/dead")
+        (self.home / "a/dead/file").unlink()
+        (self.home / "a/dead/link").symlink_to("/nowhere")
+        for entry in ("~/a/nowhere", "/nowhere/at all", "~/a/x*", "~/nowhere/*", "~/a/b[", "~/a/dead/*", "~/a/dead/link"):
+            with self.subTest(entry):
+                self.settings = self.general
+                said, read = self.lent(entry, "~/a/b")
+                self.assertIn(f"agent-box: {self.general}: there is no {entry}: the box opens without it\n", said)
+                self.assertEqual(read, ["a/b"])
+                self.settings = self.project
+                said = self.refused("~/a/b", entry)
+                self.assertIn(f"agent-box: {self.project}: there is no {entry}\n", said)
+                self.assertEqual("/a/dead/link' is left out: a link to nothing\n" in said, entry == "~/a/dead/*")
+                self.assertNotIn("the box opens", said)
+                self.project.unlink()
+
+    def test_a_match_that_cannot_be_lent_is_left_out_with_a_warning(self):
+        self.settings_boxes()
+        self.paths("a/b", "a/c", "a/line\nbreak", "a/c\n", "a/t\tab", "x/y", "x/y\n", "x/y\nz")
+        for name, target in {"link": "/nowhere", "end": "x/y\n", "middle": "x/y\nz", "its\tname": "x/y"}.items():
+            (self.home / "a" / name).symlink_to(self.home / target)
+        for self.settings in (self.general, self.project):
+            with self.subTest(self.settings):
+                said, read = self.lent("~/a/*")
+                self.assertEqual(read, ["a/b", "a/c"])
+                self.assertNotIn(f"{self.home}/x", (self.box.parent / "srt.json").read_text())
+                self.assertIn(f"agent-box: {self.settings}: ~/a/*: '{self.home}/a/link' is left out: a link to nothing\n", said)
+                for name in ("$'{}/a/line\\nbreak'", "$'{}/a/c\\n'", "$'{}/a/t\\tab'", "$'{}/a/its\\tname'", "'{}/a/end'", "'{}/a/middle'"):
+                    self.assertIn(f"~/a/*: {name.format(self.home)} is left out: a tab or a line break in its name", said)
+                self.assertEqual(len(said.splitlines()), 7)
+                for entry in ("~/a/t\tab", "~/a/its\tname", "~/a/end", "~/a/middle"):
+                    self.assertIn(f"agent-box: {self.settings}: {entry} cannot be lent: a tab or a line break in its name",
+                                  self.refused("~/a/b", entry))
+
+    def test_a_pattern_cannot_show_the_home_folder_nor_the_login(self):
+        self.settings_boxes()
+        self.paths("a/b", ".claude", "links", "up", "top")
+        (self.home / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": login("one", LATER)}))
+        (self.home / "links/claude").symlink_to(self.home / ".claude")
+        (self.home / "up/home").symlink_to(self.home)
+        (self.home / "top/root").symlink_to("/")
+        top = "has a wildcard right in your home folder, or above it"
+        entries = {
+            "~/links/*": f"({self.home}/links/claude) would show your login",
+            "~/up/*": f"({self.home}/up/home) would show your whole home folder", "~/*": top, "/*": top,
+            "~/.claude/.c*": f"({self.home}/.claude/.credentials.json) would show your login",
+            "~/top/r*": f"({self.home}/top/root) would show your whole home folder",
+            "~/*/": top, "~/*/.": top, "~/a/../*": top, "~/.no*": top, "~/up/home/*": top, "~/up/*/a*": top,
+            f"{self.tmp}/*": top, f"{self.tmp}/ho*/a": top, f"{self.tmp}/*/a/b": top, "/*/x": top, "~/*/b": top, "~/*/*": top,
+            "~/.*/*": top, "~/?/b/fil*": top, "~/*/no/such": top, "~/up/*/a": top,
+        }
+        for self.settings, tried in ((self.general, entries), (self.project, list(entries)[:4])):
+            for entry in tried:
+                with self.subTest(entry, file=self.settings):
+                    self.assertIn(f"agent-box: {self.settings}: {entry} {entries[entry]}", self.refused("~/a/b", entry))
+
+    def test_an_entry_starts_at_the_root_or_at_the_home_folder(self):
+        self.settings_boxes()
+        self.paths("a/b")
+        entries = ("a/b", "*", "./a", "../a", "README.md", "~", "~owner/a", "$HOME/a", '"~/a/b"')
+        for self.settings, tried in ((self.general, entries), (self.project, entries[:2])):
+            for entry in tried:
+                with self.subTest(entry, file=self.settings):
+                    self.assertIn(f"agent-box: {self.settings}: {entry} has to start with / or ~/\n", self.refused("~/a/b", entry))
+
+    def test_nothing_that_an_entry_says_runs(self):
+        self.settings_boxes()
+        names = ["a/$(touch ran)", "a/`touch ran`", "a/$HOME", "a/;touch ran;", "a/$((1+1))"]
+        self.paths(*names)
+        self.assertEqual(self.lent(*[f"~/{x}" for x in names]), ("", sorted(names)))
+        self.assertEqual(self.lent(*[f"~/{x}*" for x in names]), ("", sorted(names)))
+        self.assertEqual(self.lent(*[f"~/{x[:-1]}?" for x in names]), ("", sorted(names)))
+        said, read = self.lent("~/a/*$(touch ran)*`touch ran`*", "~/$(touch ran)")
+        self.assertEqual((read, said.count("there is no ")), ([], 2))
+        self.assertEqual(list(self.tmp.rglob("ran")), [])
+
+    def test_the_current_folder_does_not_change_what_is_lent(self):
+        self.settings_boxes()
+        self.paths("a/one", "a/two")
+        self.assertEqual(self.lent("~/a/*"), ("", ["a/one", "a/two"]))
+        elsewhere = self.clone / "sub"
+        for name in ("a/three", "~/a/four"):
+            (elsewhere / name).mkdir(parents=True)
+        r = self.run_box("open", "srt", "--", "true", cwd=elsewhere)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.told()[0], ["a/one", "a/two"])
 
     def test_the_hint_to_resume_needs_a_box_that_started(self):
         lend = self.open_boxes()

@@ -37,8 +37,9 @@ export const register: Register = (on, options) => {
     return { text: offText(await offNow($, sessionOff)) }
   })
 
-  on('classic.UserPromptSubmit', async ($, e, next) => {
-    if (!e.agent_id) turn = freshTurn()
+  // A background task that ends goes on with the prompt that started it, so it does not ask again.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind !== 'task-notification') turn = freshTurn()
     return next(e)
   })
 

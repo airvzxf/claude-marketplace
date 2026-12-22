@@ -1,6 +1,6 @@
 {
   "name": "second-opinion",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "A second opinion from another vendor's model on your own subscription (Gemini through the agy CLI, or MiniMax and the DeepSeek models it serves), before the first irreversible step of a prompt (push, pull request, release, publish) and at the end of a substantial turn; the model checks each point before it adopts it and shows you what it adopted, discarded and could not verify.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",

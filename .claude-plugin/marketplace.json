@@ -28,7 +28,7 @@
       "name": "second-opinion",
       "source": "./plugins/second-opinion",
       "description": "A second opinion from another vendor's model on your own subscription (Gemini through the agy CLI, or MiniMax and the DeepSeek models it serves), before the first irreversible step of a prompt and at the end of a substantial turn; the model checks each point before it adopts it.",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "category": "productivity"
     },
     {

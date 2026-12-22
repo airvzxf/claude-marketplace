@@ -18,7 +18,7 @@
     "stopModel": {
       "type": "string",
       "title": "End-of-turn model",
-      "description": "The model or models, separated by spaces, asked at the end of substantial work, a handoff included, when nothing has left the machine yet. Several are asked in parallel with the same brief, for instance a cheaper model with the main one beside it as a control. Empty: the Model setting.",
+      "description": "The model or models, separated by spaces, asked at the end of substantial work, a handoff included, where no irreversible step waits. Several are asked in parallel with the same brief, for instance a cheaper model with the main one beside it as a control. Empty: the Model setting.",
       "default": ""
     },
     "minReplyChars": {

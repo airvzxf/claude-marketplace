@@ -89,11 +89,15 @@ class OneModel(AskCase):
         run = self.ask()
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("[risk] from gemini-4-neon-high, folder holds 0 files", run.stdout)
-        self.assertRegex(run.stdout, r"-- second-opinion: model gemini-4-neon-high, \d+ s, exit 0\n$")
+        self.assertRegex(run.stdout, r"-- second-opinion: model gemini-4-neon-high, \d+ s, exit 0\n")
         self.assertNotIn("==", run.stdout)
         [entry] = self.log()
         self.assertEqual((entry["model"], entry["effort"], entry["exit"]), ("gemini-4-neon-high", "high", 0))
         self.assertEqual(Path(entry["brief"]).read_text(), "Decide between A and B.\n")
+        # The last line names the file for what became of each point: beside the brief's copy, under the same name.
+        points = Path(run.stdout.splitlines()[-1].split("what you did with each point to ")[1])
+        self.assertEqual(points, Path(entry["brief"]).parents[1] / "points" / Path(entry["brief"]).name)
+        self.assertTrue(points.parent.is_dir())
 
     def test_a_failing_model_keeps_its_exit_code(self):
         run = self.ask("gemini-4-neon-broken")

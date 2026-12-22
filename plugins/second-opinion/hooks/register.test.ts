@@ -369,6 +369,22 @@ test('private work is kept with the conversation, and with the one a /clear star
   expect(kept.length).toBe(2)
 })
 
+test('a reload of the module does not forget private work', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  let kept = 0
+  on('state.set', (_, e, next) => { kept++; return next(e) })
+  // What a fresh copy of the module finds: nothing of its own, and the mark in the conversation.
+  on('state.get', () => ({ value: { value: true, version: 1 } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/work/app' } as never)
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  await $.command.run({ command: 'opinion', args: 'on' } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+  // The conversation a /clear starts gets the mark, and hears that a handoff of it has to say so.
+  expect(await start($, 'clear')).toContain('say in its lasting facts')
+  expect(kept).toBe(1)
+})
+
 test('a private skill the user types counts as private work, and another one does not', { options: { offTools: '^Skill:vault$' } }, async ($, on) => {
   world(on)
   await start($, 'startup')

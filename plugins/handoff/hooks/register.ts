@@ -4,6 +4,7 @@ import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, type Handoff, handoffNotice, handoffRoot, type Level,
   type Limits, levelOf, MAX_AGE_MS, modelNote, personNote, projectSlug, titleOf
 } from './guard'
+import { droppedNote, droppedQuestions } from './questions'
 import { type Decision, decide, isPerson } from './rotate'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
@@ -12,7 +13,8 @@ import { type Decision, decide, isPerson } from './rotate'
 // after a start or a /clear, the open handoffs of the folder. The folder is named after the session's
 // project root, which a `cd` in its shell does not move, and the mod writes it into the handoff
 // skill's text, so the skill writes where the next session looks. Once a tool call leaves this session's
-// handoff written, the mod adds to it the "Lasting facts" of the one it goes on from. With `autoContinue`
+// handoff written, the mod adds to it the "Lasting facts" of the one it goes on from, and names to the model the
+// open questions of that one that it no longer asks. With `autoContinue`
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
 // the session and resumes the handoff in the new one; `rotate.ts` holds the rules.
 
@@ -21,6 +23,8 @@ type Guard = {
   limits: Limits
   /** Per session: the highest level already told to the model and to the person. */
   told: Map<string, Levels>
+  /** The dropped questions already told, each with its handoff. */
+  dropped: Set<string>
 }
 type Measure = { level: Level; tokens: number; seen: Levels }
 /** What the module knows about going on alone; it outlives a /clear, not a reload. */
@@ -57,7 +61,8 @@ export const register: Register = (on, options) => {
       warn: limit(options?.warnTokens, DEFAULT_LIMITS.warn),
       hard: limit(options?.hardTokens, DEFAULT_LIMITS.hard)
     },
-    told: new Map()
+    told: new Map(),
+    dropped: new Set()
   }
   const alone: Alone = {
     enabled: options?.autoContinue === true,
@@ -74,11 +79,11 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // A subagent's edit too: it leaves a handoff already written just as stale.
     if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
-    const facts = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
-      ? await carryFacts($, e.session_id).catch(err =>
-        `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed.`)
-      : undefined
-    const notes = [facts, await noteForModel($, guard, e)].filter(note => note !== undefined)
+    const carried = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
+      ? await carryOver($, guard, e.session_id).catch(err => [
+        `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed.`])
+      : []
+    const notes = [...carried, await noteForModel($, guard, e)].filter(note => note !== undefined)
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
@@ -201,17 +206,20 @@ async function openHandoffs ($: EngineInterface, folder: string): Promise<Handof
   return found
 }
 
-/** Completes the "Lasting facts" of this session's handoff, when it has one; the note for the model if that changed it. */
-async function carryFacts ($: EngineInterface, sessionId: string | undefined): Promise<string | undefined> {
+/**
+ * Completes the "Lasting facts" of this session's handoff, when it has one. The notes for the model: what that changed,
+ * and, once each, the questions open in the handoff before it that it no longer asks.
+ */
+async function carryOver ($: EngineInterface, guard: Guard, sessionId: string | undefined): Promise<string[]> {
   const id = sessionId?.slice(0, 8)
   const folder = id ? await sessionFolder($) : undefined
-  if (!id || !folder) return undefined
+  if (!id || !folder) return []
   // Oldest first by their last change: the model may write the date in the name in another time zone.
   const ending = (dir: string, end: string) => $.fs.list(dir).catch(() => []).then(entries => entries
     .filter(entry => entry.kind === 'file' && entry.name.endsWith(end))
     .sort((a, b) => a.mtimeMs - b.mtimeMs || (a.name < b.name ? -1 : 1)).map(entry => entry.name))
   const mine = (await ending(folder, `-${id}.md`)).at(-1)
-  if (!mine) return undefined
+  if (!mine) return []
   // It goes on from this session's earlier handoff, which already has the others, or from those it claimed.
   const archive = `${folder}/archive`
   const earlier = (await ending(archive, `-${id}.md`)).filter(name => !name.includes('.claimed-')).at(-1)
@@ -219,11 +227,15 @@ async function carryFacts ($: EngineInterface, sessionId: string | undefined): P
   const path = `${folder}/${mine}`
   const text = await $.fs.read(path)
   const day = /^(\d{4})(\d\d)(\d\d)-/.exec(mine)
-  const carried = carry(text, await Promise.all(sources.map(name => $.fs.read(`${archive}/${name}`))),
-    `${day ? day.slice(1).join('-') : new Date(await $.clock.now()).toISOString().slice(0, 10)} ${id}`)
-  if (carried.text === text) return undefined
+  const before = await Promise.all(sources.map(name => $.fs.read(`${archive}/${name}`)))
+  const key = (question: { text: string }) => `${path}\n${question.text}`
+  const dropped = droppedQuestions(text, before).filter(question => !guard.dropped.has(key(question)))
+  for (const question of dropped) guard.dropped.add(key(question))
+  const notes = dropped.length ? [droppedNote(path, dropped)] : []
+  const carried = carry(text, before, `${day ? day.slice(1).join('-') : new Date(await $.clock.now()).toISOString().slice(0, 10)} ${id}`)
+  if (carried.text === text) return notes
   await $.fs.write(path, carried.text)
-  return carriedNote(path, carried)
+  return [carriedNote(path, carried), ...notes]
 }
 
 /** What to do with this session's handoff, as things stand now. */

@@ -30,6 +30,9 @@
 # session id, model, effort, seconds, brief size, the path of a copy of the
 # brief (under briefs/ next to the log; the models of one call share it), exit
 # code and the answer.
+#
+# The last line names the file where the caller writes what it did with each
+# point: points/ next to the log, under the same name as the copy of the brief.
 set -euo pipefail
 
 brief="${1:?usage: ask.sh BRIEF_FILE [MODEL...]}"
@@ -153,9 +156,10 @@ wait
 session="${CLAUDE_CODE_SESSION_ID:-}"
 copy=""
 logging=0
+name="$(date +%Y%m%d-%H%M%S)-${session:0:8}.md"
 if command -v jq > /dev/null && mkdir -p "$log_dir/briefs" 2> /dev/null; then
   logging=1
-  copy="$log_dir/briefs/$(date +%Y%m%d-%H%M%S)-${session:0:8}.md"
+  copy="$log_dir/briefs/$name"
   cp "$brief" "$copy" 2> /dev/null || copy=""
 fi
 
@@ -182,4 +186,7 @@ for i in "${!models[@]}"; do
         >> "$log_dir/log.jsonl" 2> /dev/null || true
   fi
 done
+if mkdir -p "$log_dir/points" 2> /dev/null; then
+  echo "-- second-opinion: write what you did with each point to $log_dir/points/$name"
+fi
 exit "${exit_code#f}"

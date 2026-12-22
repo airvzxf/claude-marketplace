@@ -11,7 +11,7 @@ function world (on: On, env: Record<string, string> = {}, marker = false) {
     return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }
   })
   // No settings hook beneath: each classic event answers nothing of its own.
-  for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop'] as const) on(`classic.${event}`, () => ({}))
+  for (const event of ['SessionStart', 'PostToolUse', 'UserPromptSubmit', 'Stop'] as const) on(`classic.${event}`, () => ({}))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('tool.call', () => ({ result: 'ran' }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
@@ -126,12 +126,12 @@ test('reading ask.sh does not count as asking', async ($, on) => {
   expect((await bash($, 'git push')).deny).toContain('one-time gate')
 })
 
-test('every gate and note tells the model to keep the handoff line last', async ($, on) => {
+test('every gate and note keeps the points out of the reply', async ($, on) => {
   world(on)
   await prompt($)
-  expect((await bash($, 'git push')).deny).toContain("a handoff's /clear line stays the last line")
+  expect((await bash($, 'git push')).deny).toContain('goes in the file ask.sh names, not in the reply')
   await prompt($)
-  expect((await stop($)).block).toContain("a handoff's /clear line stays the last line")
+  expect((await stop($)).block).toContain('goes in the file ask.sh names, not in the reply')
 })
 
 test('after project edits, the first handoff step is denied once, so the opinion comes before the handoff', async ($, on) => {
@@ -140,7 +140,8 @@ test('after project edits, the first handoff step is denied once, so the opinion
   await edit($)
   const first = await bash($, `d='${HANDOFFS}'; mkdir -p "$d/archive"`)
   expect(first.deny).toContain('about to write a handoff')
-  expect(first.deny).toContain('goes into the handoff')
+  expect(first.deny).toContain('before the handoff and before your final reply')
+  expect(first.deny).toContain('`<brief> gemini-4-neon-high`')
   expect((await bash($, `d='${HANDOFFS}'; mkdir -p "$d/archive"`)).deny).toBeUndefined()
   expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toBeUndefined()
   expect((await stop($, 'Run /clear and type continue.')).block).toBeUndefined()
@@ -148,6 +149,57 @@ test('after project edits, the first handoff step is denied once, so the opinion
   await prompt($)
   await edit($)
   expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toContain('about to write a handoff')
+})
+
+const look = ($: Engine, tool_name = 'Bash', tool_input: Record<string, unknown> = { command: 'git log' }) =>
+  $.classic.PostToolUse({ tool_name, tool_input, tool_response: '', tool_use_id: 't' } as never)
+const skill = ($: Engine, args?: string) =>
+  $.tool.call({ tool: 'Skill', skill: 'handoff:handoff', args } as never) as Promise<{ deny?: string }>
+
+test('work without a project edit is gated at its handoff too, with the models of the end of a turn', { options: { stopModel: 'MiniMax-M4-medium gemini-4-neon-high' } }, async ($, on) => {
+  world(on)
+  await prompt($)
+  // Few calls: a handoff typed by a person goes on; one the model starts is asked about, below.
+  for (let i = 0; i < 4; i++) await look($)
+  await look($, 'Read', { file_path: `${HANDOFFS}/a.md` })
+  expect((await bash($, `mkdir -p "${HANDOFFS}/archive"`)).deny).toBeUndefined()
+  await look($)
+  expect((await bash($, `ls ${HANDOFFS}/*.md 2>/dev/null; cat ${HANDOFFS}/a.md`)).deny).toBeUndefined()
+  // Resuming one is not writing one, by the skill, by hand, or when an answer is noted in the claimed copy.
+  expect((await skill($, 'resume /h/a.md unattended')).deny).toBeUndefined()
+  expect((await bash($, `mv ${HANDOFFS}/a.md ${HANDOFFS}/archive/a.claimed-abcd1234.md`)).deny).toBeUndefined()
+  expect((await skill($, 'note for later')).deny).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
+  expect((await skill($, 'note for later')).deny).toBeUndefined()
+  await prompt($)
+  expect((await skill($)).deny).toContain('about to write a handoff')
+  // What a subagent found is work.
+  await prompt($)
+  await look($, 'Agent', { prompt: 'x' })
+  expect((await bash($, `mkdir -p "${HANDOFFS}/archive"`)).deny).toContain('about to write a handoff')
+})
+
+test('nothing is asked after a handoff; looking at one does not close the work', async ($, on) => {
+  world(on)
+  await prompt($)
+  await look($, 'Write', { file_path: `${HANDOFFS}/20261211-090000-abcd1234.md` })
+  expect((await stop($)).block).toBeUndefined()
+  await prompt($)
+  await look($, 'Bash', { command: `cat > "${HANDOFFS}/$(date +%Y%m%d-%H%M%S)-abcd1234.md" <<'EOF'` })
+  expect((await stop($)).block).toBeUndefined()
+  // One written again from the last one, by a script.
+  await prompt($)
+  await look($, 'Bash', { command: `f="${HANDOFFS}/$b"; python3 - "$f" <<'E'\nimport sys\nopen(sys.argv[1], "x").write(s)\nE` })
+  expect((await stop($)).block).toBeUndefined()
+  await prompt($)
+  await look($, 'Bash', { command: `ls ${HANDOFFS}/*.md 2>/dev/null` })
+  await look($, 'Bash', { command: `python3 -c 'import sys; sys.stdout.write(open("${HANDOFFS}/a.md").read())'` })
+  await look($, 'Skill', { skill: 'handoff:handoff' })
+  expect((await stop($)).block).toContain('[second-opinion]')
+  // A project edit after the handoff opens the work again.
+  await prompt($)
+  await look($, 'Write', { file_path: `${HANDOFFS}/20261211-090000-abcd1234.md` })
+  await edit($)
+  expect((await stop($, 'Done.')).block).toContain('[second-opinion]')
 })
 
 test('a handoff is not gated without project edits, nor after the opinion', async ($, on) => {
@@ -210,7 +262,7 @@ test('the gates and the end of a turn name the default model when no setting nam
   expect((await stop($)).block).toContain('`<brief> gemini-4-neon-high`')
 })
 
-test('the end of a turn names the stopModel setting; the gates keep the model setting', { options: { stopModel: 'MiniMax-M4-medium  gemini-4-neon-high' } }, async ($, on) => {
+test('the end of a turn and a handoff name the stopModel setting; an irreversible step keeps the model setting', { options: { stopModel: 'MiniMax-M4-medium  gemini-4-neon-high' } }, async ($, on) => {
   world(on)
   await prompt($)
   expect((await stop($)).block).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
@@ -218,5 +270,137 @@ test('the end of a turn names the stopModel setting; the gates keep the model se
   expect((await bash($, 'git push')).deny).toContain('`<brief> gemini-4-neon-high`')
   await prompt($)
   await edit($)
-  expect((await write($, `${HANDOFFS}/h.md`)).deny).toContain('`<brief> gemini-4-neon-high`')
+  expect((await write($, `${HANDOFFS}/h.md`)).deny).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
+})
+
+const start = async ($: Engine, source: string) =>
+  ((await $.classic.SessionStart({ source, session_id: 'abcd1234', cwd: '/work/app' } as never)).additionalContext ?? []).join('\n')
+const told = async ($: Engine, tool_name = 'Read', agent_id?: string) =>
+  ((await $.classic.PostToolUse({ tool_name, tool_input: {}, tool_response: '', tool_use_id: 't', agent_id } as never)).additionalContext ?? []).join('\n')
+
+test('every new, cleared or compacted session gets the rule with the end-of-turn models, a resumed one does not', { options: { stopModel: 'MiniMax-M4-medium' } }, async ($, on) => {
+  world(on)
+  for (const source of ['startup', 'clear', 'compact']) {
+    const text = await start($, source)
+    expect(text).toContain('Second-opinion rule')
+    expect(text).toContain('`MiniMax-M4-medium`')
+  }
+  for (const source of ['resume', 'fork']) expect(await start($, source)).toBe('')
+  expect(await told($)).toBe('')
+})
+
+test('the rule is not told where the mod is off', async ($, on) => {
+  world(on, { SECOND_OPINION: 'off' })
+  expect(await start($, 'startup')).toBe('')
+  expect(await told($)).toBe('')
+})
+
+test('/opinion off takes the rule back at the next prompt, and on tells it again', async ($, on) => {
+  world(on)
+  await start($, 'startup')
+  const say = async () => ((await $.classic.UserPromptSubmit({ prompt: 'go' } as never)).additionalContext ?? []).join('\n')
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  expect(await say()).toContain('no longer applies')
+  expect(await say()).toBe('')
+  expect(await start($, 'clear')).toBe('')
+  await $.command.run({ command: 'opinion', args: 'on' } as never)
+  expect(await say()).toContain('Second-opinion rule')
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  expect(await say()).toContain('no longer applies')
+  await $.command.run({ command: 'opinion', args: 'on' } as never)
+  expect(await say()).toContain('Second-opinion rule')
+})
+
+test('private work takes the rule back at once and refuses ask.sh, in a subagent too', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  await start($, 'startup')
+  await prompt($)
+  expect((await bash($, `${ASK} b.md`)).deny).toBeUndefined()
+  // Used by a subagent: the main loop hears it at its next call, and ask.sh is refused from now on.
+  expect(await told($, 'mcp__vault__read', 'a1')).toBe('')
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+  expect((await bash($, `${ASK} b.md`, 'a1')).deny).toContain('private work')
+  expect(await told($)).toContain('nothing of it may be sent')
+  expect(await told($)).toBe('')
+})
+
+test('a turn that needs no opinion is told to end on its whole reply', async ($, on) => {
+  world(on)
+  await prompt($)
+  const { block } = await stop($)
+  expect(block).toContain('send your last reply again, whole')
+  expect(block).not.toContain('without writing anything more')
+})
+
+test('a compaction while off takes the rule back again; a resumed session hears of /opinion off', async ($, on) => {
+  world(on)
+  const say = async () => ((await $.classic.UserPromptSubmit({ prompt: 'go' } as never)).additionalContext ?? []).join('\n')
+  await start($, 'resume')
+  expect(await say()).toBe('')
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  expect(await say()).toContain('no longer applies')
+  expect(await start($, 'compact')).toContain('no longer applies')
+  expect(await say()).toBe('')
+})
+
+test('ask.sh is refused from the call of a private tool on, before it ends', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  await prompt($)
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+})
+
+// The kit cannot raise the `state.set` with which the engine brings the mark back in a resumed or forked session: checked live.
+test('private work is kept with the conversation, and with the one a /clear starts', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  const kept: unknown[] = []
+  on('state.set', (_, e, next) => {
+    kept.push([e.key, e.value, e.lasts])
+    return next(e)
+  })
+  await start($, 'startup')
+  expect(kept).toEqual([])
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect(kept).toEqual([['private', true, 'transcript']])
+  // Another conversation resumed in the same process keeps its own mark, or none.
+  await start($, 'resume')
+  expect(kept.length).toBe(1)
+  await start($, 'clear')
+  expect(kept.length).toBe(2)
+})
+
+test('a reload of the module does not forget private work', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  let kept = 0
+  on('state.set', (_, e, next) => { kept++; return next(e) })
+  // What a fresh copy of the module finds: nothing of its own, and the mark in the conversation.
+  on('state.get', () => ({ value: { value: true, version: 1 } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/work/app' } as never)
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  await $.command.run({ command: 'opinion', args: 'on' } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+  // The conversation a /clear starts gets the mark, and hears that a handoff of it has to say so.
+  expect(await start($, 'clear')).toContain('say in its lasting facts')
+  expect(kept).toBe(1)
+})
+
+test('a private skill the user types counts as private work, and another one does not', { options: { offTools: '^Skill:vault$' } }, async ($, on) => {
+  world(on)
+  await start($, 'startup')
+  await $.skill.prompt({ skill: 'notes', text: 'x', frontmatter: {} } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toBeUndefined()
+  await $.skill.prompt({ skill: 'vault', text: 'x', frontmatter: {} } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+})
+
+test('the user is told when the private mark cannot be kept', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  const lines: string[] = []
+  on('ui.log', (_, e) => { lines.push(String(e.text)); return { value: undefined } })
+  on('state.set', () => ({ deny: 'full' }))
+  await start($, 'startup')
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect(lines.join()).toContain('could not be saved')
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
 })

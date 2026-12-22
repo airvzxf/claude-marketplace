@@ -177,6 +177,30 @@ async function turn ($: any, reason = 'answer') {
   await $.session.state({ status: 'idle' })
 }
 
+test('a question that the new handoff no longer asks is told to the model once, from the handoff right before it', async ($, on) => {
+  const asks = (questions: string) => `# Go on\n\n## Open questions\n${questions}\n\n## Next step\nTask 2.\n`
+  const euros = '- **Q1** (blocks: next step): ¿El informe va en euros o en pesos?'
+  const files: Record<string, string> = {
+    [`${FOLDER}/20261221-120000-bbbbbbbb.md`]: asks('None'),
+    [`${FOLDER}/archive/20261220-120000-aaaaaaaa.claimed-bbbbbbbb.md`]: asks(euros)
+  }
+  world(on, {}, [], '/work/app', files)
+  const write = async () => (await $.classic.PostToolUse({
+    tool_name: 'Bash', tool_input: {}, tool_response: '', tool_use_id: 't', session_id: 'bbbbbbbb-0000'
+  } as never)).additionalContext ?? []
+
+  expect((await write())[0]).toContain('- Q1 (it blocked work): ¿El informe va en euros o en pesos?')
+  expect(await write()).toEqual([])
+  // Written again in this session: compared with this session's earlier one.
+  files[`${FOLDER}/archive/20261221-120000-bbbbbbbb.md`] = asks(`${euros}\n- **Q2** (discussion): ¿Borramos el archivo viejo?`)
+  files[`${FOLDER}/20261221-130000-bbbbbbbb.md`] = asks(euros)
+  delete files[`${FOLDER}/20261221-120000-bbbbbbbb.md`]
+  const [note, ...rest] = await write()
+  expect(note).toContain('- Q2: ¿Borramos el archivo viejo?')
+  expect(note).not.toContain('Q1')
+  expect(rest).toEqual([])
+})
+
 test('alone: after the pause it clears the session, and a refusal is told', alone, async ($, on) => {
   const w = idleWorld(on)
   await turn($)

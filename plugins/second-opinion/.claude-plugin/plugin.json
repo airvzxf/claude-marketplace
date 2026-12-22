@@ -1,23 +1,24 @@
 {
   "name": "second-opinion",
-  "version": "0.3.2",
-  "description": "A second opinion from another vendor's model on your own subscription (Gemini through the agy CLI, or MiniMax and the DeepSeek models it serves), before the first irreversible step of a prompt (push, pull request, release, publish) and at the end of a substantial turn; the model checks each point before it adopts it and shows you what it adopted, discarded and could not verify.",
+  "version": "0.4.0",
+  "description": "A second opinion from another vendor's model on your own subscription (Gemini through the agy CLI, or MiniMax and the DeepSeek models it serves), before the first irreversible step of a prompt (push, pull request, release, publish) and at the end of a substantial turn; the model checks each point before it adopts it, works what holds into the result, and keeps what it did with each point in a local file.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",
   "repository": "https://github.com/airvzxf/claude-marketplace",
   "license": "AGPL-3.0-or-later",
+  "types": "./types/index.d.ts",
   "keywords": ["second-opinion", "review", "gemini", "agy", "minimax", "deepseek", "mod"],
   "userConfig": {
     "model": {
       "type": "string",
       "title": "Model",
-      "description": "The model asked at the gates (push, pull request, release, publish, handoff) and when you ask for an opinion; several, separated by spaces, are asked in parallel. The effort is the name's last word (gemini-4-neon-high, gemini-4-neon-xhigh). A name starting with MiniMax- or DeepSeek- goes to the MiniMax API (key from MINIMAX_API_KEY or ~/.mmx/config.json), e.g. MiniMax-M4-medium or DeepSeek-Flash-medium.",
+      "description": "The model asked before an irreversible step (push, pull request, release, publish) and when you ask for an opinion; several, separated by spaces, are asked in parallel. The effort is the name's last word (gemini-4-neon-high, gemini-4-neon-xhigh). A name starting with MiniMax- or DeepSeek- goes to the MiniMax API (key from MINIMAX_API_KEY or ~/.mmx/config.json), e.g. MiniMax-M4-medium or DeepSeek-Flash-medium.",
       "default": "gemini-4-neon-high"
     },
     "stopModel": {
       "type": "string",
       "title": "End-of-turn model",
-      "description": "The model or models, separated by spaces, asked at the end of a substantial turn, when nothing has left the machine yet. Several are asked in parallel with the same brief, for instance a cheaper model with the main one beside it as a control. Empty: the Model setting.",
+      "description": "The model or models, separated by spaces, asked at the end of substantial work, a handoff included, where no irreversible step waits. Several are asked in parallel with the same brief, for instance a cheaper model with the main one beside it as a control. Empty: the Model setting.",
       "default": ""
     },
     "minReplyChars": {

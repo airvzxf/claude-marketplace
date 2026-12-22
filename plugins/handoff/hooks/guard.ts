@@ -60,6 +60,8 @@ export const boundaryRule = (alone: boolean) =>
   'instead of starting the next task or asking the user what to do next; put that question in the handoff. ' +
   'A task boundary is when the task is finished and validated. A task includes its routine follow-up chain ' +
   '(commit, push, pull request, CI, merge, pull, tag or release and its CI): never hand off between its links. ' +
+  'The handoff is the last file you write: any review of the work, and the changes it brings, come before it; then one ' +
+  'final summary of the whole work. ' +
   (alone
     ? 'If the handoff says the work can continue alone, the plugin clears the session and resumes it by itself.'
     : 'Then tell the user to run /clear and type "continue".')

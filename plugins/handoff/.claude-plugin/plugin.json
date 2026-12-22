@@ -1,6 +1,6 @@
 {
   "name": "handoff",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",

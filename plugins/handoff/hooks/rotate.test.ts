@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { continueAlone, decide, type Facts } from './rotate'
+import { continueAlone, decide, type Facts, offGoal } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
   `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
@@ -35,6 +35,22 @@ test('the handoff decides: only a clear yes continues', () => {
   expect(reason(facts({}, text().replace(/- Continue.*\n/, '')))).toContain('does not say')
   expect(continueAlone(text('**yes**'))?.yes).toBe(true)
   expect(continueAlone(`${text().replace(/- Continue.*\n/, '')}\n- Continue alone: yes\n`)).toBeUndefined()
+})
+
+test('a next step that serves nothing in the request stops, even when it may go on alone', () => {
+  const serves = (line: string) => text().replace('- Continue', `- Next step serves: ${line}\n- Continue`)
+  expect(reason(facts({}, serves('nothing, a branch to publish in another project'))))
+    .toBe('the next step is not part of what you asked for: a branch to publish in another project')
+  expect(reason(facts({}, serves('`nothing`')))).toBe('the next step is not part of what you asked for')
+  expect(offGoal(serves('**nada** (un arreglo en otro proyecto)'))).toBe('un arreglo en otro proyecto')
+  expect(offGoal(serves('"add slugify" | nothing (left by a test)'))).toBe('left by a test')
+  expect(offGoal(serves('"nothing – a bug in another project"'))).toBe('a bug in another project')
+  expect(decide(facts({}, serves('"add slugify"'))).action).toBe('rotate')
+  expect(decide(facts({}, serves('"accept red | none | blue"'))).action).toBe('rotate')
+  expect(decide(facts({}, serves('"print nothing, not even a warning"'))).action).toBe('rotate')
+  // A brief from before this line existed goes on, and so does one that only names it further down.
+  expect(offGoal(text())).toBeUndefined()
+  expect(offGoal(`${text()}\n- Next step serves: nothing, x\n`)).toBeUndefined()
 })
 
 test('a next step that is missing or waits on a question stops, whatever the header says', () => {

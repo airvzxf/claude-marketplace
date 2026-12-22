@@ -35,6 +35,15 @@ export function continueAlone (text: string): { yes: boolean; why: string } | un
   return { yes, why: yes ? '' : value.replace(/^no\b[\s:,.;—-]*/i, '').replace(/^\((.*)\)\.?$/, '$1') }
 }
 
+/** What the next step is when the header says `- Next step serves: nothing, <what>`; undefined when it serves the request or the line is missing. */
+export function offGoal (text: string): string | undefined {
+  const head = text.split('\n## ')[0] ?? ''
+  const value = /^- Next step serves:(.*)$/m.exec(head)?.[1]?.replace(/[*`]/g, '').trim() ?? ''
+  // A model may fill in both choices: a quote of the request, then `| nothing (...)`. The doubt stops.
+  const what = /(?:^["“«]?|["”»]\s*\|\s*)(?:nothing|none|nada)\b[\s:,.;–—-]*(.*)$/i.exec(value)?.[1]
+  return what?.replace(/["”»]$/, '').replace(/^\((.*)\)\.?$/, '$1')
+}
+
 /** A next step that opens by waiting on a question ("After Q1", "Blocked: Q1"), in the languages seen; one that only names it goes on. */
 const WAITS = /^[\W_]*(?:(?:after|once|when|wait(?:s|ing)?|tras|después de|cuando|esper(?:a|ar|ando))\s[^.:;,\n]*|(?:blocked|bloquead[oa])\b[^.;,\n]*)\bQ\d+\b/i
 
@@ -47,6 +56,8 @@ export function decide (f: Facts): Decision {
   const alone = continueAlone(handoff.text)
   if (!alone) return stop('the handoff does not say whether the work can continue alone')
   if (!alone.yes) return stop(alone.why || 'the handoff needs you')
+  const aside = offGoal(handoff.text)
+  if (aside !== undefined) return stop(`the next step is not part of what you asked for${aside ? `: ${aside}` : ''}`)
   const step = section(handoff.text, 'Next step')
   if (!step) return stop('the handoff has no next step')
   if (WAITS.test(step)) return stop('the next step depends on an open question')

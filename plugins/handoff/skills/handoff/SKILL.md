@@ -79,8 +79,11 @@ work:
    a failing check) before doing anything else.
    Its "Lasting facts" are the lasting facts of every earlier session of
    this work.
-4. Say in two or three lines where the work stands and what the next step
-   is.
+4. Say in two or three lines where the work stands, what the next step is
+   and which words of the original request it serves. Judge that yourself,
+   as `Next step serves` is judged in Mode 2, whatever the handoff says: when
+   it serves nothing, whether it goes on here is an open question, even if
+   the handoff does not ask it.
 5. With `unattended`, the plugin started this session by itself and the user
    may not be there. Skip the rest of this point: do not ask the open
    questions, carry them unchanged to the next handoff, and go to point 6.
@@ -90,10 +93,10 @@ work:
      "Lasting facts" when they gave it).
    - A next step or a task that waits on a question (`After Qn`,
      `blocked: Qn`, "ask the user") still waits. If the next step turns out
-     to need an answer or a permission, do not guess: do what does not depend
-     on it, then write the handoff with the question and
-     `Continue alone: no`. Do the same, before any work, when point 3 found a
-     mismatch you cannot explain.
+     to need an answer or a permission, or to serve nothing in the original
+     request, do not guess: do what does not depend on it, then write the
+     handoff with the question and `Continue alone: no`. Do the same, before
+     any work, when point 3 found a mismatch you cannot explain.
 
    Without it, open questions come before any work. If "Open questions" lists
    anything other than `None`:
@@ -191,7 +194,8 @@ a brief for a colleague, not a log. Facts the next session can get from
 # <goal in one line>
 
 - Date: <YYYY-mm-dd HH:MM>  Directory: <cwd>  Branch: <branch> @ <short sha>
-- Original request: <the user's request, in their words; shortened only if long>
+- Original request: <the goal, in the user's words; shortened only if long>
+- Next step serves: "<the words of the original request it works for>"
 - Continue alone: yes | no (<why>)
 
 ## Status
@@ -227,14 +231,30 @@ a brief for a colleague, not a log. Facts the next session can get from
 Rules for the content:
 
 - Every "done" row has evidence: the command and its result, or a commit.
+- `Original request` is the goal every later session is measured against:
+  copy it word for word from the handoff this session resumed. Add to it, with
+  the date, only a goal the user set later; an answer to your question or an
+  OK to one step is not a goal. When the user moves on to other work, that
+  request replaces it.
+- `Next step serves` compares the next step with the goal in `Original
+  request`, not with what the user allowed. When it is follow-up work that a
+  test or a side step left behind in another project, such as a branch to
+  publish or a bug to fix there, no words of the goal ask for it, even when
+  the user said yes to it. Take a pending task that does serve the goal as the
+  next step instead. With none left, the line is
+  `- Next step serves: nothing, <what it is>` (`nothing` in English: the plugin
+  reads it), and whether it goes on here is an open question that blocks the
+  next step: A) in a session of its own, in its project, with a prompt you
+  leave ready (recommended) · B) here · C) leave it. Once the user chooses
+  "here", that work is part of the goal: add it to `Original request`.
 - `Continue alone` is read by the plugin: write `yes` or `no (<why>)`, those
   words in English, the reason in the user's language. Going on alone is
   @HANDOFF_ALONE@ in this session; when it is on, the user turned it on so that
   the tasks they already asked for follow one another, each in its own session,
   without them. So the default is `yes` while such a task is left. Write `no`
   only when no such task is left, or when the next step was never asked for,
-  waits on an open question, needs a permission the user has not given, or
-  something of this session is still running or failing.
+  serves `nothing`, waits on an open question, needs a permission the user has
+  not given, or something of this session is still running or failing.
   These are not reasons for `no`: "one task per session" or "only task 1 now"
   (the next session is the next task's turn), an open question that blocks
   only a later task, or not having asked "shall I start task 2?".

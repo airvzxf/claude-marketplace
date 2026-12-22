@@ -86,10 +86,11 @@ class Case(unittest.TestCase):
         os.utime(path, (self.now - ago, self.now - ago))
         return path
 
-    def run_it(self, *args, code=0):
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+    def run_it(self, *args, code=0, **more):
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8", **more}
         r = subprocess.run(["python3", "-B", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, code, r.stderr)
+        self.stderr = r.stderr
         return r.stdout
 
     def sent(self):
@@ -263,6 +264,83 @@ class Live(Case):
         self.live("busy", 1 * MIN)
         self.transcript(*self.start, ago=1 * MIN)
         self.assertIn("works alone: busy (1 min)", self.run_it())
+
+
+class Json(Case):
+    """The same list, for other programs."""
+
+    def setUp(self):
+        super().setUp()
+        self.start = [self.rule(20 * MIN), self.unattended(20 * MIN)]
+
+    def listed(self, **env):
+        return json.loads(self.run_it("--json", **env), parse_constant=self.fail)
+
+    def assertOne(self, since, **fields):
+        found = self.listed()
+        self.assertAlmostEqual(found[0].pop("since"), self.now - since, delta=1)
+        self.assertEqual(found, [{"session_id": SID, "title": "Demo · my project · aaaaaaaa", "cwd": str(self.cwd), **fields}])
+
+    def test_one_with_a_problem_says_why_and_every_way_to_go_on(self):
+        self.transcript(*self.start)
+        path = self.handoff("yes", 6 * MIN)
+        self.live("idle", 5 * MIN)
+        self.assertOne(5 * MIN, raw_status="idle", needs_you=True, fault=True,
+                       reason="left its next task ready, but did not go on: no reason was given",
+                       how=[{"where": "in its terminal", "what": f"/clear, and then: /handoff:handoff resume {path}"},
+                            {"where": "in a new terminal", "what": f"cd '{self.cwd}' && claude '/handoff:handoff resume {path}'"}])
+
+    def test_one_that_stopped_where_it_should_is_not_a_fault(self):
+        self.transcript(*self.start)
+        path = self.handoff("no (waits for Q1)", 5 * MIN)
+        self.live("idle", 6 * MIN)
+        self.assertOne(5 * MIN, raw_status="idle", needs_you=True, fault=False, reason="stopped and waits for you: waits for Q1",
+                       how=[{"where": "in a new terminal", "what": f"cd '{self.cwd}' && claude '/handoff:handoff resume {path}'"}])
+
+    def test_one_that_is_fine_has_the_same_keys(self):
+        self.transcript(*self.start, ago=1 * MIN)
+        self.live("busy", 1 * MIN)
+        self.assertOne(1 * MIN, raw_status="busy", needs_you=False, fault=False, reason=None, how=[])
+
+    def test_nothing_but_the_list_even_with_the_timer_off(self):
+        self.fake("systemctl", "exit 3")
+        self.assertEqual(self.run_it("--json"), "[]\n")
+        self.transcript(*self.start)
+        self.assertEqual([(x["session_id"], x["raw_status"]) for x in self.listed()], [(SID, None)])
+
+    def test_it_does_not_go_with_notify(self):
+        self.transcript(*self.start)
+        self.assertEqual(self.run_it("--json", "--notify", code=2), "")
+        self.assertIn("not allowed with argument", self.stderr)
+        self.assertEqual(self.sent(), [])
+        self.assertFalse((self.home / ".local/state/handoff-watch").exists())
+
+    def test_the_same_sessions_in_the_same_order_as_the_text(self):
+        old, new, ready, fine, done, mine = (f"{n}0000000-0000-4000-8000-000000000006" for n in "531426")
+        for sid, ago in ((old, 30), (new, 10), (ready, 20), (fine, 1), (done, 10)):
+            self.transcript(*self.start, sid=sid, ago=ago * MIN)
+        self.transcript(self.person(20 * MIN), sid=mine)
+        self.handoff("no (done)", 5 * MIN, f"20261221-110000-{ready[:8]}.md")
+        self.handoff("yes", 5 * MIN, f"archive/20261221-110000-{done[:8]}.claimed-cccccccc.md")
+        self.live("busy", 1 * MIN, sid=mine)
+        record = self.home / f".claude/sessions/{os.getpid()}.json"
+        record.rename(record.with_name("1.json"))
+        self.live("busy", 1 * MIN, sid=fine)
+        found = self.listed()
+        self.assertEqual([x["session_id"] for x in found], [new, old, ready, fine])
+        self.assertEqual([x["title"] for x in found], re.findall(r"^[✗◆●] (.+)$", self.run_it(), re.M))
+
+    def test_odd_characters_leave_it_clean_and_valid(self):
+        self.cwd = self.home / "ñ\udcff\x1b[2J\n\u202eb"      # the second one is a byte that is not UTF-8
+        self.cwd.mkdir()
+        self.transcript({"type": "custom-title", "customTitle": "é\ud800\x9b\nx"},
+                        self.rule(20 * MIN), self.unattended(20 * MIN))
+        clean = f"{self.home}/ñ[2J b"
+        found = self.listed(PYTHONIOENCODING="latin-1")[0]
+        self.assertEqual((found["title"], found["cwd"]), ("é x · ñ[2J b · aaaaaaaa", clean))
+        self.assertEqual(found["how"][0]["what"], f"cd '{clean}' && claude --resume {SID} 'Go on where you left off.'")
+        self.live("bu\ud800\x1bsy", 1 * MIN)
+        self.assertEqual(self.listed()[0]["raw_status"], "busy")
 
 
 class Notify(Case):

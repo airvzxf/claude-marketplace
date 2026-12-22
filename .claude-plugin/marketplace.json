@@ -21,7 +21,7 @@
       "name": "handoff",
       "source": "./plugins/handoff",
       "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows.",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "category": "productivity"
     },
     {
@@ -35,7 +35,7 @@
       "name": "agent-box",
       "source": "./plugins/agent-box",
       "description": "Claude Code inside a box (Anthropic's sandbox runtime srt, or a Podman container with the project's tools), on its own clone of a project: no signing key, no GitHub access, none of your other files. From outside, read the branch it leaves, then sign it, push it and open its pull request with one command.",
-      "version": "0.1.5",
+      "version": "0.2.0",
       "category": "productivity"
     }
   ]

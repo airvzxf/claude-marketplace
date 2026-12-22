@@ -86,7 +86,7 @@ work:
    and which words of the original request it serves. Judge that yourself,
    as `Next step serves` is judged in Mode 2, whatever the handoff says: when
    it serves nothing, whether it goes on here is an open question, even if
-   the handoff does not ask it.
+   the handoff does not ask it.@HANDOFF_BOX_WHO@
 5. With `unattended`, the plugin started this session by itself and the user
    may not be there. Skip the rest of this point: do not ask the open
    questions, carry them unchanged to the next handoff, and go to point 6.
@@ -125,7 +125,7 @@ work:
    PR, CI, merge, release) when it has one, in this session. Do not
    re-read files the handoff says are understood unless the next step
    needs them. When it is done, write a new handoff (see "When to write
-   one") instead of asking the user what is next.
+   one") instead of asking the user what is next.@HANDOFF_BOX@
 
 ## Mode 2: write a handoff (default)
 

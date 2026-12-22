@@ -13,6 +13,16 @@ test('the skill\'s placeholders become the folder, quoted for single quotes, and
   expect(fillSkill('@HANDOFF_FOLDER@ @HANDOFF_ALONE@', undefined, false)).toBe('@HANDOFF_FOLDER@ off')
 })
 
+test('the rule of the boxes is in the skill only when they are on', async () => {
+  const text = 'the handoff does not ask it.@HANDOFF_BOX_WHO@\n5. With...\nwhat is next.@HANDOFF_BOX@\n\n## Mode 2'
+  expect(fillSkill(text, '/x', true)).toBe('the handoff does not ask it.\n5. With...\nwhat is next.\n\n## Mode 2')
+  const on = fillSkill(text, '/x', true, true)
+  expect(on).toContain('what is next.\n\n   Boxes are on in this session: ')
+  expect(on).toContain('the id of its session.\n\n## Mode 2')
+  expect(on).toContain('does not ask it.\n   Say there too who writes the next step, a box or this session')
+  expect(on).not.toContain('@HANDOFF')
+})
+
 test('handoffs live under XDG_STATE_HOME, else ~/.local/state', async () => {
   expect(handoffRoot('/state', '/home/me')).toBe('/state/claude-handoffs')
   expect(handoffRoot(undefined, '/home/me/')).toBe('/home/me/.local/state/claude-handoffs')

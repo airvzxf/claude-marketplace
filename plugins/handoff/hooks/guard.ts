@@ -15,11 +15,46 @@ export const projectSlug = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
 export const FOLDER_PLACEHOLDER = '@HANDOFF_FOLDER@'
 /** Where it names whether the plugin goes on alone after a handoff: `on` or `off`. */
 export const ALONE_PLACEHOLDER = '@HANDOFF_ALONE@'
+/** The end of the step that does the work: where it says when an `agent-box` does it instead, or nothing. */
+export const BOX_PLACEHOLDER = '@HANDOFF_BOX@'
 
-/** The skill's text with the session's folder, quoted for single quotes in a shell, and mode; without a folder, its placeholder stays. */
-export const fillSkill = (text: string, folder: string | undefined, alone: boolean) =>
-  text.replaceAll(FOLDER_PLACEHOLDER, folder?.replaceAll("'", "'\\''") ?? FOLDER_PLACEHOLDER)
+/** The end of the point that says where the work stands: with boxes on, the session says there who does the step. */
+export const WHO_PLACEHOLDER = '@HANDOFF_BOX_WHO@'
+
+/** Said before the work starts: a small model that only reads the rule forgets it by the time it does the step. */
+const WHO_RULE = `
+   Say there too who writes the next step, a box or this session, and the
+   condition of the list in point 6 that decides it.`
+/** When a session that resumed a handoff gives the step to a box. How is in the skill of the `agent-box` plugin. */
+const BOX_RULE = `
+
+   Boxes are on in this session: when the main part of the step is code
+   that fits in a clone of this repository, an \`agent-box\` writes it and
+   this session directs. Give it to a box when all of this holds:
+   - its main part is changing files of this repository;
+   - it starts from the default branch of \`origin\`, or from a branch that
+     already lives in that box;
+   - its checks run inside a clone: no installing, desktop, hardware,
+     services, accounts or other sessions;
+   - it needs no answer from the user halfway.
+   When one fails, do the step here. That it is quick is no reason to skip
+   the box. Split a mixed step: the code in the box, the rest here, once
+   you have read the branch. How to do it: the \`agent-box:agent-box\` skill,
+   "Giving a task to a box yourself". When no box can do it (that skill is
+   missing, the box is busy, does not open, fails or lacks a tool), do the
+   step here and say so in the final summary.
+   Until the chain is closed (branch not published, pull request open, CI
+   red), the handoff names the box, the branch and the id of its session.`
+
+/**
+ * The skill's text with the session's folder, quoted for single quotes in a shell, its mode, and the rule of the boxes
+ * when they are on; without a folder, its placeholder stays.
+ */
+export const fillSkill = (text: string, folder: string | undefined, alone: boolean, boxes = false) =>
+  text.replaceAll(FOLDER_PLACEHOLDER, () => folder?.replaceAll("'", "'\\''") ?? FOLDER_PLACEHOLDER)
     .replaceAll(ALONE_PLACEHOLDER, alone ? 'on' : 'off')
+    .replaceAll(WHO_PLACEHOLDER, boxes ? WHO_RULE : '')
+    .replaceAll(BOX_PLACEHOLDER, () => boxes ? BOX_RULE : '')
 
 /** The root of every project's handoffs: `$XDG_STATE_HOME/claude-handoffs`, else `~/.local/state/claude-handoffs`. */
 export const handoffRoot = (xdgStateHome: string | undefined, home: string) =>

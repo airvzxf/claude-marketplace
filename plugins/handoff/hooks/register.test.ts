@@ -5,8 +5,11 @@ import { resume } from './register'
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
 
-function world (on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true) {
-  mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state' })
+function world (
+  on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
+  env: Record<string, string> = {}
+) {
+  mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state', ...env })
   // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
   on('session.root', () => ({ value: root }))
   on('fs.stat', (_, e) => ({
@@ -119,6 +122,24 @@ test('the handoff skill gets this session\'s folder, links resolved', async ($, 
   expect((await $.skill.prompt(skill)).text).toBe(`d='${FOLDER}'\ncd sub`)
   const other = { skill: 'commit', text: 'Write the commit.' } as never
   expect((await $.skill.prompt(other)).text).toBe('Write the commit.')
+})
+
+const boxed = { skill: 'handoff', text: "d='@HANDOFF_FOLDER@'\nnext.@HANDOFF_BOX@", pluginName: 'handoff' } as never
+const boxesOn = { options: { useAgentBox: true } }
+
+test('the skill says nothing of boxes unless `useAgentBox` is on', async ($, on) => {
+  world(on, {})
+  expect((await $.skill.prompt(boxed)).text).toBe(`d='${FOLDER}'\nnext.`)
+})
+
+test('with `useAgentBox` on, the skill says when a step goes to a box', boxesOn, async ($, on) => {
+  world(on, {})
+  expect((await $.skill.prompt(boxed)).text).toContain('next.\n\n   Boxes are on in this session: ')
+})
+
+test('inside a box the skill says nothing of boxes', boxesOn, async ($, on) => {
+  world(on, {}, [], '/work/app', undefined, true, { AGENT_BOX: 'srt-1' })
+  expect((await $.skill.prompt(boxed)).text).toBe(`d='${FOLDER}'\nnext.`)
 })
 
 test('the tool call that writes the handoff gets the facts of the one it claimed, once', async ($, on) => {

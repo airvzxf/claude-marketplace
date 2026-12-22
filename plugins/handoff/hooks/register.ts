@@ -16,7 +16,8 @@ import { type Decision, decide, isPerson } from './rotate'
 // handoff written, the mod adds to it the "Lasting facts" of the one it goes on from, and names to the model the
 // open questions of that one that it no longer asks. With `autoContinue`
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
-// the session and resumes the handoff in the new one; `rotate.ts` holds the rules.
+// the session and resumes the handoff in the new one; `rotate.ts` holds the rules. With `useAgentBox` on, the skill's
+// text also says when the resumed step goes to a box of the `agent-box` plugin.
 
 type Levels = { model: Level; person: Level }
 type Guard = {
@@ -72,6 +73,7 @@ export const register: Register = (on, options) => {
     background: 0,
     rotations: 0
   }
+  const useBoxes = options?.useAgentBox === true
   // The session this Claude Code process ran last: after a /clear, the one whose handoff to point at.
   let lastSession: string | undefined
 
@@ -152,7 +154,9 @@ export const register: Register = (on, options) => {
   on('skill.prompt', async ($, e, next) => {
     const result = await next(e)
     if (!result.text.includes(FOLDER_PLACEHOLDER)) return result
-    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled) }
+    // Inside a box the step is done there: a box opens no other.
+    const boxes = useBoxes && !(await $.env.get('AGENT_BOX'))
+    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes) }
   })
 }
 

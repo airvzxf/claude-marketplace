@@ -107,6 +107,7 @@ Long sessions cost more per turn and work worse. `handoff` moves the work to a f
   - It also stops, and says why in the transcript, when: the turn failed; the next step is missing, opens by waiting on a question (`After Q1`) or is the same as in the brief before; the brief says it serves nothing you asked for; background work is still running; a file was edited after the brief was written (a change made from a shell command is not seen); there is text in the prompt box; or 10 sessions went by without a prompt of yours. After an interrupted turn it does nothing. To keep the session, type anything in the box during the pause.
   - Turn it on in `/config` (`autoContinue`, with `maxAutoSessions` and `autoDelaySeconds`), or for one run of Claude Code, with the sessions it starts by itself: `claude --settings '{"pluginConfigs": {"handoff@airvzxf": {"options": {"autoContinue": true}}}}'`. It does not change the permission mode: where a tool call asks for permission, the work waits for you there.
   - To hear about a session that stopped where it should not, with the command that picks it up again, add the [`handoff-watch`](#command-line-tools) timer.
+- **Code in a box** (`useAgentBox`, off by default; needs the [`agent-box`](#agent-box) plugin): a session that resumes a brief stays outside and directs. When the step is code that fits in a clone of the repository, it gives it to a box, reads the branch the box leaves, asks for the second opinion on it, publishes it if you already allowed that, follows the CI and writes the next brief. It does the step itself when it goes on from a branch the box does not have, needs your desktop, hardware, accounts or an answer from you, or when the box does not open; the model makes that judgement.
 - **Language**: the brief keeps the section headings in English and writes the rest in your language.
 
 ```
@@ -133,11 +134,13 @@ Claude Code inside a box, so it can work alone without reaching the rest of your
 
 ```
 agent-box open srt "Fix the retry loop"        # or: agent-box open podman "..."
+agent-box run srt task.txt                     # the same with nobody at the terminal: waits, and prints the box's report
 agent-box show srt fix/retry-loop              # its commits, warnings and whole diff; nothing leaves the machine
 agent-box publish srt fix/retry-loop <commit>  # sign, push and open the pull request (or update it)
 ```
 
 - **Two boxes**, one of each kind per project, which can be open at once. `srt` is Anthropic's [sandbox runtime](https://github.com/anthropic-experimental/sandbox-runtime): it opens at once with the tools of your machine, and its network reaches only a list of domains. `podman` is a rootless container with the project's own tools, from a `Containerfile` kept outside the repository; its network is open.
+- **With nobody at the terminal**: `agent-box run` gives the box a task written in a file and ends with its report, the permissions it was denied and the command that goes on with it. Nobody can answer inside, so what needs a permission is denied; a time limit (`--minutes`, 60) keeps a loop from spending your quota. The Claude outside can use it to give a box the code of a task, read the branch and publish it; with [`handoff`](#handoff) and its `useAgentBox` setting it does so by itself.
 - **What goes in**: the Claude login, without the token that renews it (the host renews it and the box gets the new one), and, read-only, your `CLAUDE.md`, `settings.json`, plugins, skills, agents, commands, hooks and rules. The box writes only in its own folder, its own transcripts and its own `handoff` briefs. `agent-box check srt|podman` tries from inside what it should and should not reach.
 - **What comes out**: only the commit that `show` printed can be published, even if the box went on working. `show` marks what deserves a look (workflows, build scripts, agent instructions, links, binaries, someone else as the author, invisible characters). A second `publish` adds commits without rewriting those already out (it says so when the box itself changed them), and never overwrites a push of someone else.
 - **Works with the other plugins**: `sessions` and `handoff-watch` see the sessions of a box; `second-opinion` reaches Gemini through a bridge on the host, because `agy` keeps its login in the desktop's keyring.

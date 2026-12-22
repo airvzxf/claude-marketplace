@@ -9,7 +9,13 @@ test('irreversible shell steps are recognised wherever they sit in a command lin
     'git tag -s v1.2.3 -m "v1.2.3" && git push origin v1.2.3', 'gh pr create --title x --body y',
     'gh pr merge 12 --squash', 'gh release create v1.0.0', 'gh repo archive owner/repo --yes',
     'cargo publish', 'npm publish', 'podman push img', 'cd /repo; gh issue comment 3 --body ok',
-    'GIT_SSH_COMMAND=ssh git push', 'git -c push.default=current --no-pager push', 'timeout 60 git push'
+    'GIT_SSH_COMMAND=ssh git push', 'git -c push.default=current --no-pager push', 'timeout 60 git push',
+    'agent-box publish srt fix/x 1a2b3c4 --title "x" --body /tmp/b.md', 'cd /repo && agent-box  publish podman fix/x 1a2b3c4',
+    'plugins/agent-box/bin/agent-box publish srt fix/x 1a2b3c4', '~/bin/agent-box publish srt fix/x 1a2b3c4',
+    "'/home/my dir/agent-box' publish srt fix/x 1a2b3c4", '"$HOME/bin/agent-box" publish srt fix/x 1a2b3c4',
+    'bash "/home/my dir/agent-box" publish srt fix/x 1a2b3c4', '"agent-box" publish srt fix/x 1a2b3c4',
+    '"$HOME"/bin/agent-box publish srt fix/x 1a2b3c4', '/home/my\\ dir/agent-box publish srt fix/x 1a2b3c4',
+    'agent-box publish srt fix/x 1a2b3c4 --dry-run', 'agent-box publish'
   ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, true])
 })
 
@@ -17,14 +23,19 @@ test('ordinary commands pass', async () => {
   for (const command of [
     'git status', 'git log --oneline -5', 'gh pr view 12', 'gh pr checks 12 --watch', 'gh run watch 1',
     'echo "git push later"', 'grep -n push README.md', 'git commit -m "push the guard"', 'cargo build',
-    'git -C push status', 'gitk push', 'git pushx'
+    'git -C push status', 'gitk push', 'git pushx', 'agent-box show srt publish', 'agent-box open srt "publish it"',
+    'agent-box build', 'agent-box check podman', 'agent-box --help', 'my-agent-box publish', 'cat bin/agent-box publish',
+    'echo "agent-box publish later"', 'ls agent-box/publish', '"/home/my agent-box" publish',
+    '"agent-box publish" pushes the branch', "'/x/agent-box publish'", 'agent-box publish-check', 'agent-box/x publish'
   ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, false])
 })
 
 test('long, crafted command lines are matched in linear time', async () => {
   const start = Date.now()
-  for (const piece of ['!== ', '-- -', ' -C --=!', 'a=b=', "timeout '", 'x ']) {
-    const command = `git ${piece.repeat(5000)}`
+  const crafted = ['!== ', '-- -', ' -C --=!', 'a=b=', "timeout '", 'x '].map(piece => `git ${piece.repeat(5000)}`)
+  crafted.push(...["'", '"', ''].map(quote => quote + '/agent-box'.repeat(5000)), `agent-box${' '.repeat(50000)}`,
+    ...["''", '""', "'a'\"b\"", '\\ ', "a'"].map(piece => piece.repeat(20000)))
+  for (const command of crafted) {
     expect(isIrreversibleCommand(command)).toBe(false)
     expect(isAskCommand(command)).toBe(false)
   }

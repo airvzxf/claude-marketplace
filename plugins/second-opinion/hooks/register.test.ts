@@ -12,12 +12,17 @@ function world (on: On, env: Record<string, string> = {}, marker = false) {
   })
   // No settings hook beneath: each classic event answers nothing of its own.
   for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop'] as const) on(`classic.${event}`, () => ({}))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('tool.call', () => ({ result: 'ran' }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('skill.prompt', (_, e) => ({ text: e.text }))
 }
 
-const prompt = ($: Engine) => $.classic.UserPromptSubmit({ prompt: 'go' } as never)
+// The engine raises both for every prompt, a background task's notification included, the classic one last.
+const prompt = async ($: Engine, kind = 'composer', turnId?: string) => {
+  await $.prompt.submit({ text: 'go', wait: false, origin: { kind }, turnId } as never)
+  await $.classic.UserPromptSubmit({ prompt: 'go' } as never)
+}
 const stop = ($: Engine, message = LONG, active = false) =>
   $.classic.Stop({ stop_hook_active: active, last_assistant_message: message } as never)
 const edit = ($: Engine, file_path = '/work/app/src/a.rs', agent_id?: string) =>
@@ -77,6 +82,41 @@ test('the first irreversible step of a prompt is denied once, then the stop is n
   // A subagent's push is not gated.
   await prompt($)
   expect((await bash($, 'git push', 'subagent-1')).deny).toBeUndefined()
+})
+
+test('a background task that ends does not close the gate again', async ($, on) => {
+  world(on)
+  await prompt($)
+  expect((await bash($, 'git push')).deny).toContain('one-time gate')
+  // It ends while the turn runs, then once the session is idle.
+  await prompt($, 'task-notification', 'turn-1')
+  expect((await bash($, 'gh pr merge 12 --squash')).deny).toBeUndefined()
+  expect((await stop($)).block).toBeUndefined()
+  await prompt($, 'task-notification')
+  expect((await bash($, 'git push origin v1.0.0')).deny).toBeUndefined()
+  expect((await stop($)).block).toBeUndefined()
+  await prompt($)
+  expect((await bash($, 'git push')).deny).toContain('one-time gate')
+})
+
+test('a background task that ends keeps what the prompt had: the opinion asked, or the reminder still owed', async ($, on) => {
+  world(on)
+  await prompt($)
+  await ran($, `${ASK} /tmp/brief.md`)
+  await prompt($, 'task-notification')
+  expect((await bash($, 'git push')).deny).toBeUndefined()
+  await prompt($)
+  expect((await stop($, 'Started.')).block).toBeUndefined()
+  await prompt($, 'task-notification')
+  expect((await bash($, 'git push')).deny).toContain('one-time gate')
+})
+
+test('every other prompt closes the gate again, whoever sent it', async ($, on) => {
+  world(on)
+  for (const kind of ['composer', 'bridge', 'sdk', 'plugin', 'peer', 'scheduled-trigger', 'auto-continuation', 'unclassified']) {
+    await prompt($, kind)
+    expect([kind, (await bash($, 'git push')).deny === undefined]).toEqual([kind, false])
+  }
 })
 
 test('reading ask.sh does not count as asking', async ($, on) => {

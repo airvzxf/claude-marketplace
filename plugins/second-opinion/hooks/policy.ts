@@ -1,4 +1,5 @@
 // What the second-opinion mod decides, kept apart from the engine so it can be tested alone.
+import { commandsOf } from './shell'
 
 /** What the mod knows about the prompt in progress. */
 export type Turn = {
@@ -32,17 +33,14 @@ export const MODEL_PLACEHOLDER = '@SECOND_OPINION_MODEL@'
 /** The marker file, under a project's root, that turns the mod off for that project. */
 export const PROJECT_OFF_MARKER = '.claude/second-opinion.off'
 
-// Each part of a shell command line, split on the operators that join commands.
-const parts = (command: string) => command.split(/&&|\|\||[;|\n&]/)
-
 // Every pattern below is anchored and has no nested or overlapping repetition, so it runs in linear time on any
 // command line: these run on each shell command the model sends.
 const ASSIGNMENT = /^[A-Za-z_]\w*=\S*\s+/
 const LAUNCHER = /^(?:(?:bash|sh|exec|command|time)\s+|timeout\s+\S+\s+)/
 
-/** A part of a command line from its command word on: the variable assignments and launchers before it dropped. */
-function commandOf (part: string): string {
-  let rest = part.trimStart()
+/** A command from its command word on: the variable assignments and launchers before it dropped. */
+function wordsOf (command: string): string {
+  let rest = command.trimStart()
   for (let m = ASSIGNMENT.exec(rest) ?? LAUNCHER.exec(rest); m; m = ASSIGNMENT.exec(rest) ?? LAUNCHER.exec(rest)) {
     rest = rest.slice(m[0].length)
   }
@@ -77,8 +75,8 @@ const IRREVERSIBLE: readonly RegExp[] = [
 ]
 
 /** A shell command that sends work out where it cannot be taken back quietly: push, PR, release, publish. */
-export const isIrreversibleCommand = (command: string) => parts(command).some(part => {
-  const rest = commandOf(part)
+export const isIrreversibleCommand = (command: string) => commandsOf(command).some(part => {
+  const rest = wordsOf(part)
   return isGitPush(rest) || isBoxPublish(rest) || IRREVERSIBLE.some(re => re.test(rest))
 })
 
@@ -90,7 +88,7 @@ export const isIrreversibleMcpTool = (tool: string) =>
 const ASK_PATH = /^(?:'[^']*|"[^"]*|[^\s'"]*)second-opinion\/ask\.sh['"]?(?:\s|$)/
 
 /** A shell command that runs this mod's ask.sh; reading it (cat, sed, grep, shellcheck) does not count. */
-export const isAskCommand = (command: string) => parts(command).some(part => ASK_PATH.test(commandOf(part)))
+export const isAskCommand = (command: string) => commandsOf(command).some(part => ASK_PATH.test(wordsOf(part)))
 
 /** A tool call that writes or moves a handoff: the handoff skill keeps them under a `claude-handoffs` folder. */
 export function isHandoffStep (tool: string, input: Record<string, unknown>): boolean {

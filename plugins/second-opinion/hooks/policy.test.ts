@@ -30,11 +30,40 @@ test('ordinary commands pass', async () => {
   ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, false])
 })
 
+test('text in quotes is not a step, however it reads', async () => {
+  for (const command of [
+    "grep -rn 'git push\\|npm publish' plugins", 'grep -nE "x|npm publish|git push origin" README.md',
+    "rg 'a;git push origin main' .", 'git commit -m "fix: the gate\n\ngit push origin is not run here"',
+    "git commit -m 'a && gh pr merge 1'", 'echo "it\\"s; npm publish now" && ls', "printf '%s' \"a\n'b'; git push x\"",
+    "echo $'it\\'s; npm publish now'", 'ls # then; git push origin main', "jq '.a | .b' f.json"
+  ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, false])
+})
+
+test('a step is seen beside, after and inside quotes that run it', async () => {
+  for (const command of [
+    "grep 'a|b' f && git push", "echo 'it;s' ; git push origin", 'git commit -m "it\'s done" && git push',
+    "git commit -m \"$(cat <<'EOF'\nfix: it's done\nEOF\n)\" && git push", "cat > b.md <<'X'\nIt doesn't work\nX\ngh pr create -F b.md",
+    "cat <<-X\n\tit's\n\tX\ngit push", 'ls # it\'s here\ngit push # it\'s sent', "echo it's; git push origin",
+    'out="$(cd r && git push origin main 2>&1)"', 'url=$(gh pr create --fill)', 'echo "`git push origin main`"', '(cd r && git push)',
+    "bash -c 'cd r && git push origin main'", 'bash -lc "cd r; git push"', "ssh host 'cd r && git push origin main'",
+    "timeout 60 /bin/sh -c 'git push'", "eval 'git push'", 'cd r && \\\n  git push', 'case $x in a) git push;; esac',
+    'n=$((1<<2))\ngit push', "cat <<<'a' && git push", 'echo $(pwd)#tag; git push', 'echo `pwd`#tag; git push',
+    'out="$(case $x in a) echo 1; git push;; esac)"', "git submodule foreach 'git add -A && git push origin'",
+    "git rebase main --exec 'make && git push origin x'", 'echo "${x:-"it\'s"}" && git push # don\'t'
+  ]) expect([command, isIrreversibleCommand(command)]).toEqual([command, true])
+})
+
+// Whether the text of a here-document should count is a separate decision: it still does.
+test('a line of a here-document still counts', async () => {
+  expect(isIrreversibleCommand("cat > run.sh <<'X'\ncd r\ngit push origin main\nX")).toBe(true)
+})
+
 test('long, crafted command lines are matched in linear time', async () => {
   const start = Date.now()
   const crafted = ['!== ', '-- -', ' -C --=!', 'a=b=', "timeout '", 'x '].map(piece => `git ${piece.repeat(5000)}`)
   crafted.push(...["'", '"', ''].map(quote => quote + '/agent-box'.repeat(5000)), `agent-box${' '.repeat(50000)}`,
-    ...["''", '""', "'a'\"b\"", '\\ ', "a'"].map(piece => piece.repeat(20000)))
+    ...["''", '""', "'a'\"b\"", '\\ ', "a'"].map(piece => piece.repeat(20000)),
+    ...['$(', '"$(', '`', '(', ')', '<<a ', '<<a\n', "<<a\na\n", '# ', "bash '", 'bash "\\"', "sh ''"].map(piece => piece.repeat(4000)))
   for (const command of crafted) {
     expect(isIrreversibleCommand(command)).toBe(false)
     expect(isAskCommand(command)).toBe(false)
@@ -53,7 +82,7 @@ test('ask.sh counts when it runs, wherever it sits in a command line', async () 
   for (const command of [
     `'${ask}' /tmp/b.md`, `${ask} /tmp/b.md gemini-4-neon-xhigh`, `"/home/my dir/second-opinion/ask.sh" b.md`,
     `bash '${ask}' b.md`, `timeout 700 '${ask}' b.md`, `cd /work && '${ask}' b.md 2>&1 | tail -20`,
-    `SECOND=1 '${ask}' b.md`
+    `SECOND=1 '${ask}' b.md`, `out="$('${ask}' b.md)"`, `bash -c "cd /work && '${ask}' b.md"`
   ]) expect([command, isAskCommand(command)]).toEqual([command, true])
 })
 
@@ -61,7 +90,7 @@ test('reading ask.sh or naming it is not asking', async () => {
   const ask = '/home/me/.claude/plugins/cache/m/second-opinion/0.1.0/skills/second-opinion/ask.sh'
   for (const command of [
     `cat '${ask}'`, `sed -n 1,40p ${ask}`, `shellcheck ${ask}`, `grep -n agy "${ask}"`, `ls -l ${ask}`,
-    `echo 'run ${ask} later'`, './ask.sh brief.md', `bash -n ${ask}`, `cp ${ask} /tmp/ask.sh.bak`
+    `echo 'run ${ask} later'`, `echo 'first a; ${ask} b.md'`, './ask.sh brief.md', `bash -n ${ask}`, `bash -n '${ask}'`, `cp ${ask} /tmp/ask.sh.bak`
   ]) expect([command, isAskCommand(command)]).toEqual([command, false])
 })
 

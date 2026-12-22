@@ -2,14 +2,12 @@ import { boundsOf, section } from './guard'
 
 // The "Lasting facts" section, carried from handoff to handoff by the plugin: the model writes only what
 // changed (`- <new fact>`, `- retire F7: <why>`), so no session retypes the list, or drops part of it.
+// The section has no size limit: asked to keep under one, the model shortened facts that still held.
 
 export const FACTS = 'Lasting facts'
-/** Past either of these, the model is asked, once per session, to retire some facts. Nothing is dropped for it. */
-export const MAX_FACTS = 80
-export const MAX_FACTS_CHARS = 12_000
 
 type Fact = { stamp: string; text: string }
-export type Carried = { text: string; kept: number; added: number[]; retired: number[]; problems: string[]; isOver: boolean }
+export type Carried = { text: string; kept: number; added: number[]; retired: number[]; problems: string[] }
 
 const STAMPED = /^\**F(\d+)\**[:.)]?\s+\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
 const NUMBERED = /^\**F(\d+)\**(?:\s*([:.)–—-])\**\s+|\s+(?=[^\p{L}\d]*\p{Lu}))/u
@@ -51,17 +49,19 @@ function retireOf (item: string): { ids: number[]; why: string } | undefined {
  */
 export function carry (handoff: string, sources: readonly string[], stamp: string): Carried {
   const facts = new Map<number, Fact>()
+  const keys = new Set<string>() // of `facts`, which holds no text twice
   const own = itemsOf(handoff)
   const given = sources.map(itemsOf)
   const numbers = [...given.flat().flatMap(item => retireOf(item)?.ids ?? []), ...[...given.flat(), ...own].map(numberOf)]
   const known = Math.max(0, ...numbers)
   let last = known
-  const has = (text: string) => [...facts.values()].some(fact => keyOf(fact.text) === keyOf(text))
+  const has = (text: string) => keys.has(keyOf(text))
   const add = (fact: Fact, id?: number): number | undefined => {
     if (!fact.text || has(fact.text)) return undefined
     const number = id !== undefined && !facts.has(id) ? id : last + 1
     last = Math.max(last, number)
     facts.set(number, fact)
+    keys.add(keyOf(fact.text))
     return number
   }
   const read = (item: string): { id?: number; fact: Fact } => {
@@ -101,6 +101,7 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
       if (fact) lines.push(`- retired F${id}: ${retire!.why || 'no reason given'} (was: ${fact.text})`)
       else if (!written.has(id) && !retired.includes(id) && !before.has(id)) problems.push(`there is no F${id} to retire`)
       if (fact && moved.has(id)) problems.push(`two handoffs had an F${id}: "${fact.text}" is the one retired, and the other is F${moved.get(id)}`)
+      if (fact) keys.delete(keyOf(fact.text))
       facts.delete(id)
       retired.push(id)
     }
@@ -124,8 +125,7 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
     kept,
     added,
     retired,
-    problems,
-    isOver: all.length > MAX_FACTS || all.join('\n').length > MAX_FACTS_CHARS
+    problems
   }
 }
 
@@ -140,16 +140,11 @@ function withSection (handoff: string, body: string): string {
 }
 
 /** What the model is told after the plugin changed its handoff. */
-export function carriedNote (path: string, carried: Carried, isAsking: boolean): string {
+export function carriedNote (path: string, carried: Carried): string {
   const ids = (list: readonly number[]) => list.length ? ` (${list.map(id => `F${id}`).join(', ')})` : ''
-  const notes = [
+  return [
     `[handoff] The plugin completed "${FACTS}" in ${path}: ${carried.kept} carried, ${carried.added.length} new${ids(carried.added)}, ` +
     `${carried.retired.length} retired${ids(carried.retired)}. Do not copy them yourself. The file changed on disk: read it again before editing it.`,
     ...carried.problems.map(problem => `Check: ${problem}.`)
-  ]
-  if (isAsking) {
-    notes.push(`The section is past its limit (${MAX_FACTS} facts or ${MAX_FACTS_CHARS} characters). Add \`- retire F<n>: <why>\` lines to it for ` +
-      'facts of finished work and for several that one new line can say together. Keep how the user works and what they forbid.')
-  }
-  return notes.join('\n')
+  ].join('\n')
 }

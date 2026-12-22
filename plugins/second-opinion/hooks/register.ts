@@ -2,21 +2,21 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   ASK_PLACEHOLDER, callsOf, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, handoffNote, hasWork,
   isAskCommand, isHandoffSkill, isHandoffStep, isHandoffWrite, isIrreversibleCommand, isIrreversibleMcpTool,
-  isProjectEdit, matchesOffTools, modelsOf, MODEL_PLACEHOLDER, type Off, offText, PRIVATE_DENY, PROJECT_OFF_MARKER,
+  isProjectEdit, matchesOffTools, modelsOf, MODEL_PLACEHOLDER, type Off, offText, PRIVATE_DENY, PRIVATE_NOT_KEPT, PROJECT_OFF_MARKER,
   ruleOffNote, startRule, stopNote, type Turn
 } from './policy'
 
 // The second-opinion mod: a rule at the session's start tells the model to get the opinion before it tells the result
-// of substantial work. Where it did not, once per prompt it tells the main session to get a second opinion from another
-// vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when the model
-// runs the handoff skill or a prompt with work behind it starts a handoff, or, failing those, when a substantial turn ends. A handoff closes the
-// work, so nothing is asked after it. The gates name the `model` setting; the rule, the end of a turn, and the handoff of a
-// prompt that edited no project file, name the `stopModel` setting, one model or several asked in parallel,
-// which falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
-// for a session after /opinion off or after a tool the offTools setting names as private work, and off where
-// SECOND_OPINION=off is set or the project holds the marker file. Turned off after the rule was told, it takes the
-// rule back; after private work it refuses ask.sh too, as the rule could still send that work to another vendor.
-// Private work is kept with the conversation, so it stays private when another process resumes or forks it.
+// of substantial work. Where it did not, once per prompt it tells the main session to get a second opinion from
+// another vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when the
+// model runs the handoff skill or a prompt with work behind it starts a handoff, or, failing those, when a
+// substantial turn ends. A handoff closes the work, so nothing is asked after it. An irreversible step names the
+// `model` setting; the rule, a handoff and the end of a turn name the `stopModel` setting, one model or several asked
+// in parallel, which falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off for a session after /opinion off or after a tool or skill the offTools setting names as
+// private work, and off where SECOND_OPINION=off is set or the project holds the marker file. Turned off after the
+// rule was told, it takes the rule back; after private work it refuses ask.sh too, as the rule could still send that
+// work to another vendor. Private work is kept with the conversation, so it stays private when another process resumes
+// or forks it. A handoff read in another process has no mark of its own: the model is told to say it there.
 
 export const register: Register = (on, options) => {
   const model = modelsOf(options?.model, DEFAULT_MODEL)
@@ -54,8 +54,8 @@ export const register: Register = (on, options) => {
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
     if (e.agent_id) return result
-    // The conversation a /clear starts goes on with the private work.
-    if (sessionOff === 'private') await keepPrivate($)
+    // The conversation a /clear starts goes on with the private work; one resumed in this process keeps its own mark.
+    if (e.source === 'clear' && sessionOff === 'private') await keepPrivate($)
     if (e.source === 'resume' || e.source === 'fork') {
       ruleHolds = true
       return result
@@ -116,7 +116,7 @@ export const register: Register = (on, options) => {
       sessionOff = 'private'
       await keepPrivate($)
     }
-    if (sessionOff === 'private' && isAskCommand(command)) return { deny: PRIVATE_DENY }
+    if (isAskCommand(command) && await offNow($, sessionOff) === 'private') return { deny: PRIVATE_DENY }
     if (e.agentId || turn.asked || turn.told) return next(e)
     const what = command && isIrreversibleCommand(command)
       ? `\`${command.length > 80 ? `${command.slice(0, 77)}...` : command}\``
@@ -127,7 +127,7 @@ export const register: Register = (on, options) => {
     const handoff = !what && (isHandoffSkill(tool, input) || (hasWork(turn) && isHandoffStep(tool, input)))
     if ((!what && !handoff) || await offNow($, sessionOff)) return next(e)
     turn.told = true
-    return { deny: what ? gateNote(what, model) : handoffNote(turn.worked ? model : stopModels) }
+    return { deny: what ? gateNote(what, model) : handoffNote(stopModels) }
   })
 
   // The net: a substantial turn that ends without a second opinion or a handoff is sent back once.
@@ -142,6 +142,11 @@ export const register: Register = (on, options) => {
   })
 
   on('skill.prompt', async ($, e, next) => {
+    // A skill the user types runs without a tool call, so its private work is seen here.
+    if (matchesOffTools(offTools, 'Skill', { skill: e.skill })) {
+      sessionOff = 'private'
+      await keepPrivate($)
+    }
     const result = await next(e)
     if (!result.text.includes(ASK_PLACEHOLDER) && !result.text.includes(MODEL_PLACEHOLDER)) return result
     const ask = `${$.plugin.root}/skills/second-opinion/ask.sh`.replaceAll("'", "'\\''")
@@ -149,14 +154,20 @@ export const register: Register = (on, options) => {
   })
 }
 
-/** Marks the conversation as private work, wherever it goes on. */
+/** Marks the conversation as private work, wherever it goes on; tells the user when that cannot be kept. */
 async function keepPrivate ($: EngineInterface): Promise<void> {
-  await $.state.set({ plugin: 'second-opinion', key: 'private' }, true, { lasts: 'transcript' }).catch(() => undefined)
+  try {
+    await $.state.set({ plugin: 'second-opinion', key: 'private' }, true, { lasts: 'transcript' })
+  } catch {
+    $.ui.log(PRIVATE_NOT_KEPT)
+  }
 }
 
 /** Why the mod is off now: for this session, by the environment or by the project's marker; undefined when on. */
 async function offNow ($: EngineInterface, sessionOff: Off | undefined): Promise<Off | undefined> {
   if (sessionOff) return sessionOff
+  // A reload of the module forgets sessionOff; the conversation's mark stays.
+  if ((await $.state.get({ plugin: 'second-opinion', key: 'private' }).catch(() => undefined))?.value) return 'private'
   if ((await $.env.get('SECOND_OPINION'))?.toLowerCase() === 'off') return 'environment'
   const root = await $.session.root().catch(() => undefined)
   if (root && await $.fs.stat(`${root}/${PROJECT_OFF_MARKER}`).catch(() => undefined)) return 'project'

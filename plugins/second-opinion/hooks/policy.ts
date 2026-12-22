@@ -164,9 +164,8 @@ const how = (models: string) =>
   'unverified. Refine the work with what holds. Only when nothing is left to change, close the work: first the ' +
   'handoff, if one is due, with every question still open for the user; then one final reply, the whole summary ' +
   'of the finished work for someone who read nothing before it (what was asked, what was done, the evidence, the ' +
-  'decisions taken, what is open), with what the opinion changed already part of it and not told apart. The ' +
-  'short block the skill describes goes after that summary, before any closing line the user must see last (a ' +
-  "handoff's /clear line stays the last line)."
+  'decisions taken, what is open), with what the opinion changed already part of it and not told apart. What ' +
+  'you did with each point goes in the file ask.sh names, not in the reply.'
 
 /** The one-time denial at the first irreversible step of a prompt that has had no second opinion. */
 export const gateNote = (what: string, models: string) =>
@@ -206,12 +205,17 @@ export const startRule = (models: string) =>
 /** Takes the rule back once the mod is off for the session. */
 export const ruleOffNote = (off: Off) => '[second-opinion] The second-opinion rule no longer applies in this ' +
   (off === 'private'
-    ? 'session: it used a tool the user keeps private, so nothing of it may be sent to another vendor. Do not run ask.sh.'
+    ? 'session: it used a tool the user keeps private, so nothing of it may be sent to another vendor. Do not run ask.sh. ' +
+      'If you write a handoff, say in its lasting facts that this work is private and gets no second opinion.'
     : 'session: the user turned it off. Do not ask for a second opinion unless the user asks for one.')
 
 /** The refusal of ask.sh in a session with private work. */
 export const PRIVATE_DENY = '[second-opinion] This session used a tool the offTools setting names as private work, ' +
   'so nothing of it may be sent to another vendor. Go on without the second opinion.'
+
+/** What the user reads when the engine did not take the mark that keeps a conversation private. */
+export const PRIVATE_NOT_KEPT = 'Second opinion: this session has private work, but that could not be saved with it. ' +
+  'If you resume it later, type /opinion off first.'
 
 /** Why the mod is off, in a word, or undefined when it is on. */
 export type Off = 'session' | 'private' | 'environment' | 'project'

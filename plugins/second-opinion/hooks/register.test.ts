@@ -126,12 +126,12 @@ test('reading ask.sh does not count as asking', async ($, on) => {
   expect((await bash($, 'git push')).deny).toContain('one-time gate')
 })
 
-test('every gate and note tells the model to keep the handoff line last', async ($, on) => {
+test('every gate and note keeps the points out of the reply', async ($, on) => {
   world(on)
   await prompt($)
-  expect((await bash($, 'git push')).deny).toContain("a handoff's /clear line stays the last line")
+  expect((await bash($, 'git push')).deny).toContain('goes in the file ask.sh names, not in the reply')
   await prompt($)
-  expect((await stop($)).block).toContain("a handoff's /clear line stays the last line")
+  expect((await stop($)).block).toContain('goes in the file ask.sh names, not in the reply')
 })
 
 test('after project edits, the first handoff step is denied once, so the opinion comes before the handoff', async ($, on) => {
@@ -262,7 +262,7 @@ test('the gates and the end of a turn name the default model when no setting nam
   expect((await stop($)).block).toContain('`<brief> gemini-4-neon-high`')
 })
 
-test('the end of a turn names the stopModel setting; the gates keep the model setting', { options: { stopModel: 'MiniMax-M4-medium  gemini-4-neon-high' } }, async ($, on) => {
+test('the end of a turn and a handoff name the stopModel setting; an irreversible step keeps the model setting', { options: { stopModel: 'MiniMax-M4-medium  gemini-4-neon-high' } }, async ($, on) => {
   world(on)
   await prompt($)
   expect((await stop($)).block).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
@@ -270,7 +270,7 @@ test('the end of a turn names the stopModel setting; the gates keep the model se
   expect((await bash($, 'git push')).deny).toContain('`<brief> gemini-4-neon-high`')
   await prompt($)
   await edit($)
-  expect((await write($, `${HANDOFFS}/h.md`)).deny).toContain('`<brief> gemini-4-neon-high`')
+  expect((await write($, `${HANDOFFS}/h.md`)).deny).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
 })
 
 const start = async ($: Engine, source: string) =>
@@ -362,6 +362,29 @@ test('private work is kept with the conversation, and with the one a /clear star
   expect(kept).toEqual([])
   await $.tool.call({ tool: 'mcp__vault__read' } as never)
   expect(kept).toEqual([['private', true, 'transcript']])
+  // Another conversation resumed in the same process keeps its own mark, or none.
+  await start($, 'resume')
+  expect(kept.length).toBe(1)
   await start($, 'clear')
   expect(kept.length).toBe(2)
+})
+
+test('a private skill the user types counts as private work, and another one does not', { options: { offTools: '^Skill:vault$' } }, async ($, on) => {
+  world(on)
+  await start($, 'startup')
+  await $.skill.prompt({ skill: 'notes', text: 'x', frontmatter: {} } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toBeUndefined()
+  await $.skill.prompt({ skill: 'vault', text: 'x', frontmatter: {} } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+})
+
+test('the user is told when the private mark cannot be kept', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  const lines: string[] = []
+  on('ui.log', (_, e) => { lines.push(String(e.text)); return { value: undefined } })
+  on('state.set', () => ({ deny: 'full' }))
+  await start($, 'startup')
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect(lines.join()).toContain('could not be saved')
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
 })

@@ -39,7 +39,18 @@ lines of output, and nothing adopted without checking it.
    verified" and is not adopted. Disagreeing is fine when you can say why.
 4. Refine the work with the points that hold (fix the code, change the plan,
    update the recommendation). No second round: one call per prompt.
-5. Close the work only when nothing is left to change, in this order:
+5. Write what you did with each point to the file `ask.sh` names in its last
+   line, with the shell, one point per line; the owner compares the models with
+   it. None named: skip this step.
+
+       adopted | <models> | <point> | <what changed>
+       discarded | <models> | <point> | <why, in a few words>
+       not verified | <models> | <point> | <what would check it>
+       failed | <model> | <its error>
+
+   `<models>` is every model that raised the point, joined by `+`, or `all`
+   when all of two or more did.
+6. Close the work only when nothing is left to change, in this order:
    - the handoff, when one is due. Ask for the opinion before writing it. If
      one was already written, write it again whole, starting from it: every
      question the owner has not answered stays, with what it blocks;
@@ -48,33 +59,21 @@ lines of output, and nothing adopted without checking it.
      it. What was asked, what was done, the evidence, the decisions taken and
      what is open. What the opinion changed is part of the work by now: tell
      it as such, and what it settled as one or two of the decisions, without
-     saying where they came from. A reply about the opinion alone is wrong,
-     also when a summary went out before it: that one is out of date;
-   - after that summary, this block, 3 to 5 lines. A line the owner must see
-     last stays last: when the reply closes with a handoff's `/clear` line,
-     the block goes just before it.
-
-       Second opinion (<model>, <seconds> s[; <model>, <seconds> s]): <n> adopted, <n> discarded, <n> not verified.
-       - Adopted: <point> → <what changed>
-       - Discarded: <point> → <why, in a few words>
-       - Not verified: <point> → <what would check it>
-
-   Group several points of one kind on one line. With several models,
-   end each point with the model or models that raised it: `(both)` when
-   both of two models raised it, `(all)` when every one of three or more
-   did, and otherwise their names, so the log
-   of adopted points can be compared later, and when one of them failed,
-   name it and its error in the first line. Do not paste the brief.
-6. If it fails (quota, login, timeout), say so in one line with the error,
-   deliver your own result without the opinion, and go on: it never blocks
+     saying where they came from. Do not list the points or name the file. A
+     reply about the opinion alone is wrong, also when a summary went out
+     before it: that one is out of date.
+   When the owner asked for the opinion, the points are the answer: tell them,
+   with what you adopted, what you did not and why.
+7. If it fails (quota, login, timeout), with every model, say so in one line with
+   the error, deliver your own result without the opinion, and go on: it never blocks
    the work. Check the quota with `agy usage` (Gemini) or `mmx quota show`
    (MiniMax and DeepSeek). Do not fall back to
    OpenRouter or any other paid service.
 
 Every model's answer is logged in `${XDG_STATE_HOME:-~/.local/state}/second-opinion/log.jsonl`
 (date, folder, session id, model, effort, seconds, brief size, exit code,
-answer), with a copy of the brief under `briefs/` next to it; the models of
-one call share that copy.
+answer), with a copy of the brief under `briefs/` next to it and what became of
+each point under `points/`; the models of one call share both.
 `/opinion off` turns the plugin's prompts off for this session; a project
 holding `.claude/second-opinion.off`, or `SECOND_OPINION=off` in the
 environment, turns them off there.

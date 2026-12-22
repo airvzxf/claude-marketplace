@@ -26,7 +26,9 @@ Install, from a clone of the repository:
 
 It only reads local files: Claude Code's session records and transcripts, which
 are undocumented internals, so every field is read defensively, and the
-handoffs. It needs Linux (/proc), and notify-send for the notifications.
+handoffs. A box of the agent-box plugin writes some of them, so it skips what
+could hang it: links, pipes and huge files. It needs Linux (/proc), and
+notify-send for the notifications.
 """
 from __future__ import annotations
 
@@ -36,6 +38,8 @@ import json
 import os
 import re
 import shlex
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -43,7 +47,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION="1.0.0"  # no spaces: the release workflow reads this line
+VERSION="1.0.1"  # no spaces: the release workflow reads this line
 
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -57,6 +61,10 @@ SILENT_SHELL = 2 * 3600       # a CI run watched in the background may take long
 LIMIT_RESETS = 6 * 3600       # a session that goes on when its 5-hour limit resets
 RECENT = 7 * 86400            # how far back to look for sessions that closed
 HEAD_BYTES = 256 << 10        # where a session started by the plugin says so
+MAX_TRANSCRIPT = 512 << 20    # real ones reach some tens of MB
+MAX_LINE = 64 << 20
+MAX_HANDOFF = 1 << 20
+TIME_LIMIT = 30               # systemd stops the service after a minute, and tells nobody
 
 COMMAND = "/handoff:handoff"
 GO_ON = "Go on where you left off."
@@ -125,6 +133,16 @@ def read_json(path: Path):
         return None
 
 
+def open_plain(path: Path, largest: int):
+    """Opens a file that a box can write. A link, a pipe or a huge file there would hang whoever reads it."""
+    f = open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+    info = os.fstat(f.fileno())
+    if stat.S_ISREG(info.st_mode) and info.st_size <= largest:
+        return f
+    f.close()
+    raise OSError(f"not a plain file, or too large: {path}")
+
+
 def seconds(stamp) -> float:
     try:
         return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
@@ -155,8 +173,8 @@ def text_of(message) -> str:
 def read_transcript(path: Path, s: Session) -> None:
     """Fills in what the transcript tells about who started the work and how it stopped."""
     cwds = []
-    with path.open("rb") as lines:
-        for line in lines:
+    with open_plain(path, MAX_TRANSCRIPT) as f:
+        for line in iter(lambda: f.readline(MAX_LINE), b""):   # a box may make it grow while it is read
             if title := re.match(rb'\{"type":"custom-title","customTitle":("(?:[^"\\]|\\.)*")', line):
                 s.name = s.name or json.loads(title[1])
             if mode := re.match(rb'\{"type":"permission-mode","permissionMode":"(\w+)"', line):
@@ -222,19 +240,21 @@ def read_handoffs(folders) -> dict[str, list[Handoff]]:
         try:
             written = path.stat().st_mtime
             if is_open:
-                line = CONTINUE_ALONE.search(path.read_text(errors="replace").split("\n## ")[0])
+                with open_plain(path, MAX_HANDOFF) as f:
+                    text = f.read(MAX_HANDOFF).decode(errors="replace")
+                line = CONTINUE_ALONE.search(text.split("\n## ")[0])
                 value = line[1].strip(" *`") if line else ""
                 alone = bool(re.match(r"yes\b", value, re.I)) and "|" not in value
                 why = "" if alone else re.sub(r"^no\b[\s:,.;—-]*", "", value, flags=re.I).strip("()")
         except OSError:
-            continue              # claimed at this very moment
+            continue              # claimed at this very moment, or not a plain file
         found.setdefault(name[1], []).append(Handoff(path, written, is_open, alone, why))
     return found
 
 
 def last_news(transcript: Path) -> float:
-    times = []
-    for path in [transcript, *transcript.with_suffix("").rglob("*.jsonl")]:
+    times, agents = [], transcript.with_suffix("")
+    for path in [transcript, *(() if agents.is_symlink() else agents.rglob("*.jsonl"))]:
         try:
             times.append(path.stat().st_mtime)
         except OSError:
@@ -259,7 +279,7 @@ def collect(now: float) -> list[Session]:
             is_recent = now - path.stat().st_mtime < RECENT
             if not (sid in records or is_waiting or is_recent):
                 continue
-            with path.open("rb") as f:
+            with open_plain(path, MAX_TRANSCRIPT) as f:
                 head = f.read(HEAD_BYTES)
         except OSError:
             continue
@@ -392,6 +412,25 @@ def tell_new(problems: list[tuple[str, str, str]], state: dict, is_complete: boo
         fresh.replace(TOLD)
 
 
+def find_faults(now: float, awake: float) -> list[tuple[str, str, str]]:
+    """The (key, title, body) of each fault. It gives up after TIME_LIMIT."""
+    def give_up(*_):
+        raise RuntimeError(f"it took more than {TIME_LIMIT} s")   # a TimeoutError is an OSError: it would skip one file
+
+    faults = []
+    signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(TIME_LIMIT)
+    try:
+        for s in collect(now):
+            p = check(s, now, awake)
+            if p and p.is_fault:
+                how = "\n".join(f"{where[0].upper()}{where[1:]}:\n{what}" for where, what in p.how)
+                faults.append((p.key, title_of(s), f"The session {p.what}.\n{how}"))
+    finally:
+        signal.alarm(0)
+    return faults
+
+
 def watch(now: float) -> None:
     state = read_json(TOLD)
     state = state if isinstance(state, dict) else {}
@@ -399,13 +438,8 @@ def watch(now: float) -> None:
     if state.get("ran") and now - state["ran"] > 5 * 60:
         state["awake"] = now
     state["ran"] = now
-    problems = []
     try:
-        for s in collect(now):
-            p = check(s, now, state.get("awake", 0))
-            if p and p.is_fault:
-                how = "\n".join(f"{where[0].upper()}{where[1:]}:\n{what}" for where, what in p.how)
-                problems.append((p.key, title_of(s), f"The session {p.what}.\n{how}"))
+        problems = find_faults(now, state.get("awake", 0))
     except Exception as err:      # a watcher that breaks must not go quiet
         tell_new([(f"broken:{err!r}", "handoff-watch is broken",
                    f"Nobody watches the sessions that work alone: {err!r}\nRun: handoff-watch")], state, False)

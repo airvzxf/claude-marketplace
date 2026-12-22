@@ -305,6 +305,45 @@ class Notify(Case):
         self.assertIn("The timer is off", self.run_it())
 
 
+class Traps(Case):
+    """What a box can leave among its transcripts and handoffs must not stop the watch of the other sessions."""
+
+    def setUp(self):
+        super().setUp()
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+        self.box = "dddddddd-0000-4000-8000-000000000004"
+
+    def huge(self, path):
+        path.touch()
+        os.truncate(path, 1 << 42)   # sparse: it takes no room
+
+    def test_links_pipes_and_huge_files_are_skipped(self):
+        transcript, folder = self.projects / f"{self.box}.jsonl", self.projects / self.box
+        handoff = self.folder / "20261221-110000-dddddddd.md"
+        for trap in (transcript, handoff):
+            for name, plant in {"pipe": os.mkfifo, "link": lambda p: p.symlink_to("/dev/zero"), "huge": self.huge}.items():
+                with self.subTest(name, trap=trap.name):
+                    plant(trap)
+                    try:
+                        self.assertFault(SID[:8], "closed before it wrote its handoff")
+                    finally:
+                        trap.unlink()
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), sid=self.box)
+        folder.symlink_to("/")
+        self.assertFault(SID[:8], self.box[:8])
+
+    def test_it_tells_when_a_look_takes_too_long(self):
+        code = ("import sys\n"
+                "exec(open(sys.argv[1]).read().rpartition('\\nif __name__ ')[0])\n"
+                "TIME_LIMIT, collect = 1, lambda now: time.sleep(20)\n"
+                "watch(time.time())\n")
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+        r = subprocess.run(["python3", "-B", "-c", code, str(SCRIPT)], env=env, capture_output=True, text=True,
+                           timeout=15)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("it took more than 1 s", self.sent()[0])
+
+
 class Contract(unittest.TestCase):
     """The texts it looks for are still the ones the plugin writes."""
 

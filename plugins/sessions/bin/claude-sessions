@@ -24,7 +24,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -191,14 +191,22 @@ def bg_ids_in(data: bytes) -> set[str]:
     return {(a or b).decode() for a, b in BG_RE.findall(data)}
 
 
+def plain(path: str, flags: int) -> int:
+    """An opener for files that a box (the agent-box plugin) can write: a link
+    or a pipe there would hang whoever reads it."""
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def tail(path: Path, n: int = TAIL_BYTES) -> bytes:
     try:
-        with open(path, "rb") as f:
-            size = f.seek(0, 2)
+        with open(path, "rb", opener=plain) as f:
+            size = f.seek(0, 2)           # fails on a pipe
             f.seek(max(0, size - n))
-            return f.read()
+            return f.read(n)
     except OSError:
         return b""
+
+
 TYPE_RE = re.compile(r'^\{"type":"([a-z-]+)"')
 WANTED = {"ai-title", "custom-title", "last-prompt", "session-owner",
           "pr-link", "permission-mode", "api-request"}
@@ -246,6 +254,14 @@ def transcript_info(path: Path) -> dict:
     }
 
 
+def agent_meta(path: Path) -> dict:
+    try:
+        m = json.loads(tail(path, 1 << 20))
+    except ValueError:
+        return {}
+    return m if isinstance(m, dict) else {}
+
+
 def agents_info(cwd: str, sid: str) -> list[dict]:
     """Subagents of a session with the background task ids each started.
     "finished" only means the agent ended its turn: one that left a
@@ -253,7 +269,7 @@ def agents_info(cwd: str, sid: str) -> list[dict]:
     d = project_dir(cwd) / sid / "subagents"
     out = []
     for meta in sorted(d.glob("agent-*.meta.json")) if d.is_dir() else ():
-        m = read_json(meta) or {}
+        m = agent_meta(meta)
         out.append({"description": m.get("description"), "model": m.get("model"),
                     "finished": bool(m.get("finished")),
                     "bg_ids": bg_ids_in(tail(meta.with_name(meta.name[:-len(".meta.json")] + ".jsonl"), 1 << 20))})

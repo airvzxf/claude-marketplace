@@ -5,6 +5,10 @@ Run from the repository root:  python3 -m unittest discover -s tests -v
 import importlib.machinery
 import importlib.util
 import json
+import os
+import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -156,6 +160,51 @@ class Render(unittest.TestCase):
         line = self.first_row(session(title="x" * 200))
         self.assertIn("x… busy ", line)
         self.assertLessEqual(cs.dwidth(line), 120)
+
+
+class Traps(unittest.TestCase):
+    """What a box (the agent-box plugin) can leave among its transcripts must not hang the list."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.projects = self.home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", tmp.name)
+        self.agents = self.projects / "box/subagents"
+        records = self.home / ".claude/sessions"
+        for d in (self.agents, records):
+            d.mkdir(parents=True)
+        (records / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "box", "cwd": tmp.name}))
+        self.transcript, self.meta = self.projects / "box.jsonl", self.agents / "agent-1.meta.json"
+
+    def listed(self):
+        r = subprocess.run(["python3", "-B", str(SCRIPT), "--json", "--offline"], capture_output=True, text=True,
+                           timeout=15, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["sessions"][0]
+
+    def test_plain_files_are_read(self):
+        self.transcript.write_text('{"type":"custom-title","customTitle":"Demo"}\n')
+        self.meta.write_text('{"description": "looks"}')
+        (self.agents / "agent-1.jsonl").write_text("{}\n")
+        x = self.listed()
+        self.assertEqual((x["title"], x["agents_active"]), ("Demo", ["looks"]))
+
+    def test_links_pipes_and_huge_files_are_skipped(self):
+        def huge(path):
+            path.touch()
+            os.truncate(path, 1 << 42)   # sparse: it takes no room
+
+        for trap in (self.transcript, self.meta, self.agents / "agent-1.jsonl"):
+            for name, plant in {"pipe": os.mkfifo, "link": lambda p: p.symlink_to("/dev/zero"), "huge": huge}.items():
+                with self.subTest(name, trap=trap.name):
+                    if trap.suffix == ".jsonl" and trap != self.transcript:
+                        self.meta.write_text("{}")
+                    plant(trap)
+                    try:
+                        self.assertIsNone(self.listed()["title"])
+                    finally:
+                        trap.unlink()
 
 
 class Version(unittest.TestCase):

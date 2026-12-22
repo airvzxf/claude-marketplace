@@ -140,7 +140,8 @@ test('after project edits, the first handoff step is denied once, so the opinion
   await edit($)
   const first = await bash($, `d='${HANDOFFS}'; mkdir -p "$d/archive"`)
   expect(first.deny).toContain('about to write a handoff')
-  expect(first.deny).toContain('goes into the handoff')
+  expect(first.deny).toContain('before the handoff and before your final reply')
+  expect(first.deny).toContain('`<brief> gemini-4-neon-high`')
   expect((await bash($, `d='${HANDOFFS}'; mkdir -p "$d/archive"`)).deny).toBeUndefined()
   expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toBeUndefined()
   expect((await stop($, 'Run /clear and type continue.')).block).toBeUndefined()
@@ -148,6 +149,41 @@ test('after project edits, the first handoff step is denied once, so the opinion
   await prompt($)
   await edit($)
   expect((await write($, `${HANDOFFS}/20261211-090000-abcd1234.md`)).deny).toContain('about to write a handoff')
+})
+
+const look = ($: Engine, tool_name = 'Bash', tool_input: Record<string, unknown> = { command: 'git log' }) =>
+  $.classic.PostToolUse({ tool_name, tool_input, tool_response: '', tool_use_id: 't' } as never)
+const skill = ($: Engine, args?: string) =>
+  $.tool.call({ tool: 'Skill', skill: 'handoff:handoff', args } as never) as Promise<{ deny?: string }>
+
+test('work without a project edit is gated at its handoff too, with the models of the end of a turn', { options: { stopModel: 'MiniMax-M4-medium gemini-4-neon-high' } }, async ($, on) => {
+  world(on)
+  await prompt($)
+  for (let i = 0; i < 3; i++) await look($)
+  expect((await skill($)).deny).toBeUndefined()
+  await look($)
+  // Resuming one is not writing one, by the skill, by hand, or when an answer is noted in the claimed copy.
+  expect((await skill($, 'resume /h/a.md unattended')).deny).toBeUndefined()
+  expect((await bash($, `mv ${HANDOFFS}/a.md ${HANDOFFS}/archive/a.claimed-abcd1234.md`)).deny).toBeUndefined()
+  expect((await skill($, 'note for later')).deny).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
+  expect((await skill($, 'note for later')).deny).toBeUndefined()
+  // What a subagent found is work.
+  await prompt($)
+  await look($, 'Agent', { prompt: 'x' })
+  expect((await skill($)).deny).toContain('about to write a handoff')
+})
+
+test('nothing is asked after a handoff; looking at one does not close the work', async ($, on) => {
+  world(on)
+  await prompt($)
+  await look($, 'Write', { file_path: `${HANDOFFS}/20261211-090000-abcd1234.md` })
+  expect((await stop($)).block).toBeUndefined()
+  await prompt($)
+  await look($, 'Bash', { command: `cat > "${HANDOFFS}/$(date +%Y%m%d-%H%M%S)-abcd1234.md" <<'EOF'` })
+  expect((await stop($)).block).toBeUndefined()
+  await prompt($)
+  await look($, 'Bash', { command: `ls ${HANDOFFS}/*.md 2>/dev/null` })
+  expect((await stop($)).block).toContain('[second-opinion]')
 })
 
 test('a handoff is not gated without project edits, nor after the opinion', async ($, on) => {

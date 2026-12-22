@@ -39,11 +39,20 @@ lines of output, and nothing adopted without checking it.
    verified" and is not adopted. Disagreeing is fine when you can say why.
 4. Refine the work with the points that hold (fix the code, change the plan,
    update the recommendation). No second round: one call per prompt.
-5. Put this block at the end of your reply, in the owner's language, 3 to 5
-   lines. A line the owner must see last stays last: when the reply closes
-   with a handoff's `/clear` line, the block goes just before it. When the
-   turn writes a handoff, ask for the opinion before writing it, so what you
-   adopt goes into the handoff.
+5. Close the work only when nothing is left to change, in this order:
+   - the handoff, when one is due. Ask for the opinion before writing it. If
+     one was already written, write it again whole, starting from it: every
+     question the owner has not answered stays, with what it blocks;
+   - one final reply, in the owner's language: the summary of the whole
+     finished work, short but complete, for someone who read nothing before
+     it. What was asked, what was done, the evidence, the decisions taken and
+     what is open. What the opinion changed is part of the work by now: tell
+     it as such, and what it settled as one or two of the decisions, without
+     saying where they came from. A reply about the opinion alone is wrong,
+     also when a summary went out before it: that one is out of date;
+   - after that summary, this block, 3 to 5 lines. A line the owner must see
+     last stays last: when the reply closes with a handoff's `/clear` line,
+     the block goes just before it.
 
        Second opinion (<model>, <seconds> s[; <model>, <seconds> s]): <n> adopted, <n> discarded, <n> not verified.
        - Adopted: <point> → <what changed>

@@ -132,6 +132,9 @@ work:
 ### Step 1: reach a clean point
 
 - Do not start anything new. Finish or back out the step in progress.
+- Whatever can still change the work comes before the handoff: a second
+  opinion or another review, its experiments and the changes it brings. A
+  handoff written before them has the wrong status, questions and next step.
 - Run the project's real checks for what was done (tests, build, lint, or
   the command that proves the feature works) and keep their exact result.
   Never write "done" or "passing" for something you did not run in this
@@ -192,6 +195,9 @@ carries them: copy every line yourself, word for word.
 ### Step 3: write the file
 
 Move any open handoff of this session (`"$d"/*-$sid8.md`) to `archive/`.
+When there was one, read it and start from it: change only what changed since,
+and keep every open question that has no answer, with its options and what it
+blocks. The same goes for the questions of the handoff this session resumed.
 Then write `"$d/$(date +%Y%m%d-%H%M%S)-$sid8.md"` with exactly these
 sections. Keep it under about 80 lines, not counting "Lasting facts": it is
 a brief for a colleague, not a log. Facts the next session can get from
@@ -289,9 +295,16 @@ Rules for the content:
 
 ### Step 4: tell the user
 
-Answer in at most five lines, without asking any question: the file path,
-the state in one line, how many open questions there are ("2 questions are
-open; I will ask them when we resume.", or none), and:
+This is the last message of the work, and often the only one the user reads.
+Write one summary of the whole finished work, short but complete, for someone
+who read nothing before it: what was asked, what was done, the evidence that it
+works, the decisions taken with their reason, and what is left. Tell the work in its
+final state: what a review changed is part of it, not a story of its own. Do not
+count on an earlier summary: say again what still holds. Ask no question.
+
+Close it with the file path, how many open questions there are and what they
+are about in a few words ("2 questions are open: the currency and the old CSV;
+I will ask them when we resume.", or none), and:
 
 > Run `/clear` and type **continue** (or `/handoff resume`), in the user's language.
 

@@ -9,9 +9,28 @@ export type Turn = {
   told: boolean
   /** A project file was edited during this prompt. */
   worked: boolean
+  /** Tool calls of the main loop during this prompt, those that handle a handoff apart. */
+  calls: number
+  /** A handoff was started during this prompt: it closes the work, so nothing is asked after it. */
+  closed: boolean
 }
 
-export const freshTurn = (): Turn => ({ asked: false, told: false, worked: false })
+export const freshTurn = (): Turn => ({ asked: false, told: false, worked: false, calls: 0, closed: false })
+
+/**
+ * From how many tool calls a prompt that edited no project file has work behind its handoff: research, a plan, or
+ * edits made from the shell. In 246 real handoffs without an edit, every one that went on to get an opinion had at least 5.
+ */
+export const WORK_CALLS = 4
+
+/** The prompt did work that a handoff would close: project edits, enough tool calls, or a subagent's work. */
+export const hasWork = (turn: Turn) => turn.worked || turn.calls >= WORK_CALLS
+
+/** How much a finished tool call adds to `calls`. */
+export function callsOf (tool: string, input: Record<string, unknown>): number {
+  if (tool === 'Agent' || tool === 'Task') return WORK_CALLS
+  return isHandoffStep(tool, input) || (tool === 'Read' && HANDOFFS.test(String(input.file_path))) ? 0 : 1
+}
 
 export const DEFAULT_MODEL = 'gemini-4-neon-high'
 
@@ -90,11 +109,21 @@ const ASK_PATH = /^(?:'[^']*|"[^"]*|[^\s'"]*)second-opinion\/ask\.sh['"]?(?:\s|$
 /** A shell command that runs this mod's ask.sh; reading it (cat, sed, grep, shellcheck) does not count. */
 export const isAskCommand = (command: string) => commandsOf(command).some(part => ASK_PATH.test(wordsOf(part)))
 
-/** A tool call that writes or moves a handoff: the handoff skill keeps them under a `claude-handoffs` folder. */
+const HANDOFFS = /\/claude-handoffs\//
+
+/**
+ * A tool call that starts, writes or moves a handoff: the handoff skill, or a call on the `claude-handoffs` folder
+ * where it keeps them. Resuming one is not: neither the skill's `resume` nor a call on a claimed copy.
+ */
 export function isHandoffStep (tool: string, input: Record<string, unknown>): boolean {
+  if (tool === 'Skill') return /(?:^|:)handoff$/.test(String(input.skill)) && !/^\s*resume\b/.test(String(input.args ?? ''))
   const target = tool === 'Bash' ? input.command : tool === 'Write' || tool === 'Edit' ? input.file_path : undefined
-  return typeof target === 'string' && /\/claude-handoffs\//.test(target)
+  return typeof target === 'string' && HANDOFFS.test(target) && !target.includes('.claimed-')
 }
+
+/** A handoff step that writes one, or runs the skill that does, not one that only looks at the folder or moves files. */
+export const isHandoffWrite = (tool: string, input: Record<string, unknown>) => isHandoffStep(tool, input) &&
+  (tool !== 'Bash' || /(?:>|\btee\s)\s{0,3}["']?[^\n;|&]{1,200}\.md\b/.test(String(input.command)))
 
 /** A tool call that edits a file of the project, not a handoff, a memory or a scratch file. */
 export function isProjectEdit (tool: string, input: Record<string, unknown>): boolean {
@@ -120,8 +149,12 @@ const how = (models: string) =>
   'Run the second-opinion skill: write a brief (paste the relevant spec, diff or decision literally, never a ' +
   `summary; no secrets, personal data or private work), run its ask.sh with \`<brief> ${models}\`, then check ` +
   'every point yourself (read the code, run the command, open the doc) before adopting it; adopt nothing ' +
-  'unverified. Refine the work with what holds, and put the short block the skill describes at the end of your ' +
-  "reply, before any closing line the user must see last (a handoff's /clear line stays the last line)."
+  'unverified. Refine the work with what holds. Only when nothing is left to change, close the work: first the ' +
+  'handoff, if one is due, with every question still open for the user; then one final reply, the whole summary ' +
+  'of the finished work for someone who read nothing before it (what was asked, what was done, the evidence, the ' +
+  'decisions taken, what is open), with what the opinion changed already part of it and not told apart. The ' +
+  'short block the skill describes goes after that summary, before any closing line the user must see last (a ' +
+  "handoff's /clear line stays the last line)."
 
 /** The one-time denial at the first irreversible step of a prompt that has had no second opinion. */
 export const gateNote = (what: string, models: string) =>
@@ -132,19 +165,21 @@ export const gateNote = (what: string, models: string) =>
   'again: the gate opens once per prompt.'
 
 /**
- * The one-time denial when a prompt that edited project files and has had no second opinion starts writing a
- * handoff: asked after it, the opinion would land below the handoff's last line and miss the handoff itself.
+ * The one-time denial when a prompt with work behind it and no second opinion starts a handoff: asked after it,
+ * the opinion would change the work the handoff tells, and its questions and next step with it.
  */
 export const handoffNote = (models: string) =>
   "[second-opinion] This is the second-opinion plugin's one-time gate, not a refusal by the user. This prompt " +
-  'edited project files and had no second opinion yet, and it is about to write a handoff. If the work is ' +
-  `substantial, get the opinion now, so what you adopt goes into the handoff: ${how(models)} If it is trivial, skip it. ` +
+  'has had no second opinion yet, and it is about to write a handoff. If its work (code, a plan, research, a ' +
+  'decision) is substantial, get the opinion now, before the handoff and before your final reply, so what you ' +
+  `adopt goes into both: ${how(models)} If it is trivial or already reviewed, skip it. ` +
   'Then run the same step again: the gate opens once per prompt.'
 
 /** The one-time block at the end of a substantial turn that has had no second opinion. */
 export const stopNote = (models: string) =>
   '[second-opinion] Before ending this turn: if it produced substantial work (code, a plan, a design, research, ' +
   `a decision or a recommendation) that has not had a second opinion, ${how(models)} ` +
+  'That reply replaces the one you just gave, so it repeats what still holds. ' +
   'If the turn was trivial (a status report, a handoff, a short answer, chat), end it now without writing ' +
   'anything more. This note comes once per prompt.'
 

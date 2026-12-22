@@ -1,15 +1,16 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
-  ASK_PLACEHOLDER, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, handoffNote, isAskCommand,
-  isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf,
+  ASK_PLACEHOLDER, callsOf, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, handoffNote, hasWork,
+  isAskCommand, isHandoffStep, isHandoffWrite, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf,
   MODEL_PLACEHOLDER, type Off, offText, PROJECT_OFF_MARKER, stopNote, type Turn
 } from './policy'
 
 // The second-opinion mod: once per prompt it tells the main session to get a second opinion from another
 // vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when a prompt
-// that edited project files starts writing a handoff, or, failing those, when a substantial turn ends. The gates
-// name the `model` setting; the end of a turn names the `stopModel` setting, one model or several asked in
-// parallel, and falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
+// with work behind it starts a handoff, or, failing those, when a substantial turn ends. A handoff closes the
+// work, so nothing is asked after it. The gates name the `model` setting; the end of a turn, and the handoff of a
+// prompt that edited no project file, name the `stopModel` setting, one model or several asked in parallel,
+// which falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
 // for a session after /opinion off or after a tool the offTools setting names as private work, and off where
 // SECOND_OPINION=off is set or the project holds the marker file.
 
@@ -47,12 +48,16 @@ export const register: Register = (on, options) => {
     const input = (e.tool_input ?? {}) as Record<string, unknown>
     if (matchesOffTools(offTools, e.tool_name, input)) sessionOff = 'private'
     if (e.tool_name === 'Bash' && typeof input.command === 'string' && isAskCommand(input.command)) turn.asked = true
-    if (!e.agent_id && isProjectEdit(e.tool_name, input)) turn.worked = true
+    if (!e.agent_id) {
+      if (isProjectEdit(e.tool_name, input)) turn.worked = true
+      turn.calls += callsOf(e.tool_name, input)
+      if (isHandoffWrite(e.tool_name, input)) turn.closed = true
+    }
     return next(e)
   })
 
   // The gate: the first irreversible step of a prompt without a second opinion is denied once, with the reason;
-  // so is the first step of a handoff after project edits, so the opinion comes before the handoff, not below it.
+  // so is the first step of a handoff with work behind it, so the opinion comes before the handoff, not below it.
   on('tool.call', async ($, e, next) => {
     if (e.agentId || turn.asked || turn.told) return next(e)
     const tool = String(e.tool)
@@ -60,16 +65,16 @@ export const register: Register = (on, options) => {
     const what = command && isIrreversibleCommand(command)
       ? `\`${command.length > 80 ? `${command.slice(0, 77)}...` : command}\``
       : isIrreversibleMcpTool(tool) ? tool : undefined
-    const handoff = !what && turn.worked && isHandoffStep(tool, e as Record<string, unknown>)
+    const handoff = !what && hasWork(turn) && isHandoffStep(tool, e as Record<string, unknown>)
     if ((!what && !handoff) || await offNow($, sessionOff)) return next(e)
     turn.told = true
-    return { deny: what ? gateNote(what, model) : handoffNote(model) }
+    return { deny: what ? gateNote(what, model) : handoffNote(turn.worked ? model : stopModels) }
   })
 
-  // The net: a substantial turn that ends without a second opinion is sent back once.
+  // The net: a substantial turn that ends without a second opinion or a handoff is sent back once.
   on('classic.Stop', async ($, e, next) => {
     const result = await next(e)
-    if (e.agent_id || result.block || e.stop_hook_active || turn.asked || turn.told) return result
+    if (e.agent_id || result.block || e.stop_hook_active || turn.asked || turn.told || turn.closed) return result
     const long = (e.last_assistant_message ?? '').length >= minReplyChars
     if (!turn.worked && !long) return result
     if (await offNow($, sessionOff)) return result

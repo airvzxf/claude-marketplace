@@ -118,6 +118,11 @@ export const isHandoffSkill = (tool: string, input: Record<string, unknown>) => 
 /** A shell command that sends its output to a Markdown file. */
 const WRITES_MD = /(?:>|\btee\s)\s{0,3}["']?[^\n;|&]{1,200}\.md\b/
 
+/** A shell command that writes a file from a script (Python's or Node's calls) or edits it in place. */
+const SCRIPT_WRITES = /\.write(?:_text)?\(|\bwriteFile(?:Sync)?\(|\bsed\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*i/
+
+const writesFile = (command: string) => WRITES_MD.test(command) || SCRIPT_WRITES.test(command)
+
 /**
  * A tool call that prepares, moves or writes a handoff in the `claude-handoffs` folder, where the handoff skill keeps
  * them. Looking at the folder is not one, nor is resuming: a call on a claimed copy.
@@ -125,12 +130,12 @@ const WRITES_MD = /(?:>|\btee\s)\s{0,3}["']?[^\n;|&]{1,200}\.md\b/
 export function isHandoffStep (tool: string, input: Record<string, unknown>): boolean {
   const target = tool === 'Bash' ? input.command : tool === 'Write' || tool === 'Edit' ? input.file_path : undefined
   if (typeof target !== 'string' || !HANDOFFS.test(target) || target.includes('.claimed-')) return false
-  return tool !== 'Bash' || /\b(?:mkdir|mv)\s/.test(target) || WRITES_MD.test(target)
+  return tool !== 'Bash' || /\b(?:mkdir|mv)\s/.test(target) || writesFile(target)
 }
 
 /** A handoff step that writes one. */
 export const isHandoffWrite = (tool: string, input: Record<string, unknown>) => isHandoffStep(tool, input) &&
-  (tool !== 'Bash' || WRITES_MD.test(String(input.command)))
+  (tool !== 'Bash' || writesFile(String(input.command)))
 
 /** A tool call that edits a file of the project, not a handoff, a memory or a scratch file. */
 export function isProjectEdit (tool: string, input: Record<string, unknown>): boolean {
@@ -187,8 +192,26 @@ export const stopNote = (models: string) =>
   '[second-opinion] Before ending this turn: if it produced substantial work (code, a plan, a design, research, ' +
   `a decision or a recommendation) that has not had a second opinion, ${how(models)} ` +
   'That reply replaces the one you just gave, so it repeats what still holds. ' +
-  'If the turn was trivial (a status report, a short answer, chat), end it now without writing ' +
-  'anything more. This note comes once per prompt.'
+  'If it needs none (a status report, a short answer, a small fix, work already reviewed), send your last reply ' +
+  'again, whole and as it was: the user reads the last message as the result, so write nothing about this note or ' +
+  'about the opinion. This note comes once per prompt.'
+
+/** What every session is told at its start, so the opinion comes before the reply that tells the work, not after. */
+export const startRule = (models: string) =>
+  'Second-opinion rule (second-opinion plugin): when a turn produced substantial work (code, a plan, a design, ' +
+  `research, a decision or a recommendation), run the second-opinion skill once, with the models \`${models}\`, as ` +
+  'soon as the work is ready and before you tell its result: the order is work, opinion, refine, handoff if one is ' +
+  'due, and one final summary. Not for trivial turns.'
+
+/** Takes the rule back once the mod is off for the session. */
+export const ruleOffNote = (off: Off) => '[second-opinion] The second-opinion rule no longer applies in this ' +
+  (off === 'private'
+    ? 'session: it used a tool the user keeps private, so nothing of it may be sent to another vendor. Do not run ask.sh.'
+    : 'session: the user turned it off. Do not ask for a second opinion unless the user asks for one.')
+
+/** The refusal of ask.sh in a session with private work. */
+export const PRIVATE_DENY = '[second-opinion] This session used a tool the offTools setting names as private work, ' +
+  'so nothing of it may be sent to another vendor. Go on without the second opinion.'
 
 /** Why the mod is off, in a word, or undefined when it is on. */
 export type Off = 'session' | 'private' | 'environment' | 'project'

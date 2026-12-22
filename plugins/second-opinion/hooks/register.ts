@@ -2,17 +2,20 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   ASK_PLACEHOLDER, callsOf, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, handoffNote, hasWork,
   isAskCommand, isHandoffSkill, isHandoffStep, isHandoffWrite, isIrreversibleCommand, isIrreversibleMcpTool,
-  isProjectEdit, matchesOffTools, modelsOf, MODEL_PLACEHOLDER, type Off, offText, PROJECT_OFF_MARKER, stopNote, type Turn
+  isProjectEdit, matchesOffTools, modelsOf, MODEL_PLACEHOLDER, type Off, offText, PRIVATE_DENY, PROJECT_OFF_MARKER,
+  ruleOffNote, startRule, stopNote, type Turn
 } from './policy'
 
-// The second-opinion mod: once per prompt it tells the main session to get a second opinion from another
+// The second-opinion mod: a rule at the session's start tells the model to get the opinion before it tells the result
+// of substantial work. Where it did not, once per prompt it tells the main session to get a second opinion from another
 // vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when the model
 // runs the handoff skill or a prompt with work behind it starts a handoff, or, failing those, when a substantial turn ends. A handoff closes the
 // work, so nothing is asked after it. The gates name the `model` setting; the end of a turn, and the handoff of a
 // prompt that edited no project file, name the `stopModel` setting, one model or several asked in parallel,
 // which falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
 // for a session after /opinion off or after a tool the offTools setting names as private work, and off where
-// SECOND_OPINION=off is set or the project holds the marker file.
+// SECOND_OPINION=off is set or the project holds the marker file. Turned off after the rule was told, it takes the
+// rule back; after private work it refuses ask.sh too, as the rule could still send that work to another vendor.
 
 export const register: Register = (on, options) => {
   const model = modelsOf(options?.model, DEFAULT_MODEL)
@@ -25,6 +28,14 @@ export const register: Register = (on, options) => {
   let turn: Turn = freshTurn()
   // Set for the rest of this Claude Code process, a /clear included.
   let sessionOff: Off | undefined
+  // Whether the rule, as the model last heard it, holds; undefined when it was never told.
+  let ruleHolds: boolean | undefined
+  /** The note that makes the rule in the context match the session's state, when they differ. */
+  const ruleChange = (): string | undefined => {
+    if (ruleHolds === undefined || ruleHolds === !sessionOff) return undefined
+    ruleHolds = !sessionOff
+    return sessionOff ? ruleOffNote(sessionOff) : startRule(stopModels)
+  }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'opinion', description: 'Second opinion: on, off or status for this session' })
@@ -36,6 +47,22 @@ export const register: Register = (on, options) => {
     if (word === 'off' && !sessionOff) sessionOff = 'session'
     if (word === 'on' && sessionOff === 'session') sessionOff = undefined
     return { text: offText(await offNow($, sessionOff)) }
+  })
+
+  // A resumed or forked session has the rule, or its withdrawal, in its transcript already.
+  on('classic.SessionStart', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
+    const off = await offNow($, sessionOff)
+    ruleHolds = off ? (sessionOff ? false : undefined) : true
+    if (off) return result
+    return { ...result, additionalContext: [...(result.additionalContext ?? []), startRule(stopModels)] }
+  })
+
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    const result = await next(e)
+    const note = e.agent_id ? undefined : ruleChange()
+    return note ? { ...result, additionalContext: [...(result.additionalContext ?? []), note] } : result
   })
 
   // A background task that ends goes on with the prompt that started it, so it does not ask again.
@@ -56,15 +83,18 @@ export const register: Register = (on, options) => {
       turn.calls += callsOf(e.tool_name, input)
       if (isHandoffWrite(e.tool_name, input)) turn.closed = true
     }
-    return next(e)
+    const result = await next(e)
+    const note = e.agent_id ? undefined : ruleChange()
+    return note ? { ...result, additionalContext: [...(result.additionalContext ?? []), note] } : result
   })
 
   // The gate: the first irreversible step of a prompt without a second opinion is denied once, with the reason;
   // so is the first step of a handoff with work behind it, so the opinion comes before the handoff, not below it.
   on('tool.call', async ($, e, next) => {
-    if (e.agentId || turn.asked || turn.told) return next(e)
     const tool = String(e.tool)
     const command = tool === 'Bash' ? String((e as { command?: unknown }).command ?? '') : ''
+    if (sessionOff === 'private' && isAskCommand(command)) return { deny: PRIVATE_DENY }
+    if (e.agentId || turn.asked || turn.told) return next(e)
     const what = command && isIrreversibleCommand(command)
       ? `\`${command.length > 80 ? `${command.slice(0, 77)}...` : command}\``
       : isIrreversibleMcpTool(tool) ? tool : undefined

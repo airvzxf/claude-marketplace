@@ -11,7 +11,7 @@ function world (on: On, env: Record<string, string> = {}, marker = false) {
     return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }
   })
   // No settings hook beneath: each classic event answers nothing of its own.
-  for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop'] as const) on(`classic.${event}`, () => ({}))
+  for (const event of ['SessionStart', 'PostToolUse', 'UserPromptSubmit', 'Stop'] as const) on(`classic.${event}`, () => ({}))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('tool.call', () => ({ result: 'ran' }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
@@ -186,6 +186,10 @@ test('nothing is asked after a handoff; looking at one does not close the work',
   await prompt($)
   await look($, 'Bash', { command: `cat > "${HANDOFFS}/$(date +%Y%m%d-%H%M%S)-abcd1234.md" <<'EOF'` })
   expect((await stop($)).block).toBeUndefined()
+  // One written again from the last one, by a script.
+  await prompt($)
+  await look($, 'Bash', { command: `f="${HANDOFFS}/$b"; python3 - "$f" <<'E'\nimport sys\nopen(sys.argv[1], "x").write(s)\nE` })
+  expect((await stop($)).block).toBeUndefined()
   await prompt($)
   await look($, 'Bash', { command: `ls ${HANDOFFS}/*.md 2>/dev/null` })
   await look($, 'Skill', { skill: 'handoff:handoff' })
@@ -266,4 +270,63 @@ test('the end of a turn names the stopModel setting; the gates keep the model se
   await prompt($)
   await edit($)
   expect((await write($, `${HANDOFFS}/h.md`)).deny).toContain('`<brief> gemini-4-neon-high`')
+})
+
+const start = async ($: Engine, source: string) =>
+  ((await $.classic.SessionStart({ source, session_id: 'abcd1234', cwd: '/work/app' } as never)).additionalContext ?? []).join('\n')
+const told = async ($: Engine, tool_name = 'Read', agent_id?: string) =>
+  ((await $.classic.PostToolUse({ tool_name, tool_input: {}, tool_response: '', tool_use_id: 't', agent_id } as never)).additionalContext ?? []).join('\n')
+
+test('every new, cleared or compacted session gets the rule with the end-of-turn models, a resumed one does not', { options: { stopModel: 'MiniMax-M4-medium' } }, async ($, on) => {
+  world(on)
+  for (const source of ['startup', 'clear', 'compact']) {
+    const text = await start($, source)
+    expect(text).toContain('Second-opinion rule')
+    expect(text).toContain('`MiniMax-M4-medium`')
+  }
+  for (const source of ['resume', 'fork']) expect(await start($, source)).toBe('')
+  expect(await told($)).toBe('')
+})
+
+test('the rule is not told where the mod is off', async ($, on) => {
+  world(on, { SECOND_OPINION: 'off' })
+  expect(await start($, 'startup')).toBe('')
+  expect(await told($)).toBe('')
+})
+
+test('/opinion off takes the rule back at the next prompt, and on tells it again', async ($, on) => {
+  world(on)
+  await start($, 'startup')
+  const say = async () => ((await $.classic.UserPromptSubmit({ prompt: 'go' } as never)).additionalContext ?? []).join('\n')
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  expect(await say()).toContain('no longer applies')
+  expect(await say()).toBe('')
+  expect(await start($, 'clear')).toBe('')
+  await $.command.run({ command: 'opinion', args: 'on' } as never)
+  expect(await say()).toContain('Second-opinion rule')
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  expect(await say()).toContain('no longer applies')
+  await $.command.run({ command: 'opinion', args: 'on' } as never)
+  expect(await say()).toContain('Second-opinion rule')
+})
+
+test('private work takes the rule back at once and refuses ask.sh, in a subagent too', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  await start($, 'startup')
+  await prompt($)
+  expect((await bash($, `${ASK} b.md`)).deny).toBeUndefined()
+  // Used by a subagent: the main loop hears it at its next call, and ask.sh is refused from now on.
+  expect(await told($, 'mcp__vault__read', 'a1')).toBe('')
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+  expect((await bash($, `${ASK} b.md`, 'a1')).deny).toContain('private work')
+  expect(await told($)).toContain('nothing of it may be sent')
+  expect(await told($)).toBe('')
+})
+
+test('a turn that needs no opinion is told to end on its whole reply', async ($, on) => {
+  world(on)
+  await prompt($)
+  const { block } = await stop($)
+  expect(block).toContain('send your last reply again, whole')
+  expect(block).not.toContain('without writing anything more')
 })

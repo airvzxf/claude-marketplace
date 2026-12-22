@@ -9,7 +9,8 @@ cp --remove-destination "$AGENT_BOX_FOLDER/claude.json" "$HOME/.claude.json"
 laid=$'\n'   # the links of this time
 
 # Whether the link $1 leads out of the folder of the box: a link of before. What the box wrote through it did not stay.
-of_before() { [[ $(readlink -m "$1") != "$(readlink -m "$AGENT_BOX_FOLDER")"/* ]]; }
+# One that leads to itself is not: GNU `readlink` prints it, and that of uutils fails.
+of_before() { local to; to=$(readlink -m "$1") && [[ $to != "$(readlink -m "$AGENT_BOX_FOLDER")"/* ]]; }
 
 # Make the folders on the way to $1. Fails if one of them is a file, or a link of this time.
 way() {

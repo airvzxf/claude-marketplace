@@ -32,9 +32,13 @@ EOU
 
 die() { echo "agent-box: $*" >&2; exit 1; }
 need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which is not installed"; done; }
+# A command that does not inherit our locks, which stay ours. What it leaves running, such as the daemon that git starts
+# for `credential.helper=cache`, would hold them for as long as it lives.
+turn='' lock=''
+unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
-# before git returns: left in the background, it would still write there, and hold our locks, after this command ends.
-g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; exec git --git-dir="$MIRROR" -c core.quotePath=false -c gc.autoDetach=false "$@" )
+# before git returns: left in the background, it would still write there after this command ends.
+g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; unlocked git --git-dir="$MIRROR" -c core.quotePath=false -c gc.autoDetach=false "$@" )
 # The entries of a settings file: no comments, no blank lines.
 entries() { [ ! -f "$1" ] || sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' "$1"; }
 
@@ -64,7 +68,7 @@ project() {
 refresh_mirror() {
   local turn
   mkdir -p "$BOXES/$ID"; exec {turn}> "$BOXES/$ID/mirror.lock"; flock "$turn"   # the two boxes can open at once
-  BASE=$(git -C "$ROOT" ls-remote --symref "$URL" HEAD | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')
+  BASE=$(unlocked git -C "$ROOT" ls-remote --symref "$URL" HEAD | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')
   [ -n "$BASE" ] || die "origin has no default branch"
   [ -d "$MIRROR" ] || git init -q --bare "$MIRROR"
   g symbolic-ref HEAD "refs/heads/$BASE"
@@ -97,7 +101,7 @@ open_box() {
   slug=$(printf %s "$REPO" | sed 's/[^A-Za-z0-9]/-/g')
   WRITE=("$HOME_IN" "$W/tmp" "$W/agy" "$REPO" "$HOME/.claude/projects/$slug" "$STATE/claude-handoffs/$slug")
   mkdir -p "${WRITE[@]}"   # an empty $REPO is what the clone below expects
-  [ -d "$REPO/.git" ] || git clone -q --no-hardlinks "$MIRROR" "$REPO"
+  [ -d "$REPO/.git" ] || unlocked git clone -q --no-hardlinks "$MIRROR" "$REPO"
   link ".claude/projects/$slug" "$HOME/.claude/projects/$slug"
   link ".local/state/claude-handoffs/$slug" "$STATE/claude-handoffs/$slug"
 

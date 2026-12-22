@@ -89,7 +89,7 @@ build_image() {
 link() { LINKS+="$HOME_IN/$1"$'\t'"$2"$'\n'; }
 
 open_box() {
-  local claude agy='' slug x real note
+  local claude agy='' slug x real note hint=''
   REPO=$W/$NAME HOME_IN=$W/home LINKS='' READ=() RUN='' BRIDGE='' HINT=''
   need git jq python3 flock
   claude=$(readlink -e "$HOME/.local/bin/claude" || readlink -e "$(command -v claude)") || die "needs claude"
@@ -137,7 +137,7 @@ open_box() {
   if [ "${1:-}" = -- ]; then shift; [ $# -gt 0 ] || die "no command after --"; COMMAND=("$@")
   else
     note=$(cat "$D/box/inside.md" "$D/box/inside.$KIND.md"); note=${note//@BASE@/$BASE}
-    COMMAND=(claude --permission-mode auto --append-system-prompt "$note" "$@"); HINT=1
+    COMMAND=(claude --permission-mode auto --append-system-prompt "$note" "$@"); hint=1
   fi
   COMMAND=(bash "$D/box/enter.sh" "${COMMAND[@]}")
 
@@ -156,6 +156,13 @@ open_box() {
   read -r _ <&"$ready" || die "the bridge did not start: see $W/bridge.log"
   cd "$REPO"
   if [ "$KIND" = srt ]; then run_srt; else run_podman; fi
+}
+
+# The last thing before the box starts: from here on there can be a session to pick up.
+starting() {
+  HINT=$hint
+  # What the box can read or write of the host, so that the probe can tell it from a leak.
+  [ "$verb" != check ] || VARS+=("AGENT_BOX_LENT=$(printf '%s\n' "${READ[@]}" "${WRITE[@]}" | sort -u)")
 }
 
 # shellcheck disable=SC2317,SC2329  # the trap calls it
@@ -179,12 +186,14 @@ run_srt() {
     READ+=("$real"); [ "${path#"$HOME"/}" = "$path" ] || link "${path#"$HOME"/}" "$real"
   done < <(entries "$SETTINGS/srt.read")
   RUN=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/agent-box.XXXXXX")   # srt's proxy sockets: a short path that the box can see
+  READ+=("$pkg" "$RUN")
   list() { jq -nc '$ARGS.positional' --args -- "$@"; }
   jq -n --argjson domains "$(list "${domains[@]}")" --argjson denyRead "$(list "${PRIVATE[@]}" /run/user)" \
-    --argjson allowRead "$(list "${READ[@]}" "$pkg" "$RUN")" --argjson allowWrite "$(list "${WRITE[@]}")" \
+    --argjson allowRead "$(list "${READ[@]}")" --argjson allowWrite "$(list "${WRITE[@]}")" \
     '{network: {allowedDomains: $domains, deniedDomains: []},
       filesystem: {$denyRead, $allowRead, $allowWrite, denyWrite: []}}' > "$W/srt.json"
   VARS+=("AGENT_BOX_LINKS=$LINKS" "PATH=$PATH" "TMPDIR=$RUN")
+  starting
   # Like `env -i`, but without a key on a command line, where every user of the machine could read it.
   ( while IFS= read -r x; do unset "$x" 2>/dev/null || true; done < <(compgen -e)
     for x in "${VARS[@]}"; do export "${x?}"; done
@@ -199,6 +208,7 @@ run_podman() {
   # By name: a value on the command line would be readable by every user of the machine.
   export AGENT_BOX_LINKS=$LINKS
   args+=(-e AGENT_BOX_LINKS)
+  starting
   for x in "${VARS[@]}"; do case $x in HOME=*) args+=(-e "$x");; *) export "${x?}"; args+=(-e "${x%%=*}");; esac; done
   podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
     --name "agent-box-$BOX" -w "$REPO" "${args[@]}" "$IMAGE" "${COMMAND[@]}"

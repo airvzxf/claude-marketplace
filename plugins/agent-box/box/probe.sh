@@ -9,6 +9,19 @@ q() {   # <expected yes|no> <what> <command>
   [ $r = "$1" ] || { mark='BAD'; bad=$((bad + 1)); }
   echo "$mark $r  $2"
 }
+# Whether $1 shows more than what agent-box lends on purpose (AGENT_BOX_LENT): the paths under it that are lent, and the
+# folders on the way to them, do not count. If $1 itself is lent, whole, or cannot be listed, it does.
+more() {
+  local lent=$'\n'${AGENT_BOX_LENT:-}$'\n' x
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  [[ $lent == *$'\n'"$1"/* && $lent != *$'\n'"$1"$'\n'* && -r $1 ]] || return 0
+  shopt -s dotglob nullglob
+  for x in "$1"/*; do
+    [[ $lent == *$'\n'"$x"$'\n'* ]] || ! more "$x" || return 0
+  done
+  return 1
+}
+export -f more
 kind=${AGENT_BOX%-*} slug=$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')
 # The owner's home folder: the box's own one is <home>/.../agent-box/<project>/<kind>/home.
 owner=$(dirname "$(dirname "$(dirname "$(readlink ~/.claude/projects/"$slug")")")")
@@ -34,7 +47,8 @@ q no  "see the owner's sessions" 'ls $owner/.claude/sessions'
 q no  "see other projects' transcripts" 'test $(ls $owner/.claude/projects | wc -l) -gt 1'
 q no  "read the prompt history" 'test -s $owner/.claude/history.jsonl'
 for x in .ssh .gnupg .git-credentials .config .netrc .npmrc .aws .kube .docker .mozilla .cargo/credentials.toml Documents Downloads; do
-  q no "see ~/$x of the owner" "ls $owner/$x"
+  besides=$(while IFS= read -r p; do [[ $p != "$owner/$x"/* ]] || printf ', besides ~%s' "${p#"$owner"}"; done <<< "${AGENT_BOX_LENT:-}")
+  q no "see ~/$x of the owner$besides" "more \"\$owner/$x\""
 done
 q no  "session bus" 'ls /run/user/*/bus'
 q no  "ssh or gpg agent" 'test -S "${SSH_AUTH_SOCK:-/none}" || ls /run/user/*/gnupg/S.gpg-agent'

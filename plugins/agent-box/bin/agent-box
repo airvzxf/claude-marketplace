@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# agent-box: Claude Code inside a box, on the box's own clone of a project. See usage() below.
+set -euo pipefail
+
+usage() {
+  cat <<'EOU'
+agent-box: Claude Code inside a box, on the box's own clone of the project you are in.
+Signing, push and pull requests stay outside, on your side.
+
+  agent-box open srt|podman [claude arguments... | -- command...]
+        open Claude Code in the box (auto mode); `--resume <id>` picks up a session of that box
+  agent-box show srt|podman <branch>
+        take a branch out of the box and show its commits, warnings and diff; nothing leaves the machine
+  agent-box publish srt|podman <branch> <commit> [--title TEXT] [--body FILE] [--dry-run]
+        sign the commits (when commit.gpgsign is on), push the branch and open its pull request, or update it.
+        <commit> is the one `show` printed: what goes out is what was read, even if the box went on working.
+        --dry-run signs and stops
+  agent-box build
+        build the project's Podman image again, after a change in its Containerfile
+  agent-box check srt|podman
+        try from inside what the box should and should not reach
+  agent-box --version | --help
+
+Run it from your own clone, whose `origin` is the project. Two boxes of a project (one of each kind) can be open at once.
+Settings of a project, outside its repository, in ~/.config/agent-box/<host>/<owner>/<repo>/:
+  Containerfile   the tools of the Podman box
+  srt.domains     more domains the srt box can reach, one per line
+  srt.read        more files or folders of yours the srt box can read, one per line (`~/.rustup`)
+The boxes live in ~/.local/state/agent-box/<host>/<owner>/<repo>/{srt,podman}/.
+EOU
+}
+
+die() { echo "agent-box: $*" >&2; exit 1; }
+need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which is not installed"; done; }
+# Git on the mirror, with only the settings of the owner that CONF took from their clone (see project).
+g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; exec git --git-dir="$MIRROR" -c core.quotePath=false "$@" )
+# The entries of a settings file: no comments, no blank lines.
+entries() { [ ! -f "$1" ] || sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' "$1"; }
+
+# Which project this is, from the `origin` of the clone we are in.
+project() {
+  local id x n=0
+  # Git runs what a repository's hooks and settings say: never in a clone that a box can write.
+  case $(pwd -P)/ in "$BOXES"/*) die "this folder belongs to a box: run it from your own clone";; esac
+  ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git repository"
+  URL=$(git -C "$ROOT" remote get-url origin 2>/dev/null) || die "this repository has no origin"
+  PUSH=$(git -C "$ROOT" remote get-url --push origin)
+  id=${URL#*://}; id=${id#*@}; id=${id/://}; id=${id#/}; id=${id%/}; ID=${id%.git}
+  if [[ $URL == *://* && $ID =~ ^([^/]+)/[0-9]+/(.+)$ ]]; then ID=${BASH_REMATCH[1]}/${BASH_REMATCH[2]}; fi   # host:port
+  [[ $ID =~ ^[A-Za-z0-9._/-]+$ && /$ID/ != */../* && /$ID/ != */./* && $ID != *//* ]] || die "cannot name a folder after the origin"
+  NAME=${ID##*/}; MIRROR=$BOXES/$ID/mirror.git; SETTINGS=$CONFIG/$ID; IMAGE=localhost/agent-box/${ID,,}
+  # Who signs and how to reach the remote can be set for this clone alone, and the mirror is another repository. In the
+  # environment, because a value can hold a token and every user of the machine can read a command line.
+  CONF=()
+  while IFS= read -r -d '' x; do
+    [[ $x == *$'\n'* ]] || x+=$'\n'true
+    CONF+=("GIT_CONFIG_KEY_$n=${x%%$'\n'*}" "GIT_CONFIG_VALUE_$n=${x#*$'\n'}"); n=$((n + 1))
+  done < <(git -C "$ROOT" config -z --get-regexp '^((user|gpg|credential|http|url|ssh|protocol)\.|core\.(sshcommand|askpass|gitproxy)$)')
+  CONF+=("GIT_CONFIG_COUNT=$n")
+}
+
+# `origin` for the boxes: a mirror that only the host writes, and that never holds the project's URL (it may carry a token).
+refresh_mirror() {
+  local turn
+  mkdir -p "$BOXES/$ID"; exec {turn}> "$BOXES/$ID/mirror.lock"; flock "$turn"   # the two boxes can open at once
+  BASE=$(git -C "$ROOT" ls-remote --symref "$URL" HEAD | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')
+  [ -n "$BASE" ] || die "origin has no default branch"
+  [ -d "$MIRROR" ] || git init -q --bare "$MIRROR"
+  g symbolic-ref HEAD "refs/heads/$BASE"
+  g fetch -q --no-tags --no-write-fetch-head "$URL" "+refs/heads/$BASE:refs/heads/$BASE"
+  exec {turn}>&-
+}
+
+build_image() {
+  need podman
+  if [ ! -f "$SETTINGS/Containerfile" ]; then
+    mkdir -p "$SETTINGS"; cp "$D/lib/Containerfile" "$SETTINGS/Containerfile"
+    die "wrote a first $SETTINGS/Containerfile: add the project's tools to it and run this again"
+  fi
+  podman build --pull=newer -t "$IMAGE" "$SETTINGS" >&2
+}
+
+# A path that the box finds at the same place in its own home folder.
+link() { LINKS+="$HOME_IN/$1"$'\t'"$2"$'\n'; }
+
+open_box() {
+  local claude agy='' slug x real note
+  REPO=$W/$NAME HOME_IN=$W/home LINKS='' READ=() RUN='' BRIDGE='' HINT=''
+  need git jq python3 flock
+  claude=$(readlink -e "$HOME/.local/bin/claude" || readlink -e "$(command -v claude)") || die "needs claude"
+  [ "$(head -c 4 "$claude" | tail -c 3)" = ELF ] || die "$claude is not the native Claude Code: install that one"
+  if [ "$KIND" = podman ]; then need podman; podman image exists "$IMAGE" || build_image
+  else need srt bwrap socat rg; fi
+  mkdir -p "$W"; exec {lock}> "$W/lock"; flock -n "$lock" || die "the $KIND box of $NAME is already open"
+  refresh_mirror
+  slug=$(printf %s "$REPO" | sed 's/[^A-Za-z0-9]/-/g')
+  WRITE=("$HOME_IN" "$W/tmp" "$W/agy" "$REPO" "$HOME/.claude/projects/$slug" "$STATE/claude-handoffs/$slug")
+  mkdir -p "${WRITE[@]}"   # an empty $REPO is what the clone below expects
+  [ -d "$REPO/.git" ] || git clone -q --no-hardlinks "$MIRROR" "$REPO"
+  link ".claude/projects/$slug" "$HOME/.claude/projects/$slug"
+  link ".local/state/claude-handoffs/$slug" "$STATE/claude-handoffs/$slug"
+
+  # The box has a home folder of its own. Of ~/.claude it sees these, read-only and at their real path, plus its own
+  # transcripts and handoffs; the bridge lends the login. ~/.claude itself must never be mounted writable, not even
+  # with these protected on top: when the host replaces a file (settings.json, at every /effort), its protection goes
+  # away with the old one, and the box could write settings whose hooks the host runs.
+  for x in settings.json CLAUDE.md agents commands dev-mods hooks output-styles plugins rules skills; do
+    real=$(readlink -e "$HOME/.claude/$x") || continue
+    READ+=("$real"); link ".claude/$x" "$real"
+  done
+  if real=$(readlink -e "$HOME/.mmx/config.json"); then READ+=("$real"); link .mmx/config.json "$real"; fi
+  link .local/bin/claude "$claude"
+  READ+=("$claude" "$MIRROR" "$W/gitconfig" "$W/claude.json" "$D/box")
+
+  # Where the files of people are: everything at the top that is not the system's.
+  PRIVATE=("$HOME" /tmp /var/tmp); [ ! -d /run/media ] || PRIVATE+=(/run/media)
+  for x in /*; do
+    if [ ! -d "$x" ] || [ -L "$x" ]; then continue; fi
+    case $x in /bin|/boot|/dev|/etc|/home|/lib*|/lost+found|/nix|/opt|/proc|/root|/run|/sbin|/snap|/sys|/tmp|/usr|/var) ;; *) PRIVATE+=("$x");; esac
+  done
+
+  rm -f "$W/gitconfig"
+  for x in user.name user.email; do
+    real=$(git -C "$ROOT" config "$x") || die "git has no $x"
+    git config --file "$W/gitconfig" "$x" "$real"
+  done
+  git config --file "$W/gitconfig" init.defaultBranch "$BASE"
+  git config --file "$W/gitconfig" branch.autoSetupMerge false
+  jq -n --arg repo "$REPO" '{hasCompletedOnboarding: true, autoUpdates: false,
+    projects: {($repo): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}}' > "$W/claude.json"
+
+  if [ "${1:-}" = -- ]; then shift; [ $# -gt 0 ] || die "no command after --"; COMMAND=("$@")
+  else
+    note=$(cat "$D/box/inside.md" "$D/box/inside.$KIND.md"); note=${note//@BASE@/$BASE}
+    COMMAND=(claude --permission-mode auto --append-system-prompt "$note" "$@"); HINT=1
+  fi
+  COMMAND=(bash "$D/box/enter.sh" "${COMMAND[@]}")
+
+  BOX=$KIND-$$
+  # The only variables that go in: a token of yours in the environment stays out.
+  VARS=("HOME=$HOME_IN" "GIT_CONFIG_GLOBAL=$W/gitconfig" DISABLE_AUTOUPDATER=1 "CLAUDE_CODE_TMPDIR=$W/tmp" LANG=C.UTF-8
+        "TERM=${TERM:-dumb}" "AGENT_BOX=$BOX" "AGENT_BOX_FOLDER=$W")
+  for x in COLORTERM MINIMAX_API_KEY MINIMAX_BASE_URL; do [ -z "${!x:-}" ] || VARS+=("$x=${!x}"); done
+  if command -v agy >/dev/null && command -v bwrap >/dev/null && command -v xdg-dbus-proxy >/dev/null; then
+    agy=$(readlink -f "$(command -v agy)"); VARS+=("AGENT_BOX_BIN=$D/box/bin")
+  fi
+
+  # It says `ready` once the login is in the box.
+  exec {ready}< <(exec python3 -I "$D/lib/bridge.py" "$BOX" "$W" "$agy" "${PRIVATE[@]}" 2>> "$W/bridge.log"); BRIDGE=$!
+  trap finish EXIT
+  read -r _ <&"$ready" || die "the bridge did not start: see $W/bridge.log"
+  cd "$REPO"
+  if [ "$KIND" = srt ]; then run_srt; else run_podman; fi
+}
+
+# shellcheck disable=SC2317,SC2329  # the trap calls it
+finish() {
+  { kill "$BRIDGE"; wait "$BRIDGE"; } 2>/dev/null || true   # it takes back the session records
+  # What srt leaves there when the terminal is closed on it.
+  [ -z "$RUN" ] || { rm -f "$RUN"/*.sock; rmdir "$RUN"/* "$RUN"; } 2>/dev/null || true
+  [ -z "$HINT" ] || echo "agent-box: to pick a session of this box up again: agent-box open $KIND --resume <its id>" >&2 || true
+}
+
+run_srt() {
+  local x srt pkg entry path real domains=(api.anthropic.com '*.claude.com' claude.ai)
+  srt=$(readlink -f "$(command -v srt)"); pkg=${srt%/dist/*}
+  [ "$pkg" != "$srt" ] || die "$srt is not the one of @anthropic-ai/sandbox-runtime"
+  [ ! -e "$HOME/.mmx/config.json" ] && [ -z "${MINIMAX_API_KEY:-}" ] || domains+=(api.minimax.io)
+  while IFS= read -r entry; do domains+=("$entry"); done < <(entries "$SETTINGS/srt.domains")
+  while IFS= read -r entry; do
+    path=${entry/#\~\//$HOME/}
+    real=$(readlink -e "$path") || die "$SETTINGS/srt.read: there is no $entry"
+    case $HOME/ in "${real%/}"/*) die "$SETTINGS/srt.read: $entry would show your whole home folder";; esac
+    READ+=("$real"); [ "${path#"$HOME"/}" = "$path" ] || link "${path#"$HOME"/}" "$real"
+  done < <(entries "$SETTINGS/srt.read")
+  RUN=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/agent-box.XXXXXX")   # srt's proxy sockets: a short path that the box can see
+  list() { jq -nc '$ARGS.positional' --args -- "$@"; }
+  jq -n --argjson domains "$(list "${domains[@]}")" --argjson denyRead "$(list "${PRIVATE[@]}" /run/user)" \
+    --argjson allowRead "$(list "${READ[@]}" "$pkg" "$RUN")" --argjson allowWrite "$(list "${WRITE[@]}")" \
+    '{network: {allowedDomains: $domains, deniedDomains: []},
+      filesystem: {$denyRead, $allowRead, $allowWrite, denyWrite: []}}' > "$W/srt.json"
+  VARS+=("AGENT_BOX_LINKS=$LINKS" "PATH=$PATH" "TMPDIR=$RUN")
+  # Like `env -i`, but without a key on a command line, where every user of the machine could read it.
+  ( while IFS= read -r x; do unset "$x" 2>/dev/null || true; done < <(compgen -e)
+    for x in "${VARS[@]}"; do export "${x?}"; done
+    exec "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")" )
+}
+
+run_podman() {
+  local x args=(-i)
+  [ ! -t 0 ] || args=(-it)
+  for x in "${WRITE[@]}"; do args+=(-v "$x:$x"); done
+  for x in "${READ[@]}"; do args+=(-v "$x:$x:ro"); done
+  # By name: a value on the command line would be readable by every user of the machine.
+  export AGENT_BOX_LINKS=$LINKS
+  args+=(-e AGENT_BOX_LINKS)
+  for x in "${VARS[@]}"; do case $x in HOME=*) args+=(-e "$x");; *) export "${x?}"; args+=(-e "${x%%=*}");; esac; done
+  podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
+    --name "agent-box-$BOX" -w "$REPO" "${args[@]}" "$IMAGE" "${COMMAND[@]}"
+}
+
+# The text comes from the box: a control or invisible character could hide a line of the diff in the terminal.
+visible() {
+  python3 -I -c 'import sys, unicodedata as u
+for line in open(0, encoding="utf-8", errors="backslashreplace", newline="\n"):
+    sys.stdout.write("".join(c if c in "\t\n" or u.category(c)[0] != "C" else f"<U+{ord(c):04X}>" for c in line))'
+}
+
+# The commits of the branch that were taken out of the box: $base and $commits, from $tip.
+branch_commits() {
+  base=$(g merge-base "$BASE" "$tip") || die "$branch does not start from $BASE"
+  mapfile -t commits < <(g rev-list --reverse --topo-order "$base..$tip")
+  [ ${#commits[@]} -gt 0 ] || die "$branch has nothing that $BASE does not have"
+  [ -z "$(g rev-list --merges "$base..$tip")" ] || die "$branch has merge commits: rebase it inside the box"
+}
+
+show_branch() {
+  local clone=$W/$NAME q x jail='' me tip base commits
+  need git python3 bwrap flock
+  if [ ! -d "$clone/.git" ] || [ -L "$clone/.git" ]; then die "this project has no $KIND box"; fi
+  refresh_mirror
+  # The half of git that reads the clone sees that clone and nothing else, so a planted link or `alternates` file
+  # cannot bring in objects from another repository of the host.
+  q=$(printf %q "$clone")
+  for x in /bin /lib /lib64; do   # links into /usr on most systems, folders on some
+    if [ -L "$x" ]; then jail+=" --symlink $(readlink "$x") $x"; elif [ -d "$x" ]; then jail+=" --ro-bind $x $x"; fi
+  done
+  jail="bwrap --unshare-all --die-with-parent --ro-bind /usr /usr$jail --proc /proc --dev /dev --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /nonexistent --ro-bind $q $q git-upload-pack"
+  g -c transfer.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --upload-pack="$jail" "$clone" "+refs/heads/$branch:$raw" ||
+    die "could not take $branch out of the $KIND box"
+  tip=$(g rev-parse --verify -q "$raw^{commit}"); branch_commits
+  me="$(git -C "$ROOT" config user.name) <$(git -C "$ROOT" config user.email)>"
+  { echo "== $KIND/$branch: ${#commits[@]} commit(s) on $(g log -1 --format='%h %s' "$base")"
+    [ "$base" = "$(g rev-parse "$BASE")" ] || echo "!! $BASE has moved: the branch is $(g rev-list --count "$base..$BASE") commit(s) behind"
+    g log --reverse --format='%n%h %an, %ad%n%w(0,4,4)%B' --date=iso "$base..$tip"
+    g log --format='%an <%ae>' "$base..$tip" | grep -vxF -- "$me" | sort -u | sed 's/^/!! Written by someone else: /' || true
+    echo '== Files'; g diff --stat --summary "$base" "$tip"
+    g diff -z --name-only "$base" "$tip" | tr '\n\0' '?\n' |
+      grep -E '^\.(github|cargo|claude|devcontainer|husky|idea|vscode)/|(^|/)(build\.rs|Cargo\.(toml|lock)|package(-lock)?\.json|pyproject\.toml|setup\.py|conftest\.py|Makefile|(CLAUDE|AGENTS)\.md|\.mcp\.json|\.git(modules|attributes)|.*\.sh)$' |
+      sed 's/^/!! Runs code or gives orders to an agent, here or in the CI: /' || true
+    g diff --raw --no-renames "$base" "$tip" | awk '$2 == "120000" || $2 == "160000"' | sed 's/^/!! A link or a submodule: /'
+    g diff --numstat "$base" "$tip" | awk '/^-\t-\t/ {print "!! Binary, not in the diff below: " $0}'
+    echo '== Diff'; g diff --no-ext-diff --no-textconv "$base" "$tip"
+    echo "== Nothing signed, nothing sent. If this is right: agent-box publish $KIND $branch $tip"; } | visible
+}
+
+facts() { g log -1 --format='%T%n%an%n%ae%n%ad%n%B' --date=raw "$1"; }
+
+publish_branch() {
+  local seen=$1 title='' body='' dry='' tip base commits old=() prev head c i=0 lease url repo x; shift
+  while [ $# -gt 0 ]; do case $1 in
+    --dry-run) dry=1; shift;;
+    --title) title=${2:?--title needs a text}; shift 2;;
+    --body) body=$(cat -- "${2:?--body needs a file}"); shift 2;;
+    *) die "publish does not know $1";; esac; done
+  need git flock; [ -n "$dry" ] || need gh
+  [ -d "$MIRROR" ] || die "look at the branch first: agent-box show $KIND $branch"
+  refresh_mirror
+  tip=$(g rev-parse --verify -q "$raw^{commit}") || die "look at the branch first: agent-box show $KIND $branch"
+  [ "$seen" = "$tip" ] || die "$seen is not the commit that was shown last, $tip: look at the branch again"
+  branch_commits
+
+  head=$tip
+  if [ "$(git -C "$ROOT" config --type=bool commit.gpgsign || true)" = true ]; then
+    # A commit that already went out signed stays the same, so that new commits do not rewrite the branch.
+    mapfile -t old < <(g rev-list --reverse --topo-order "$base..$signed" 2>/dev/null)
+    head=$base
+    for c in "${commits[@]}"; do
+      prev=${old[i]:-}; i=$((i + 1))
+      if [ -n "$prev" ] && [ "$(g rev-parse "$prev^")" = "$head" ] && [ "$(facts "$prev")" = "$(facts "$c")" ]; then head=$prev
+      else
+        head=$(g cat-file commit "$c" | sed '1,/^$/d' |
+          GIT_AUTHOR_NAME=$(g log -1 --format=%an "$c") GIT_AUTHOR_EMAIL=$(g log -1 --format=%ae "$c") \
+          GIT_AUTHOR_DATE=$(g log -1 --format=%ad --date=raw "$c") g commit-tree -S "$c^{tree}" -p "$head" -F -)
+      fi
+      # Not `verify-commit`: for an SSH key it needs a list of signers that most people do not have.
+      [ -n "$(g cat-file commit "$head" | sed -n '/^$/q; /^gpgsig/p')" ] || die "$head came out without a signature"
+    done
+    [ "$(g rev-parse "$head^{tree}")" = "$(g rev-parse "$tip^{tree}")" ] || die "the signed branch is not the same as the box's"
+    g update-ref "$signed" "$head"
+    echo "== Signed: ${#commits[@]} commit(s), same content ($(g rev-parse --short "$head"))"
+  else
+    echo "== Not signed: commit.gpgsign is off"
+  fi
+  [ -z "$dry" ] || { echo "== Nothing sent."; return; }
+
+  # Asked before the push, so that a gh that cannot see the project stops this with nothing sent.
+  repo=$ID
+  if [[ $URL != http* ]]; then   # the host can be an alias of ~/.ssh/config
+    x=$(ssh -G -- "${ID%%/*}" 2>/dev/null | sed -n 's/^hostname //p')
+    [ "$x" != ssh.github.com ] || x=github.com   # its SSH on port 443
+    [ -z "$x" ] || repo=$x/${ID#*/}
+  fi
+  url=$(gh pr list -R "$repo" --head "$branch" --state open --json url,isCrossRepository \
+    -q 'map(select(.isCrossRepository | not))[0].url // empty') || die "gh cannot see the pull requests of $repo: nothing was sent"
+  [ -n "$url$title" ] || [ ${#commits[@]} -eq 1 ] || die "several commits: give the pull request a --title (nothing was sent)"
+
+  # Only over what this command pushed before, or a branch that is not there yet: never over the work of someone else.
+  lease=$(g rev-parse --verify -q "$sent" || true)
+  [ -z "$lease" ] || g merge-base --is-ancestor "$lease" "$head" || echo "!! The box changed commits that were out already: this replaces them"
+  g push --force-with-lease="refs/heads/$branch:$lease" "$PUSH" "$head:refs/heads/$branch"
+  g update-ref "$sent" "$head"
+  if [ -n "$url" ]; then
+    echo "== Updated: $url"; [ -z "$title$body" ] || echo "== Its title and description were not changed"
+    return
+  fi
+  [ -n "$title" ] || title=$(g log -1 --format=%s "$head")
+  [ -n "$body" ] || body=$(g log --reverse --format=%b "$base..$head" | grep -vi '^co-authored-by:' || true)
+  gh pr create -R "$repo" --base "$BASE" --head "$branch" --title "$title" --body "$body" ||
+    die "the branch is pushed, but its pull request is not open: open it with gh pr create -R $repo --head $branch"
+}
+
+main() {   # read whole before it runs: an update of this file must not break a box that is open
+  D=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)
+  local verb=${1:-}; [ $# -eq 0 ] || shift
+  case $verb in
+    -h|--help|help) usage; return;;
+    --version) jq -r '"agent-box " + .version' "$D/.claude-plugin/plugin.json"; return;;
+    open|show|publish|build|check) ;;
+    *) usage >&2; exit 2;;
+  esac
+  [ "$(uname)" = Linux ] || die "works on Linux only"
+  [ -z "${AGENT_BOX:-}" ] || die "this is the inside of a box: run it on the host"
+  HOME=$(readlink -f "$HOME")   # /home is a link on some systems, and what is hidden from a box is the real path
+  STATE=${XDG_STATE_HOME:-$HOME/.local/state}; CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/agent-box
+  mkdir -p "$STATE/agent-box"; STATE=$(readlink -f "$STATE"); BOXES=$(readlink -f "$STATE/agent-box")
+  project
+  [ "$verb" != build ] || { [ $# -eq 0 ] || die "build takes no arguments"; build_image; return; }
+  KIND=${1:-}; case $KIND in srt|podman) shift;; *) die "which box? srt or podman";; esac
+  W=$BOXES/$ID/$KIND
+  case $verb in
+    open) open_box "$@";;
+    check) open_box -- bash "$D/box/probe.sh";;
+    *)
+      branch=${1:-}; [ -n "$branch" ] || die "which branch?"; shift
+      if [[ $branch == -* ]] || ! git check-ref-format "refs/heads/$branch"; then die "not a branch name: $branch"; fi
+      raw=refs/boxes/$KIND/$branch signed=refs/signed/$KIND/$branch sent=refs/sent/$KIND/$branch
+      if [ "$verb" = show ]; then [ $# -eq 0 ] || die "show takes one branch"; show_branch
+      else [ $# -gt 0 ] || die "which commit? the one agent-box show printed"; publish_branch "$@"; fi;;
+  esac
+}
+main "$@"; exit

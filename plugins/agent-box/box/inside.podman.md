@@ -1,0 +1,1 @@
+- The tools come from an image, and system packages cannot be installed in here. If one is missing, ask the owner to add it to the project's Containerfile and run `agent-box build`.

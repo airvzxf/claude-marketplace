@@ -117,7 +117,8 @@ jobs:
         # shellcheck ships with the runner image.
         run: |
           shellcheck tools/claude-account/claude-account tools/claude-usage/claude-usage .github/release-notes.sh \
-            plugins/second-opinion/skills/second-opinion/ask.sh
+            plugins/second-opinion/skills/second-opinion/ask.sh \
+            plugins/agent-box/bin/agent-box plugins/agent-box/box/enter.sh plugins/agent-box/box/probe.sh
 
       - name: The Python tools compile and answer --help
         run: |
@@ -126,6 +127,13 @@ jobs:
             PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$tool"
             python3 "$tool" --help >/dev/null
           done
+
+      - name: Allow bubblewrap, for the agent-box tests
+        # The runner image lacks bwrap, and its AppArmor denies the user namespaces that it needs.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Unit tests (sessions script and command-line tools)
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v

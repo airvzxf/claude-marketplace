@@ -30,6 +30,13 @@
       "description": "A second opinion from another vendor's model on your own subscription (Gemini through the agy CLI, or MiniMax and the DeepSeek models it serves), before the first irreversible step of a prompt and at the end of a substantial turn; the model checks each point before it adopts it.",
       "version": "0.3.0",
       "category": "productivity"
+    },
+    {
+      "name": "agent-box",
+      "source": "./plugins/agent-box",
+      "description": "Claude Code inside a box (Anthropic's sandbox runtime srt, or a Podman container with the project's tools), on its own clone of a project: no signing key, no GitHub access, none of your other files. From outside, read the branch it leaves, then sign it, push it and open its pull request with one command.",
+      "version": "0.1.0",
+      "category": "productivity"
     }
   ]
 }

@@ -1,0 +1,563 @@
+"""Tests for the agent-box plugin: its bridge, and the command's host side (stdlib only).
+
+The command runs in a throwaway HOME, against a local remote, with a throwaway SSH signing key and fake `gh` and
+`podman`: nothing here reads a real login, signs with a real key or reaches the network. Needs git, jq, ssh-keygen
+and a bwrap that can make user namespaces.
+Run from the repository root:  python3 -m unittest tests.test_agent_box -v
+"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parent.parent / "plugins/agent-box"
+COMMAND = PLUGIN / "bin/agent-box"
+SID = "96e613c0-fc8d-442d-9169-37f40f00a48f"
+LATER = int(time.time() * 1000) + 8 * 3_600_000      # a login that nobody needs to renew yet
+
+spec = importlib.util.spec_from_file_location("bridge", PLUGIN / "lib/bridge.py")
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+
+
+def bwrap_works() -> bool:
+    return shutil.which("bwrap") is not None and subprocess.run(
+        ["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True).returncode == 0
+
+
+def login(token: str, expires: int) -> dict:
+    return {"accessToken": token, "refreshToken": f"r-{token}", "expiresAt": expires, "subscriptionType": "pro"}
+
+
+class BridgeCase(unittest.TestCase):
+    """A host's home folder and a box's folder, both in a temporary folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.host, self.box = self.tmp / "host", self.tmp / "box"
+        (self.host / ".claude/sessions").mkdir(parents=True)
+        (self.box / "agy").mkdir(parents=True)
+        for name, value in {"HOME": self.host, "LOGIN": self.host / ".claude/.credentials.json",
+                            "SESSIONS": self.host / ".claude/sessions"}.items():
+            self.addCleanup(setattr, bridge, name, getattr(bridge, name))
+            setattr(bridge, name, value)
+        self.bridge = bridge.Bridge("podman-1", self.box, "/usr/bin/agy", [])
+        self.bridge.log = lambda text: None
+        self.victim = self.tmp / "victim"
+        self.victim.write_text("original")
+
+
+class Login(BridgeCase):
+    def setUp(self):
+        super().setUp()
+        self.inside = self.box / "home/.claude/.credentials.json"
+        self.asked = threading.Semaphore(0)
+        self.real_renew, self.bridge.renew = self.bridge.renew, self.asked.release
+        self.write_host(login("one", LATER), other={"token": "of an MCP server"})
+        self.bridge.lend_login()
+
+    def write_host(self, value, **more):
+        bridge.LOGIN.write_text(json.dumps({"claudeAiOauth": value, **more}))
+
+    def read(self, path):
+        return json.loads(path.read_text())
+
+    def lent(self, token, expires):
+        return {"claudeAiOauth": login(token, expires) | {"refreshToken": None}}
+
+    def test_what_goes_in_cannot_renew_the_login_nor_holds_other_logins(self):
+        self.write_host(login("two", LATER) | {"refreshTokenExpiresAt": 5})
+        self.bridge.lend_login()
+        self.assertEqual(self.read(self.inside), self.lent("two", LATER))
+        self.assertNotIn("r-two", self.inside.read_text())
+        self.assertEqual(self.inside.stat().st_mode & 0o777, 0o600)
+
+    def test_nothing_that_the_box_writes_comes_out(self):
+        before = bridge.LOGIN.read_bytes()
+        for value in ("not json", "[]", json.dumps({"claudeAiOauth": login("of somebody else", LATER + 9)})):
+            self.inside.write_text(value)
+            self.bridge.lend_login()
+            self.assertEqual(bridge.LOGIN.read_bytes(), before)
+
+    def test_a_login_that_the_host_renews_or_changes_goes_in(self):
+        for token, expires in (("renewed", LATER + 1000), ("other account", LATER - 1000)):
+            self.write_host(login(token, expires))
+            self.bridge.lend_login()
+            self.assertEqual(self.read(self.inside), self.lent(token, expires))
+
+    def test_the_host_is_asked_to_renew_only_near_the_end_and_not_at_every_step(self):
+        self.assertFalse(self.asked.acquire(timeout=0.2))
+        self.write_host(login("two", int(time.time() * 1000) + 200_000))
+        for _ in range(3):
+            self.bridge.lend_login()
+        self.assertTrue(self.asked.acquire(timeout=5))
+        self.assertFalse(self.asked.acquire(timeout=0.2))
+        self.bridge.wait = 0.0           # its minute went by, and nothing was renewed
+        self.bridge.lend_login()
+        self.assertTrue(self.asked.acquire(timeout=5))
+        self.assertGreater(self.bridge.wait, time.monotonic() + 100)
+
+    def test_the_renewal_asks_the_owners_claude_without_their_api_key(self):
+        fake = self.host / ".local/bin/claude"
+        fake.parent.mkdir(parents=True)
+        fake.write_text(f'#!/bin/sh\n{{ pwd; echo "key=$ANTHROPIC_API_KEY"; echo "$@"; }} > "{self.tmp}/call"\n')
+        fake.chmod(0o755)
+        os.environ["ANTHROPIC_API_KEY"] = "paid"
+        self.addCleanup(os.environ.pop, "ANTHROPIC_API_KEY")
+        self.real_renew()
+        where, key, call = (self.tmp / "call").read_text().splitlines()
+        self.assertFalse(Path(where).exists())
+        self.assertEqual(key, "key=")
+        self.assertIn("--safe-mode -p", call)
+
+    def test_links_planted_in_the_box_are_not_followed(self):
+        self.inside.unlink()
+        self.inside.symlink_to(self.victim)
+        self.write_host(login("three", LATER))
+        self.bridge.lend_login()
+        self.assertEqual(self.victim.read_text(), "original")
+        self.assertFalse(self.inside.is_symlink())
+        shutil.rmtree(self.box / "home/.claude")
+        (self.tmp / "elsewhere").mkdir()
+        (self.box / "home/.claude").symlink_to(self.tmp / "elsewhere")
+        self.write_host(login("four", LATER))
+        with self.assertRaises(OSError):
+            self.bridge.lend_login()
+        self.assertEqual(list((self.tmp / "elsewhere").iterdir()), [])
+
+
+class Questions(BridgeCase):
+    def ask(self, name="a", plant=None):
+        self.bridge.ask = lambda prompt, model: (0, f"{model}: {prompt}")
+        question = self.box / f"agy/{name}.taken"
+        if plant:
+            question.symlink_to(plant)
+        else:
+            question.write_text(json.dumps({"prompt": "p", "model": "gemini-x"}))
+        self.bridge.answer(question.name)
+        return json.loads((self.box / f"agy/{name}.answer").read_text())
+
+    def test_the_answer_arrives_and_the_question_goes_away(self):
+        self.assertEqual(self.ask(), {"exit": 0, "text": "gemini-x: p"})
+        self.assertEqual([p.name for p in (self.box / "agy").iterdir()], ["a.answer"])
+
+    def test_a_link_planted_as_the_answer_is_replaced(self):
+        (self.box / "agy/a.answer").symlink_to(self.victim)
+        self.ask()
+        self.assertEqual(self.victim.read_text(), "original")
+
+    def test_a_question_that_is_a_link_is_refused(self):
+        secret = self.tmp / "secret"
+        secret.write_text(json.dumps({"prompt": "secret", "model": "gemini-x"}))
+        reply = self.ask(plant=secret)
+        self.assertEqual(reply["exit"], 1)
+        self.assertNotIn("secret", reply["text"])
+
+    def test_a_pipe_does_not_block(self):
+        os.mkfifo(self.box / "agy/p")
+        with bridge.opened(self.box, "agy") as folder, self.assertRaises(ValueError):
+            bridge.read_json("p", 100, folder)
+
+    def test_a_flood_of_questions_waits_its_turn(self):
+        gate = threading.Event()
+        self.bridge.ask = lambda prompt, model: (0, "x") if gate.wait(10) else (1, "")
+        for i in range(10):
+            (self.box / f"agy/{i:032x}.ask").write_text(json.dumps({"prompt": "p", "model": "gemini-x"}))
+        self.bridge.take_questions()
+        self.bridge.take_questions()
+        self.assertEqual(len(list((self.box / "agy").glob("*.ask"))), 6)
+        gate.set()
+        for _ in range(100):
+            self.bridge.take_questions()
+            if len(list((self.box / "agy").glob("*.answer"))) == 10:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(list((self.box / "agy").glob("*.answer"))), 10)
+
+    def test_what_the_box_plants_never_uses_up_the_turns(self):
+        self.bridge.ask = lambda prompt, model: (0, "x")
+        for i in range(6):          # the question cannot be taken, or its answer cannot be written
+            (self.box / f"agy/{i:032x}.{'taken' if i % 2 else 'answer'}/full").mkdir(parents=True)
+            (self.box / f"agy/{i:032x}.ask").write_text(json.dumps({"prompt": "p", "model": "gemini-x"}))
+        self.addCleanup(setattr, threading, "excepthook", threading.excepthook)
+        threading.excepthook = lambda args: None
+        good = self.box / f"agy/{9:032x}.ask"
+        for _ in range(3):
+            self.bridge.take_questions()
+            time.sleep(0.05)
+        good.write_text(json.dumps({"prompt": "p", "model": "gemini-x"}))
+        for _ in range(100):
+            self.bridge.take_questions()
+            if good.with_suffix(".answer").exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(good.with_suffix(".answer").exists())
+
+    def test_only_gemini_models_and_prompts_that_fit(self):
+        for prompt, model in (("p", "--help"), ("p", "claude-x"), ("", "gemini-x"), ("p" * 120_001, "gemini-x")):
+            self.assertEqual(self.bridge.ask(prompt, model)[0], 2)
+
+
+class Sessions(BridgeCase):
+    def record(self, **changes):
+        good = {"sessionId": SID, "cwd": str(self.box / "repo"), "status": "busy", "statusUpdatedAt": 5,
+                "procStart": "7", "peerProtocol": 1, "messagingSocketPath": "/run/x"}
+        return self.bridge.record(good | changes, "7")
+
+    def test_only_the_known_fields_come_out(self):
+        self.assertEqual(self.record(), {"sessionId": SID, "cwd": str(self.box / "repo"), "status": "busy",
+                                         "statusUpdatedAt": 5, "procStart": "7"})
+        self.assertNotIn("statusUpdatedAt", self.record(statusUpdatedAt="5"))
+        self.assertEqual(len(self.record(name="n" * 1000)["name"]), 300)
+
+    def test_a_false_record_is_refused(self):
+        for changes in ({"cwd": "/etc"}, {"cwd": str(self.box / "repo/../../x")}, {"sessionId": "../../../etc/passwd"},
+                        {"procStart": "8"}, {"cwd": None}):
+            with self.assertRaises(ValueError, msg=changes):
+                self.record(**changes)
+
+    def test_records_left_by_a_power_cut_go_away_and_no_others(self):
+        for name, value in {"1": {"name": "x (box podman-9)", "cwd": str(self.box / "repo")},
+                            "2": {"name": "x (box podman-9)", "cwd": "/other/box/repo"},
+                            "3": {"name": "mine", "cwd": str(self.box / "repo")}, "4": {}}.items():
+            (bridge.SESSIONS / f"{name}.json").write_text(json.dumps(value))
+        self.bridge.drop_old_records()
+        self.assertEqual(sorted(p.stem for p in bridge.SESSIONS.iterdir()), ["2", "3", "4"])
+
+
+class CommandCase(unittest.TestCase):
+    """A project with a local remote, the owner's clone, and an srt box with a clone of its own."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.home, self.bin = self.tmp / "home", self.tmp / "bin"
+        self.home.mkdir()
+        self.bin.mkdir()
+        self.env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GH_LOG": str(self.tmp / "gh.log"), "GH_OPEN": str(self.tmp / "gh.open")}
+        self.fake("gh", '[ "$2" != list ] || { [ -z "$GH_FAILS" ] || exit 1; cat "$GH_OPEN" 2>/dev/null; exit 0; }\n'
+                        'printf "%s\\0" "$@" >> "$GH_LOG"; echo https://example.com/pr/1')
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.home / "key"], check=True)
+        for name, value in {"user.name": "Owner", "user.email": "owner@example.com", "init.defaultBranch": "main",
+                            "gpg.format": "ssh", "user.signingkey": str(self.home / "key.pub"),
+                            "commit.gpgsign": "true"}.items():
+            self.git(self.home, "config", "--global", name, value)
+        self.remote = self.tmp / "srv/owner/project.git"
+        self.git(self.tmp, "init", "-q", "--bare", str(self.remote))
+        self.clone = self.tmp / "work/project"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(self.clone))
+        self.commit(self.clone, "README.md", "hello\n", "first")
+        self.git(self.clone, "push", "-q", "origin", "main")
+        self.boxes = self.home / ".local/state/agent-box"
+        self.box = self.boxes / str(self.remote).removeprefix("/").removesuffix(".git") / "srt/project"
+
+    def fake(self, name, script):
+        path = self.bin / name
+        path.write_text(f"#!/usr/bin/env bash\n{script}\n")
+        path.chmod(0o755)
+
+    def git(self, folder, *args, **env):
+        r = subprocess.run(["git", "-C", str(folder), *args], env=self.env | env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def commit(self, folder, name, text, message, **env):
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.git(folder, "add", name)
+        self.git(folder, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message, **env)
+        return self.git(folder, "rev-parse", "HEAD")
+
+    def run_box(self, *args, cwd=None, **env):
+        return subprocess.run([str(COMMAND), *args], cwd=cwd or self.clone, env=self.env | env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+
+    def make_box(self):
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(self.box))
+        self.git(self.box, "switch", "-q", "-c", "fix/it")
+
+    def show(self, branch="fix/it"):
+        r = self.run_box("show", "srt", branch)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def publish(self, commit, *args, **env):
+        return self.run_box("publish", "srt", "fix/it", commit, *args, **env)
+
+    def pushed(self):
+        """The commits that the branch has on the remote, oldest first; none when it is not there."""
+        r = subprocess.run(["git", "-C", str(self.remote), "rev-list", "--reverse", "main..fix/it"],
+                           env=self.env, capture_output=True, text=True)
+        return r.stdout.split()
+
+    def gh_calls(self):
+        log = self.tmp / "gh.log"
+        return log.read_text().split("\0")[:-1] if log.exists() else []
+
+
+@unittest.skipUnless(bwrap_works() or os.environ.get("CI"), "bwrap cannot make a box here")
+class ShowAndPublish(CommandCase):
+    def setUp(self):
+        super().setUp()
+        self.make_box()
+
+    def test_the_first_publish_signs_pushes_and_opens_the_pull_request(self):
+        tip = self.commit(self.box, "a.txt", "a\n", "fix: it\n\nWhy.\n\nCo-Authored-By: Someone <s@example.com>")
+        out = self.show()
+        self.assertIn("1 commit(s)", out)
+        self.assertIn("+a\n", out)
+        self.assertTrue(out.rstrip().endswith(tip))
+        r = self.publish(tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [head] = self.pushed()
+        raw = self.git(self.remote, "cat-file", "commit", head)
+        self.assertIn("\ngpgsig -----BEGIN SSH SIGNATURE-----", raw)
+        for facts in ("%T", "%an %ae %ad", "%B"):
+            self.assertEqual(self.git(self.remote, "log", "-1", f"--format={facts}", head),
+                             self.git(self.box, "log", "-1", f"--format={facts}", tip))
+        calls = self.gh_calls()
+        self.assertEqual(calls[:2], ["pr", "create"])
+        self.assertEqual({a: b for a, b in zip(calls[2::2], calls[3::2])},
+                         {"-R": str(self.remote).removeprefix("/").removesuffix(".git"), "--base": "main",
+                          "--head": "fix/it", "--title": "fix: it", "--body": "Why."})
+
+    def test_one_more_commit_does_not_rewrite_those_already_out(self):
+        self.assertEqual(self.publish(self.first()).returncode, 0)
+        [first] = self.pushed()
+        (self.tmp / "gh.open").write_text("https://example.com/pr/1\n")
+        (self.tmp / "gh.log").unlink()
+        tip = self.commit(self.box, "b.txt", "b\n", "second")
+        self.show()
+        # Another time: signed again in the same second, the commit would come out the same.
+        r = self.publish(tip, "--title", "Both", GIT_COMMITTER_DATE="2030-01-01T00:00:00Z")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Updated: https://example.com/pr/1", r.stdout)
+        self.assertEqual(len(self.pushed()), 2)
+        self.assertEqual(self.pushed()[0], first)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_a_commit_changed_in_the_box_replaces_the_one_that_went_out(self):
+        self.assertEqual(self.publish(self.first()).returncode, 0)
+        self.git(self.box, "-c", "commit.gpgsign=false", "commit", "-q", "--amend", "-m", "better")
+        self.show()
+        r = self.publish(self.git(self.box, "rev-parse", "HEAD"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("this replaces them", r.stdout)
+        self.assertEqual([self.git(self.remote, "log", "-1", "--format=%s", c) for c in self.pushed()], ["better"])
+
+    def test_nothing_is_sent_when_gh_cannot_see_the_project(self):
+        self.assertIn("nothing was sent", self.publish(self.first(), GH_FAILS="1").stderr)
+        self.assertEqual(self.pushed(), [])
+
+    def test_settings_of_the_clone_alone_count(self):
+        """Who signs and how the remote is reached, set for this project and nowhere else."""
+        config = self.home / ".gitconfig"
+        for name in ("user.name", "user.email", "user.signingkey", "gpg.format", "commit.gpgsign"):
+            self.git(self.clone, "config", name, self.git(self.home, "config", "--global", name))
+        self.git(self.clone, "config", f"url.{self.remote}.insteadOf", "alias:owner/project")
+        self.git(self.clone, "remote", "set-url", "origin", "alias:owner/project")
+        tip = self.first()
+        config.write_text("")
+        r = self.publish(tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.git(self.remote, "log", "-1", "--format=%cn <%ce>", self.pushed()[0]), "Owner <owner@example.com>")
+
+    def test_the_work_of_someone_else_on_the_branch_is_never_overwritten(self):
+        self.assertEqual(self.publish(self.first()).returncode, 0)
+        self.git(self.clone, "fetch", "-q")
+        self.git(self.clone, "switch", "-q", "fix/it")
+        theirs = self.commit(self.clone, "c.txt", "c\n", "theirs")
+        self.git(self.clone, "push", "-q", "origin", "fix/it")
+        tip = self.commit(self.box, "b.txt", "b\n", "second")
+        self.show()
+        self.assertNotEqual(self.publish(tip, "--title", "Both").returncode, 0)
+        self.assertEqual(self.pushed()[-1], theirs)
+
+    def test_a_branch_that_the_remote_already_had_is_never_overwritten(self):
+        self.git(self.clone, "switch", "-q", "-c", "fix/it")
+        theirs = self.commit(self.clone, "c.txt", "c\n", "theirs")
+        self.git(self.clone, "push", "-q", "origin", "fix/it")
+        self.assertNotEqual(self.publish(self.first()).returncode, 0)
+        self.assertEqual(self.pushed(), [theirs])
+
+    def first(self):
+        tip = self.commit(self.box, "a.txt", "a\n", "first of the box")
+        self.show()
+        return tip
+
+    def test_what_goes_out_is_what_was_shown(self):
+        tip = self.first()
+        later = self.commit(self.box, "b.txt", "b\n", "not shown")
+        self.assertIn("is not the commit that was shown last", self.publish(later).stderr)
+        self.assertEqual(self.pushed(), [])
+        self.assertEqual(self.publish(tip).returncode, 0)
+        self.assertEqual(len(self.pushed()), 1)
+
+    def test_a_dry_run_sends_nothing(self):
+        r = self.publish(self.first(), "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Signed: 1", r.stdout)
+        self.assertEqual((self.pushed(), self.gh_calls()), ([], []))
+
+    def test_without_gpgsign_nothing_is_signed(self):
+        self.git(self.clone, "config", "commit.gpgsign", "false")
+        tip = self.first()
+        self.assertEqual(self.publish(tip).returncode, 0)
+        self.assertEqual(self.pushed(), [tip])
+
+    def test_several_commits_need_a_title(self):
+        self.first()
+        tip = self.commit(self.box, "b.txt", "b\n", "second")
+        self.show()
+        self.assertIn("--title", self.publish(tip).stderr)
+        self.assertEqual(self.pushed(), [])
+        (self.tmp / "gh.open").write_text("https://example.com/pr/1\n")     # but not one that is open already
+        self.assertEqual(self.publish(tip).returncode, 0)
+        self.assertEqual(len(self.pushed()), 2)
+
+    def test_the_host_of_an_ssh_alias_is_the_one_gh_knows(self):
+        commit = self.first()
+        self.fake("ssh", "echo hostname ssh.github.com")        # what GitHub documents for networks that block port 22
+        self.assertEqual(self.publish(commit).returncode, 0)
+        calls = self.gh_calls()
+        self.assertTrue(calls[calls.index("-R") + 1].startswith("github.com/"), calls)
+
+    def test_a_merge_commit_is_refused(self):
+        self.first()
+        self.git(self.box, "switch", "-q", "-c", "other", "origin/main")
+        self.commit(self.box, "b.txt", "b\n", "other")
+        self.git(self.box, "switch", "-q", "fix/it")
+        self.git(self.box, "-c", "commit.gpgsign=false", "merge", "-q", "--no-edit", "other")
+        self.assertIn("merge commits", self.run_box("show", "srt", "fix/it").stderr)
+
+    def test_show_warns_about_what_deserves_a_look(self):
+        self.commit(self.box, ".github/workflows/x.yml", "on: push\n", "ci", GIT_AUTHOR_NAME="Someone")
+        (self.box / "link").symlink_to("/etc/passwd")
+        self.git(self.box, "add", "link")
+        self.commit(self.box, "hidden.txt", "a\u202eb\x1b[8mc\n", "hidden")
+        self.commit(self.clone, "d.txt", "d\n", "main goes on")
+        self.git(self.clone, "push", "-q", "origin", "main")
+        out = self.show()
+        for text in ("!! main has moved: the branch is 1 commit(s) behind", "!! Written by someone else: Someone <",
+                     "in the CI: .github/workflows/x.yml", "!! A link or a submodule: ", "+a<U+202E>b<U+001B>[8mc"):
+            self.assertIn(text, out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\u202e", out)
+
+    def test_a_planted_alternates_file_brings_nothing_from_another_repository(self):
+        secret = self.tmp / "secret"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(secret))   # from the same main, so only the box stops it
+        tip = self.commit(secret, "secret.txt", "secret\n", "secret")
+        (self.box / ".git/objects/info/alternates").write_text(f"{secret}/.git/objects\n")
+        (self.box / ".git/refs/heads/fix/it").write_text(f"{tip}\n")
+        r = self.run_box("show", "srt", "fix/it")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("secret.txt", r.stdout + r.stderr)
+
+    def test_hooks_and_settings_planted_in_the_clone_do_not_run(self):
+        self.first()
+        planted = self.tmp / "ran"
+        for name in ("pre-push", "post-checkout", "reference-transaction"):
+            hook = self.box / ".git/hooks" / name
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f"#!/bin/sh\ntouch {planted}\n")
+            hook.chmod(0o755)
+        with open(self.box / ".git/config", "a") as f:
+            f.write(f'[uploadpack]\n\tpackObjectsHook = "touch {planted}; exec"\n[core]\n\tfsmonitor = "touch {planted}"\n')
+        self.show()
+        self.assertFalse(planted.exists())
+
+
+class Command(CommandCase):
+    def test_help_and_version_work_anywhere(self):
+        self.assertIn("agent-box open srt|podman", self.run_box("--help", cwd=self.tmp).stdout)
+        version = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())["version"]
+        self.assertEqual(self.run_box("--version", cwd=self.tmp).stdout, f"agent-box {version}\n")
+
+    def test_it_refuses_the_inside_of_a_box(self):
+        self.make_box()
+        self.assertIn("inside of a box", self.run_box("show", "srt", "fix/it", AGENT_BOX="srt-1").stderr)
+        self.assertIn("belongs to a box", self.run_box("show", "srt", "fix/it", cwd=self.box).stderr)
+
+    def test_it_refuses_names_that_are_not_branches(self):
+        for name in ("--upload-pack=x", "a..b", "a b"):
+            self.assertIn("not a branch name", self.run_box("show", "srt", name).stderr)
+
+    def test_the_first_podman_box_leaves_a_recipe_and_stops(self):
+        self.fake("podman", "exit 1")
+        self.claude()
+        r = self.run_box("open", "podman")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wrote a first", r.stderr)
+        self.assertEqual(len(list((self.home / ".config/agent-box").rglob("Containerfile"))), 1)
+
+    def claude(self):
+        """Any program will do: `open` only looks at its first bytes."""
+        path = self.home / ".local/bin/claude"
+        path.parent.mkdir(parents=True)
+        shutil.copy(shutil.which("true"), path)
+
+    def test_what_the_podman_box_gets(self):
+        """The host's ~/.claude never goes in writable, nor any variable that was not chosen, nor a key as an argument."""
+        self.claude()
+        for name in ("skills", "projects/other", "sessions"):
+            (self.home / ".claude" / name).mkdir(parents=True)
+        (self.home / ".claude/settings.json").write_text("{}")
+        (self.home / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": login("one", LATER)}))
+        self.fake("podman", '[ "$1" = run ] || exit 0\nprintf "%s\\0" "$@" > "$HOME/args"; env -0 > "$HOME/env"')
+        r = self.run_box("open", "podman", "--resume", SID, GITHUB_TOKEN="token-1", MINIMAX_API_KEY="key-1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = (self.home / "args").read_text().split("\0")[:-1]
+        mounts = [args[i + 1] for i, a in enumerate(args) if a == "-v"]
+        box = self.box.parent.parent / "podman"
+        writable = [m.split(":")[0] for m in mounts if not m.endswith(":ro")]
+        slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(box / "project"))
+        self.assertEqual(sorted(writable), sorted(
+            [str(box / x) for x in ("home", "tmp", "agy", "project")]
+            + [str(self.home / ".claude/projects" / slug), str(self.home / ".local/state/claude-handoffs" / slug)]))
+        lent = [m.split(":")[0] for m in mounts if m.endswith(":ro")]
+        self.assertIn(str(self.home / ".claude/settings.json"), lent)
+        for path in (".claude", ".claude/.credentials.json", ".claude/sessions", ".claude/projects", ""):
+            self.assertNotIn(str(self.home / path).rstrip("/"), lent)
+        names = [args[i + 1] for i, a in enumerate(args) if a == "-e"]
+        self.assertIn("MINIMAX_API_KEY", names)
+        self.assertNotIn("GITHUB_TOKEN", names)
+        self.assertNotIn("key-1", "\0".join(args))
+        self.assertEqual(args[-2:], ["--resume", SID])
+        self.assertEqual(json.loads((box / "home/.claude/.credentials.json").read_text()),
+                         {"claudeAiOauth": login("one", LATER) | {"refreshToken": None}})
+        self.assertIn("agent-box open podman --resume", r.stderr)
+
+    def test_a_box_is_open_once(self):
+        self.claude()
+        self.fake("podman", '[ "$1" = run ] || exit 0\ntouch "$HOME/open"\n'
+                            'for _ in {1..400}; do [ ! -e "$HOME/close" ] || exit 0; sleep 0.05; done')
+        first = subprocess.Popen([str(COMMAND), "open", "podman"], cwd=self.clone, env=self.env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(200):
+                if (self.home / "open").exists():
+                    break
+                try:
+                    first.wait(0.05)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.assertIn("already open", self.run_box("open", "podman").stderr)
+        finally:
+            (self.home / "close").touch()
+            first.wait(10)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,2 @@
+- The network reaches only a list of domains, which the owner can extend. Unix sockets are blocked, so there is no D-Bus.
+- Some names that do not exist in the project (`.bashrc`, `.gitmodules`, `.idea`, `.mcp.json`, `.vscode`...) appear as device files in the clone. Never use `git add -A` or `git add .`: add files by name. A "Permission denied" on `.gitmodules` during `git fetch` is harmless.

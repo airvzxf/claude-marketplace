@@ -58,6 +58,15 @@ function isGitPush (command: string): boolean {
   return words[i] === 'push'
 }
 
+/**
+ * `agent-box publish`, the agent-box plugin's command that pushes a box's branch and opens its pull request: by name
+ * or by path, with all or part of the path quoted (`"$HOME"/bin/agent-box`).
+ */
+function isBoxPublish (command: string): boolean {
+  const word = /^((?:'[^']*'|"[^"]*"|\\.|[^\s'"\\])+)\s+publish(?:\s|$)/.exec(command)?.[1]
+  return word !== undefined && /(?:^|\/)agent-box$/.test(word.replace(/['"\\]/g, ''))
+}
+
 const IRREVERSIBLE: readonly RegExp[] = [
   /^gh\s+pr\s+(?:create|merge|comment|review|ready|close)\b/,
   /^gh\s+issue\s+(?:create|comment|close)\b/,
@@ -70,7 +79,7 @@ const IRREVERSIBLE: readonly RegExp[] = [
 /** A shell command that sends work out where it cannot be taken back quietly: push, PR, release, publish. */
 export const isIrreversibleCommand = (command: string) => parts(command).some(part => {
   const rest = commandOf(part)
-  return isGitPush(rest) || IRREVERSIBLE.some(re => re.test(rest))
+  return isGitPush(rest) || isBoxPublish(rest) || IRREVERSIBLE.some(re => re.test(rest))
 })
 
 /** An MCP tool that publishes, sends or merges something. */

@@ -52,6 +52,12 @@ while IFS=$'\t' read -r link real; do
   fi
 done <<< "$AGENT_BOX_LINKS"
 
+# A link of before to what is gone, or is not lent any more, would keep a name that the box may need: rustup lists the
+# toolchain and cannot install it. A link that leads nowhere inside the folder of the box is the box's own.
+find "$HOME" -type l -xtype l -print0 2>/dev/null | while IFS='' read -r -d '' link; do
+  ! of_before "$link" || printf '%s\0' "$link"
+done | xargs -0r rm -f -- || true
+
 PATH=$HOME/.local/bin:$HOME/.cargo/bin:$PATH
 [ -z "${AGENT_BOX_BIN:-}" ] || PATH=$AGENT_BOX_BIN:$PATH
 export PATH

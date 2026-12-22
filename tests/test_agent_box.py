@@ -572,6 +572,33 @@ class Command(CommandCase):
             (self.home / "close").touch()
             first.wait(10)
 
+    def test_what_git_leaves_running_does_not_keep_the_locks(self):
+        """As the daemon of `credential.helper=cache` does: it goes on for minutes after git has ended."""
+        self.claude()
+        self.fake("podman", "exit 0")
+        self.fake("linger", 'sleep 60 < /dev/null > /dev/null 2>&1 &\necho "$!" >> "$HOME/lingering"')
+        lingering = self.home / "lingering"
+        lingering.touch()
+        self.addCleanup(lambda: [os.kill(int(pid), 9) for pid in lingering.read_text().split()])
+        self.fake("reach", 'linger; cd "$HOME/../srv"; exec bash -c "$2"')     # instead of ssh: for `ls-remote` and `fetch`
+        hooks = self.home / "hooks"
+        hooks.mkdir()
+        (hooks / "post-checkout").symlink_to(self.bin / "linger")              # for `clone`
+        self.git(self.home, "config", "--global", "core.hooksPath", str(hooks))
+        self.git(self.clone, "config", "core.sshCommand", "reach")
+        self.git(self.clone, "config", "ssh.variant", "simple")
+        self.git(self.clone, "remote", "set-url", "origin", "host:owner/project.git")
+        r = self.run_box("open", "podman")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pids = [int(pid) for pid in lingering.read_text().split()]
+        self.assertEqual(len(pids), 3)
+        for pid in pids:
+            os.kill(pid, 0)      # still there: otherwise the locks would be free anyway
+        for lock in ("mirror.lock", "podman/lock"):
+            with self.subTest(lock):
+                [lock] = self.boxes.rglob(lock)
+                self.assertEqual(subprocess.run(["flock", "-n", lock, "true"]).returncode, 0, "still held")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,7 @@
+# The tools of the Podman box of one project. Build it again after a change: agent-box build
+# Any image with glibc and bash works; Claude Code itself comes from your machine.
+FROM docker.io/library/archlinux:latest
+# What Claude Code, its hooks and most projects use:
+RUN pacman -Syu --noconfirm --needed base-devel git python jq ripgrep which procps-ng curl openssh nodejs npm && rm -rf /var/cache/pacman/pkg/*
+# The project's own tools (the packages that its CI installs are a good start):
+# RUN pacman -S --noconfirm --needed rust clang

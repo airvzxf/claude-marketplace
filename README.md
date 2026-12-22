@@ -93,6 +93,31 @@ A frontier model from another vendor looking at the same work catches things the
 /plugin install second-opinion --marketplace airvzxf/claude-marketplace
 ```
 
+## agent-box
+
+Claude Code inside a box, so it can work alone without reaching the rest of your machine. The box has its own clone of the project, its own home folder and its own `origin` (a read-only mirror): no signing key, no GitHub access, none of your other files. Claude commits there on a branch, unsigned; from outside you read that branch, and one command signs it, pushes it and opens its pull request.
+
+```
+agent-box open srt "Fix the retry loop"        # or: agent-box open podman "..."
+agent-box show srt fix/retry-loop              # its commits, warnings and whole diff; nothing leaves the machine
+agent-box publish srt fix/retry-loop <commit>  # sign, push and open the pull request (or update it)
+```
+
+- **Two boxes**, one of each kind per project, which can be open at once. `srt` is Anthropic's [sandbox runtime](https://github.com/anthropic-experimental/sandbox-runtime): it opens at once with the tools of your machine, and its network reaches only a list of domains. `podman` is a rootless container with the project's own tools, from a `Containerfile` kept outside the repository; its network is open.
+- **What goes in**: the Claude login (copied, and copied back when the box renews it), and, read-only, your `CLAUDE.md`, `settings.json`, plugins, skills, agents, commands, hooks and rules. The box writes only in its own folder, its own transcripts and its own `handoff` briefs. `agent-box check srt|podman` tries from inside what it should and should not reach.
+- **What comes out**: only the commit that `show` printed can be published, even if the box went on working. `show` marks what deserves a look (workflows, build scripts, agent instructions, links, binaries, someone else as the author, invisible characters). A second `publish` adds commits without rewriting those already out (it says so when the box itself changed them), and never overwrites a push of someone else.
+- **Works with the other plugins**: `sessions` and `handoff-watch` see the sessions of a box; `second-opinion` reaches Gemini through a bridge on the host, because `agy` keeps its login in the desktop's keyring.
+- **Settings of a project**, in `~/.config/agent-box/<host>/<owner>/<repo>/`: `Containerfile`, `srt.domains` (more domains) and `srt.read` (more files or folders it can read).
+- **Limits**: the Claude login, the MiniMax key if you have one, and everything in what goes in (a key in the `env` of `settings.json`, for example) can be read inside the box, and in `podman` the network is open: a box protects the rest of your files and your GitHub account, not those. Read the diff before you publish: the code will run in your CI. A login renewed inside comes out only if Anthropic says it is of the same account, but a hostile box, or a renewal on both sides in the same half second, can still leave you to `/login` again.
+- **Needs**: Linux, the native Claude Code signed in with a subscription, `git`, `jq`, `python3` and `flock`; `bwrap` for `show` and for `agy`; `gh` for `publish`. For `srt`: `npm install -g @anthropic-ai/sandbox-runtime` (tried with 0.0.84), `bwrap`, `socat` and `rg`. For `podman`: Podman, rootless. Ubuntu 24.04 and later block the user namespaces that `bwrap` needs until you allow them (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
+
+Claude Code gets the command and a skill for the host's side from the plugin. To open a box from your terminal, link the command into your `PATH`:
+
+```
+/plugin install agent-box --marketplace airvzxf/claude-marketplace
+ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/agent-box/bin/agent-box ~/.local/bin/
+```
+
 ## Command-line tools
 
 Standalone commands in `tools/`, not plugins: link them into your `PATH` from a clone (`ln -s "$PWD/tools/<tool>/<tool>" ~/.local/bin/`), or take a release archive (`<tool>-vX.Y.Z`) from the [releases](https://github.com/airvzxf/claude-marketplace/releases).

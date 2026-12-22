@@ -1,0 +1,11 @@
+[Unit]
+Description=Tell when a Claude Code session that works alone needs its person
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/handoff-watch --notify
+TimeoutStartSec=1min
+Nice=10
+# It runs every minute: keep only what it prints in the journal, not each start and finish.
+SyslogLevel=notice
+LogLevelMax=notice

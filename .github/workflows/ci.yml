@@ -122,10 +122,12 @@ jobs:
       - name: The Python tools compile and answer --help
         run: |
           set -euo pipefail
-          PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" plugins/sessions/bin/claude-sessions
-          python3 plugins/sessions/bin/claude-sessions --help >/dev/null
+          for tool in plugins/sessions/bin/claude-sessions tools/handoff-watch/handoff-watch; do
+            PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$tool"
+            python3 "$tool" --help >/dev/null
+          done
 
-      - name: Unit tests (sessions script and shell tools)
+      - name: Unit tests (sessions script and command-line tools)
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
   actionlint:

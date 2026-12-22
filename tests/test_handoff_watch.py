@@ -1,0 +1,325 @@
+"""Tests for tools/handoff-watch/handoff-watch (stdlib only; Linux, for /proc).
+
+Each test builds the files Claude Code and the handoff plugin leave, in a
+throwaway HOME, and runs the script on them.
+Run from the repository root:  python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "tools/handoff-watch/handoff-watch"
+RULE = "If the handoff says the work can continue alone, the plugin clears the session and resumes it by itself."
+SID = "aaaaaaaa-0000-4000-8000-000000000001"
+MIN = 60
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.now = time.time()
+        self.cwd = self.home / "my project"
+        self.slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.cwd))
+        self.folder = self.home / ".local/state/claude-handoffs" / self.slug
+        self.projects = self.home / ".claude/projects" / self.slug
+        self.bin = self.home / "bin"
+        for d in (self.cwd, self.folder / "archive", self.projects, self.home / ".claude/sessions", self.bin):
+            d.mkdir(parents=True)
+        self.fake("notify-send", 'printf "%s\\n" "$@" >> "$HOME/sent"; echo END >> "$HOME/sent"')
+        self.fake("systemctl", "exit 0")
+
+    def fake(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def entry(self, ago, **kw):
+        stamp = datetime.fromtimestamp(self.now - ago, timezone.utc).isoformat().replace("+00:00", "Z")
+        return {"isSidechain": False, "cwd": str(self.cwd), "timestamp": stamp, **kw}
+
+    def person(self, ago, text="hola", **kw):
+        return self.entry(ago, type="user", message={"role": "user", "content": text}, origin={"kind": "human"}, **kw)
+
+    def rule(self, ago):
+        return self.entry(ago, type="attachment", attachment={"type": "hook_additional_context", "content": [RULE]})
+
+    def unattended(self, ago, folder=None):
+        args = f"resume {folder or self.folder}/20261221-100000-bbbbbbbb.md unattended"
+        text = (f"<command-message>handoff:handoff</command-message>\n<command-name>/handoff:handoff</command-name>\n"
+                f"<command-args>{args}</command-args>")
+        return self.entry(ago, type="user", message={"role": "user", "content": text},
+                          origin={"kind": "plugin", "name": "handoff"})
+
+    def said(self, ago, text):
+        return self.entry(ago, type="system", subtype="informational", content=text)
+
+    def api_error(self, ago, text):
+        return self.entry(ago, type="assistant", isApiErrorMessage=True,
+                          message={"content": [{"type": "text", "text": text}]})
+
+    def transcript(self, *entries, ago=10 * MIN, sid=SID):
+        path = self.projects / f"{sid}.jsonl"
+        path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
+        os.utime(path, (self.now - ago, self.now - ago))
+        return path
+
+    def live(self, status, ago, sid=SID, **kw):
+        """A session record whose process is this test's own."""
+        started = Path("/proc/self/stat").read_text().rpartition(")")[2].split()[19]
+        (self.home / f".claude/sessions/{os.getpid()}.json").write_text(json.dumps({
+            "pid": os.getpid(), "procStart": started, "sessionId": sid, "cwd": str(self.cwd), "name": "Demo",
+            "status": status, "statusUpdatedAt": (self.now - ago) * 1000, **kw}))
+
+    def handoff(self, alone, ago, name="20261221-110000-aaaaaaaa.md", folder=None):
+        path = (folder or self.folder) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# Goal\n\n- Date: today\n- Continue alone: {alone}\n\n## Next step\nTask 2\n")
+        os.utime(path, (self.now - ago, self.now - ago))
+        return path
+
+    def run_it(self, *args, code=0):
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+        r = subprocess.run(["python3", "-B", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, code, r.stderr)
+        return r.stdout
+
+    def sent(self):
+        path = self.home / "sent"
+        return path.read_text().split("END\n")[:-1] if path.exists() else []
+
+    def assertFault(self, *parts):
+        out = self.run_it()
+        self.assertTrue(out.startswith("✗ "), out)
+        for part in parts:
+            self.assertIn(part, out)
+
+    def assertQuiet(self):
+        self.run_it("--notify")
+        self.assertEqual(self.sent(), [], self.run_it())
+
+
+class Closed(Case):
+    def test_closed_before_its_handoff_gives_the_resume_command(self):
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+        self.assertFault("closed before it wrote its handoff",
+                         f"cd '{self.cwd}' && claude --resume {SID} 'Go on where you left off.'")
+
+    def test_the_command_repeats_a_safe_permission_mode_only(self):
+        for mode, flag in {"auto": " --permission-mode auto ", "bypassPermissions": f"{SID} 'Go"}.items():
+            with self.subTest(mode):
+                self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN),
+                                {"type": "permission-mode", "permissionMode": mode, "sessionId": SID})
+                self.assertFault(flag)
+
+    def test_told_to_go_on_it_still_works_alone(self):
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), self.person(15 * MIN, "Go on where you left off."))
+        self.assertFault("closed before it wrote its handoff")
+
+    def test_found_after_a_weekend_with_the_machine_off(self):
+        self.transcript(self.rule(4000 * MIN), self.unattended(4000 * MIN), ago=3990 * MIN)
+        self.assertFault("closed before it wrote its handoff (2 d)")
+
+    def test_quiet_when_it_finished_or_a_person_was_there(self):
+        start = [self.rule(20 * MIN), self.unattended(20 * MIN)]
+        interrupted = self.entry(9 * MIN, type="user", message={"content": "[Request interrupted by user]"})
+        for name, entries in {"person": [*start, self.person(15 * MIN)], "interrupted": [*start, interrupted],
+                              "never alone": [self.rule(20 * MIN), self.person(20 * MIN)]}.items():
+            with self.subTest(name):
+                self.transcript(*entries)
+                self.assertQuiet()
+        self.transcript(*start)
+        self.handoff("yes", 10 * MIN, "archive/20261221-110000-aaaaaaaa.claimed-cccccccc.md")
+        self.assertQuiet()
+
+    def test_quiet_when_a_clear_moved_its_terminal_on(self):
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+        other = "cccccccc-0000-4000-8000-000000000003"
+        self.transcript({"type": "derived-from", "v": 1, "sessionId": other, "sessions": [{"id": SID, "via": "clear"}]},
+                        self.person(5 * MIN), sid=other)
+        self.assertQuiet()
+
+    def test_a_record_of_a_dead_process_is_not_live(self):
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+        self.live("busy", 20 * MIN, procStart="1")
+        self.assertFault("closed before it wrote its handoff")
+
+    def test_its_handoff_is_looked_for_where_it_ran(self):
+        other = self.home / "other state/claude-handoffs" / self.slug
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN, other))
+        self.handoff("no (nothing left)", 10 * MIN, folder=other)
+        self.assertQuiet()
+        self.assertIn("stopped and waits for you: nothing left", self.run_it())
+
+
+class NotResumed(Case):
+    def test_a_live_session_that_did_not_go_on_says_why_and_how(self):
+        self.transcript(self.rule(20 * MIN), self.person(20 * MIN),
+                        self.said(5 * MIN, "handoff: Handoff ready, waiting for you: 1 background task(s) still running. /x/y.md"))
+        path = self.handoff("yes", 6 * MIN)
+        self.live("idle", 5 * MIN)
+        self.assertFault("Demo · my project · aaaaaaaa", "did not go on: 1 background task(s) still running (5 min)",
+                         f"/clear, and then: /handoff:handoff resume {path}",
+                         f"cd '{self.cwd}' && claude '/handoff:handoff resume {path}'")
+
+    def test_a_closed_one_only_offers_a_new_session(self):
+        self.transcript(self.rule(20 * MIN), self.person(20 * MIN))
+        self.handoff("yes", 6 * MIN)
+        self.assertFault("its session closed first", "in a new terminal")
+        self.assertNotIn("in its terminal", self.run_it())
+
+    def test_a_background_command_gets_half_an_hour(self):
+        self.transcript(self.rule(60 * MIN), self.person(60 * MIN))
+        self.handoff("yes", 31 * MIN)
+        self.live("shell", 31 * MIN)
+        self.assertFault("left its next task ready, but did not go on")
+
+    def test_a_reason_of_an_earlier_turn_is_not_repeated(self):
+        self.transcript(self.rule(20 * MIN), self.said(15 * MIN, "handoff: Handoff ready, waiting for you: old. /x/y.md"),
+                        self.person(10 * MIN))
+        self.handoff("yes", 6 * MIN)
+        self.live("idle", 5 * MIN)
+        self.assertFault("did not go on: no reason was given")
+
+    def test_quiet_while_it_may_still_go_on_or_was_not_to(self):
+        self.transcript(self.rule(20 * MIN), self.person(20 * MIN))
+        self.handoff("yes", 1 * MIN)
+        self.live("idle", 1 * MIN)
+        self.assertQuiet()                       # within the plugin's own pause
+        self.handoff("yes", 6 * MIN)
+        self.live("shell", 5 * MIN)
+        self.assertQuiet()                       # the background command will wake it
+        self.live("idle", 5 * MIN)
+        for value in ("no (waits for Q1)", "yes | no (<why>)", ""):
+            self.handoff(value, 6 * MIN)
+            self.assertQuiet()
+        self.transcript(self.person(20 * MIN))   # autoContinue was off
+        self.handoff("yes", 6 * MIN)
+        self.assertQuiet()
+
+
+class Live(Case):
+    def setUp(self):
+        super().setUp()
+        self.start = [self.rule(200 * MIN), self.unattended(200 * MIN)]
+        self.transcript(*self.start)
+
+    def test_waiting_for_a_permission(self):
+        self.live("waiting", 1 * MIN)
+        self.assertQuiet()
+        self.live("waiting", 3 * MIN, waitingFor="permission prompt")
+        self.assertFault("waits for your answer (permission prompt) (3 min)", "in its terminal")
+
+    def test_ended_its_turn_with_an_error(self):
+        self.transcript(*self.start, self.api_error(5 * MIN, "API Error: 500"))
+        self.live("idle", 5 * MIN)
+        self.assertFault("ended its turn without a handoff: API Error: 500", "Go on where you left off.")
+
+    def test_a_usage_limit_that_goes_on_by_itself_is_not_a_fault(self):
+        limit = [self.api_error(5 * MIN, "You've hit your 5-hour limit"),
+                 self.said(5 * MIN, "Usage limit reached · set to continue automatically at 3pm")]
+        self.live("idle", 5 * MIN)
+        self.transcript(*self.start, *limit)
+        self.assertQuiet()
+        self.live("idle", 7 * 60 * MIN)
+        self.assertFault("You've hit your 5-hour limit")
+        self.live("idle", 5 * MIN)
+        self.transcript(*self.start, limit[0])
+        self.assertFault("You've hit your 5-hour limit")
+
+    def test_silence_counts_from_the_last_news_of_it_or_its_agents(self):
+        for status, limit in (("busy", 30), ("shell", 120)):
+            with self.subTest(status):
+                self.live(status, 190 * MIN)
+                self.transcript(*self.start, ago=(limit - 5) * MIN)
+                self.assertQuiet()
+                self.transcript(*self.start, ago=(limit + 5) * MIN)
+                self.assertFault("with no news", "press Esc", f"claude --resume {SID}")
+        agent = self.projects / SID / "subagents/agent-1.jsonl"
+        agent.parent.mkdir(parents=True)
+        agent.write_text("{}\n")
+        self.assertQuiet()
+
+    def test_the_time_the_machine_slept_is_not_silence(self):
+        self.live("busy", 190 * MIN)
+        self.transcript(*self.start, ago=100 * MIN)
+        state = self.home / ".local/state/handoff-watch/told.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({"ran": self.now - 99 * MIN}))
+        self.assertQuiet()
+        state.write_text(json.dumps({"ran": self.now - 1 * MIN}))
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_a_working_session_is_listed_as_fine(self):
+        self.live("busy", 1 * MIN)
+        self.transcript(*self.start, ago=1 * MIN)
+        self.assertIn("works alone: busy (1 min)", self.run_it())
+
+
+class Notify(Case):
+    def setUp(self):
+        super().setUp()
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+
+    def test_once_per_problem_and_again_if_it_comes_back(self):
+        self.run_it("--notify")
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn(f"claude --resume {SID}", self.sent()[0])
+        self.assertIn("&amp;&amp;", self.sent()[0])        # the body is markup
+        self.handoff("no (done)", 10 * MIN)
+        self.run_it("--notify")
+        (self.folder / "20261221-110000-aaaaaaaa.md").unlink()
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_one_that_could_not_be_shown_is_tried_again(self):
+        self.fake("notify-send", "exit 1")
+        self.run_it("--notify", code=1)
+        self.fake("notify-send", 'echo END >> "$HOME/sent"')
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_it_says_so_when_it_breaks_and_remembers_the_rest(self):
+        self.run_it("--notify")
+        (self.home / ".claude/sessions/1.json").write_text('{"sessionId": "x", "pid": "not a number"}')
+        self.run_it("--notify", code=1)
+        self.run_it("--notify", code=1)
+        (self.home / ".claude/sessions/1.json").unlink()
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 2)
+        self.assertIn("handoff-watch is broken", self.sent()[1])
+
+    def test_says_when_the_timer_is_off(self):
+        self.assertNotIn("The timer is off", self.run_it())
+        self.fake("systemctl", "exit 3")
+        self.assertIn("The timer is off", self.run_it())
+
+
+class Contract(unittest.TestCase):
+    """The texts it looks for are still the ones the plugin writes."""
+
+    def test_with_the_plugin(self):
+        script = SCRIPT.read_text()
+        guard, register = ((ROOT / "plugins/handoff/hooks" / n).read_text() for n in ("guard.ts", "register.ts"))
+        rule = re.search(r'^ALONE_RULE = "(.+)"$', script, re.M)[1]
+        self.assertIn(rule, guard)
+        self.assertIn(rule, RULE)
+        self.assertIn("Handoff ready, waiting for you: ${why.reason}. ${why.path}", register)
+        self.assertIn("args: `resume ${path} unattended`", register)
+
+    def test_version_is_where_the_release_reads_it(self):
+        self.assertRegex(SCRIPT.read_text(), r'(?m)^VERSION="\d+\.\d+\.\d+"')
+
+
+if __name__ == "__main__":
+    unittest.main()

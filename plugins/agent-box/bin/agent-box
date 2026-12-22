@@ -101,7 +101,7 @@ open_box() {
   link ".local/state/claude-handoffs/$slug" "$STATE/claude-handoffs/$slug"
 
   # The box has a home folder of its own. Of ~/.claude it sees these, read-only and at their real path, plus its own
-  # transcripts and handoffs; the bridge copies the login. ~/.claude itself must never be mounted writable, not even
+  # transcripts and handoffs; the bridge lends the login. ~/.claude itself must never be mounted writable, not even
   # with these protected on top: when the host replaces a file (settings.json, at every /effort), its protection goes
   # away with the old one, and the box could write settings whose hooks the host runs.
   for x in settings.json CLAUDE.md agents commands dev-mods hooks output-styles plugins rules skills; do
@@ -141,7 +141,9 @@ open_box() {
   VARS=("HOME=$HOME_IN" "GIT_CONFIG_GLOBAL=$W/gitconfig" DISABLE_AUTOUPDATER=1 "CLAUDE_CODE_TMPDIR=$W/tmp" LANG=C.UTF-8
         "TERM=${TERM:-dumb}" "AGENT_BOX=$BOX" "AGENT_BOX_FOLDER=$W")
   for x in COLORTERM MINIMAX_API_KEY MINIMAX_BASE_URL; do [ -z "${!x:-}" ] || VARS+=("$x=${!x}"); done
-  if command -v agy >/dev/null && command -v bwrap >/dev/null; then agy=$(readlink -f "$(command -v agy)"); VARS+=("AGENT_BOX_BIN=$D/box/bin"); fi
+  if command -v agy >/dev/null && command -v bwrap >/dev/null && command -v xdg-dbus-proxy >/dev/null; then
+    agy=$(readlink -f "$(command -v agy)"); VARS+=("AGENT_BOX_BIN=$D/box/bin")
+  fi
 
   # It says `ready` once the login is in the box.
   exec {ready}< <(exec python3 -I "$D/lib/bridge.py" "$BOX" "$W" "$agy" "${PRIVATE[@]}" 2>> "$W/bridge.log"); BRIDGE=$!
@@ -153,7 +155,7 @@ open_box() {
 
 # shellcheck disable=SC2317,SC2329  # the trap calls it
 finish() {
-  { kill "$BRIDGE"; wait "$BRIDGE"; } 2>/dev/null || true   # it saves a login that the box has just renewed
+  { kill "$BRIDGE"; wait "$BRIDGE"; } 2>/dev/null || true   # it takes back the session records
   # What srt leaves there when the terminal is closed on it.
   [ -z "$RUN" ] || { rm -f "$RUN"/*.sock; rmdir "$RUN"/* "$RUN"; } 2>/dev/null || true
   [ -z "$HINT" ] || echo "agent-box: to pick a session of this box up again: agent-box open $KIND --resume <its id>" >&2 || true
@@ -257,7 +259,6 @@ publish_branch() {
   tip=$(g rev-parse --verify -q "$raw^{commit}") || die "look at the branch first: agent-box show $KIND $branch"
   [ "$seen" = "$tip" ] || die "$seen is not the commit that was shown last, $tip: look at the branch again"
   branch_commits
-  [ -n "$title" ] || [ ${#commits[@]} -eq 1 ] || die "several commits: give the pull request a --title"
 
   head=$tip
   if [ "$(git -C "$ROOT" config --type=bool commit.gpgsign || true)" = true ]; then
@@ -286,10 +287,13 @@ publish_branch() {
   # Asked before the push, so that a gh that cannot see the project stops this with nothing sent.
   repo=$ID
   if [[ $URL != http* ]]; then   # the host can be an alias of ~/.ssh/config
-    x=$(ssh -G -- "${ID%%/*}" 2>/dev/null | sed -n 's/^hostname //p'); [ -z "$x" ] || repo=$x/${ID#*/}
+    x=$(ssh -G -- "${ID%%/*}" 2>/dev/null | sed -n 's/^hostname //p')
+    [ "$x" != ssh.github.com ] || x=github.com   # its SSH on port 443
+    [ -z "$x" ] || repo=$x/${ID#*/}
   fi
   url=$(gh pr list -R "$repo" --head "$branch" --state open --json url,isCrossRepository \
     -q 'map(select(.isCrossRepository | not))[0].url // empty') || die "gh cannot see the pull requests of $repo: nothing was sent"
+  [ -n "$url$title" ] || [ ${#commits[@]} -eq 1 ] || die "several commits: give the pull request a --title (nothing was sent)"
 
   # Only over what this command pushed before, or a branch that is not there yet: never over the work of someone else.
   lease=$(g rev-parse --verify -q "$sent" || true)
@@ -317,6 +321,7 @@ main() {   # read whole before it runs: an update of this file must not break a 
   esac
   [ "$(uname)" = Linux ] || die "works on Linux only"
   [ -z "${AGENT_BOX:-}" ] || die "this is the inside of a box: run it on the host"
+  HOME=$(readlink -f "$HOME")   # /home is a link on some systems, and what is hidden from a box is the real path
   STATE=${XDG_STATE_HOME:-$HOME/.local/state}; CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/agent-box
   mkdir -p "$STATE/agent-box"; STATE=$(readlink -f "$STATE"); BOXES=$(readlink -f "$STATE/agent-box")
   project

@@ -19,6 +19,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/agent-box"
 COMMAND = PLUGIN / "bin/agent-box"
 SID = "96e613c0-fc8d-442d-9169-37f40f00a48f"
+LATER = int(time.time() * 1000) + 8 * 3_600_000      # a login that nobody needs to renew yet
 
 spec = importlib.util.spec_from_file_location("bridge", PLUGIN / "lib/bridge.py")
 bridge = importlib.util.module_from_spec(spec)
@@ -58,83 +59,78 @@ class Login(BridgeCase):
     def setUp(self):
         super().setUp()
         self.inside = self.box / "home/.claude/.credentials.json"
-        (self.host / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "me"}}))
-        self.addCleanup(setattr, bridge, "account_of", bridge.account_of)
-        self.asked = []
-        bridge.account_of = lambda token: self.asked.append(token) or "me"
-        self.write_host(login("one", 1000), other={"token": "of an MCP server"})
-        self.bridge.sync_login()
+        self.asked = threading.Semaphore(0)
+        self.real_renew, self.bridge.renew = self.bridge.renew, self.asked.release
+        self.write_host(login("one", LATER), other={"token": "of an MCP server"})
+        self.bridge.lend_login()
 
     def write_host(self, value, **more):
         bridge.LOGIN.write_text(json.dumps({"claudeAiOauth": value, **more}))
 
-    def write_box(self, value):
-        self.inside.write_text(json.dumps({"claudeAiOauth": value}))
-
     def read(self, path):
         return json.loads(path.read_text())
 
-    def test_only_the_claude_login_goes_in(self):
-        self.assertEqual(self.read(self.inside), {"claudeAiOauth": login("one", 1000)})
+    def lent(self, token, expires):
+        return {"claudeAiOauth": login(token, expires) | {"refreshToken": None}}
+
+    def test_what_goes_in_cannot_renew_the_login_nor_holds_other_logins(self):
+        self.write_host(login("two", LATER) | {"refreshTokenExpiresAt": 5})
+        self.bridge.lend_login()
+        self.assertEqual(self.read(self.inside), self.lent("two", LATER))
+        self.assertNotIn("r-two", self.inside.read_text())
         self.assertEqual(self.inside.stat().st_mode & 0o777, 0o600)
 
-    def test_a_login_renewed_by_the_box_comes_out_and_the_rest_of_the_file_stays(self):
-        self.write_box(login("two", 2000) | {"subscriptionType": "changed", "extra": "x"})
-        self.bridge.sync_login()
-        self.assertEqual(self.read(bridge.LOGIN),
-                         {"claudeAiOauth": login("two", 2000), "other": {"token": "of an MCP server"}})
-        self.assertEqual(bridge.LOGIN.stat().st_mode & 0o777, 0o600)
-
-    def test_a_login_of_another_account_never_comes_out(self):
-        bridge.account_of = lambda token: self.asked.append(token) or "somebody else"
-        self.write_box(login("two", 2000))
-        with self.assertRaises(ValueError):
-            self.bridge.sync_login()
-        self.bridge.sync_login()        # and the box cannot make the host ask twice a second
-        self.assertEqual(self.asked, ["two"])
-        self.assertEqual(self.read(bridge.LOGIN)["claudeAiOauth"], login("one", 1000))
-
-    def test_a_login_that_the_host_changed_during_the_question_stays(self):
-        bridge.account_of = lambda token: self.write_host(login("three", 1500)) or "me"
-        self.write_box(login("two", 2000))
-        self.bridge.sync_login()
-        self.assertEqual(self.read(bridge.LOGIN)["claudeAiOauth"], login("three", 1500))
-
-    def test_an_older_login_of_the_box_does_not_come_out(self):
-        self.write_box(login("old", 500))
-        self.bridge.sync_login()
-        self.assertEqual(self.read(bridge.LOGIN)["claudeAiOauth"], login("one", 1000))
-
-    def test_the_host_wins_even_with_an_earlier_expiry(self):
-        self.write_box(login("two", 2000))
-        self.write_host(login("other account", 1500))
-        self.bridge.sync_login()
-        self.assertEqual(self.read(self.inside)["claudeAiOauth"], login("other account", 1500))
-        self.assertEqual(self.read(bridge.LOGIN)["claudeAiOauth"], login("other account", 1500))
-
-    def test_a_broken_login_of_the_box_changes_nothing(self):
-        for value in ("not json", "[]", json.dumps({"claudeAiOauth": login("two", 2000) | {"accessToken": ""}}),
-                      json.dumps({"claudeAiOauth": login("two", 2000) | {"expiresAt": "2000"}})):
+    def test_nothing_that_the_box_writes_comes_out(self):
+        before = bridge.LOGIN.read_bytes()
+        for value in ("not json", "[]", json.dumps({"claudeAiOauth": login("of somebody else", LATER + 9)})):
             self.inside.write_text(value)
-            with self.assertRaises(ValueError):
-                self.bridge.sync_login()
-            self.assertEqual(self.read(bridge.LOGIN)["claudeAiOauth"], login("one", 1000))
+            self.bridge.lend_login()
+            self.assertEqual(bridge.LOGIN.read_bytes(), before)
+
+    def test_a_login_that_the_host_renews_or_changes_goes_in(self):
+        for token, expires in (("renewed", LATER + 1000), ("other account", LATER - 1000)):
+            self.write_host(login(token, expires))
+            self.bridge.lend_login()
+            self.assertEqual(self.read(self.inside), self.lent(token, expires))
+
+    def test_the_host_is_asked_to_renew_only_near_the_end_and_not_at_every_step(self):
+        self.assertFalse(self.asked.acquire(timeout=0.2))
+        self.write_host(login("two", int(time.time() * 1000) + 200_000))
+        for _ in range(3):
+            self.bridge.lend_login()
+        self.assertTrue(self.asked.acquire(timeout=5))
+        self.assertFalse(self.asked.acquire(timeout=0.2))
+        self.bridge.wait = 0.0           # its minute went by, and nothing was renewed
+        self.bridge.lend_login()
+        self.assertTrue(self.asked.acquire(timeout=5))
+        self.assertGreater(self.bridge.wait, time.monotonic() + 100)
+
+    def test_the_renewal_asks_the_owners_claude_without_their_api_key(self):
+        fake = self.host / ".local/bin/claude"
+        fake.parent.mkdir(parents=True)
+        fake.write_text(f'#!/bin/sh\n{{ pwd; echo "key=$ANTHROPIC_API_KEY"; echo "$@"; }} > "{self.tmp}/call"\n')
+        fake.chmod(0o755)
+        os.environ["ANTHROPIC_API_KEY"] = "paid"
+        self.addCleanup(os.environ.pop, "ANTHROPIC_API_KEY")
+        self.real_renew()
+        where, key, call = (self.tmp / "call").read_text().splitlines()
+        self.assertFalse(Path(where).exists())
+        self.assertEqual(key, "key=")
+        self.assertIn("--safe-mode -p", call)
 
     def test_links_planted_in_the_box_are_not_followed(self):
         self.inside.unlink()
         self.inside.symlink_to(self.victim)
-        with self.assertRaises(OSError):
-            self.bridge.sync_login()
-        self.write_host(login("three", 3000))
-        self.bridge.sync_login()
+        self.write_host(login("three", LATER))
+        self.bridge.lend_login()
         self.assertEqual(self.victim.read_text(), "original")
         self.assertFalse(self.inside.is_symlink())
         shutil.rmtree(self.box / "home/.claude")
         (self.tmp / "elsewhere").mkdir()
         (self.box / "home/.claude").symlink_to(self.tmp / "elsewhere")
-        self.write_host(login("four", 4000))
+        self.write_host(login("four", LATER))
         with self.assertRaises(OSError):
-            self.bridge.sync_login()
+            self.bridge.lend_login()
         self.assertEqual(list((self.tmp / "elsewhere").iterdir()), [])
 
 
@@ -185,6 +181,25 @@ class Questions(BridgeCase):
                 break
             time.sleep(0.05)
         self.assertEqual(len(list((self.box / "agy").glob("*.answer"))), 10)
+
+    def test_what_the_box_plants_never_uses_up_the_turns(self):
+        self.bridge.ask = lambda prompt, model: (0, "x")
+        for i in range(6):          # the question cannot be taken, or its answer cannot be written
+            (self.box / f"agy/{i:032x}.{'taken' if i % 2 else 'answer'}/full").mkdir(parents=True)
+            (self.box / f"agy/{i:032x}.ask").write_text(json.dumps({"prompt": "p", "model": "gemini-x"}))
+        self.addCleanup(setattr, threading, "excepthook", threading.excepthook)
+        threading.excepthook = lambda args: None
+        good = self.box / f"agy/{9:032x}.ask"
+        for _ in range(3):
+            self.bridge.take_questions()
+            time.sleep(0.05)
+        good.write_text(json.dumps({"prompt": "p", "model": "gemini-x"}))
+        for _ in range(100):
+            self.bridge.take_questions()
+            if good.with_suffix(".answer").exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(good.with_suffix(".answer").exists())
 
     def test_only_gemini_models_and_prompts_that_fit(self):
         for prompt, model in (("p", "--help"), ("p", "claude-x"), ("", "gemini-x"), ("p" * 120_001, "gemini-x")):
@@ -407,6 +422,16 @@ class ShowAndPublish(CommandCase):
         self.show()
         self.assertIn("--title", self.publish(tip).stderr)
         self.assertEqual(self.pushed(), [])
+        (self.tmp / "gh.open").write_text("https://example.com/pr/1\n")     # but not one that is open already
+        self.assertEqual(self.publish(tip).returncode, 0)
+        self.assertEqual(len(self.pushed()), 2)
+
+    def test_the_host_of_an_ssh_alias_is_the_one_gh_knows(self):
+        commit = self.first()
+        self.fake("ssh", "echo hostname ssh.github.com")        # what GitHub documents for networks that block port 22
+        self.assertEqual(self.publish(commit).returncode, 0)
+        calls = self.gh_calls()
+        self.assertTrue(calls[calls.index("-R") + 1].startswith("github.com/"), calls)
 
     def test_a_merge_commit_is_refused(self):
         self.first()
@@ -489,7 +514,7 @@ class Command(CommandCase):
         for name in ("skills", "projects/other", "sessions"):
             (self.home / ".claude" / name).mkdir(parents=True)
         (self.home / ".claude/settings.json").write_text("{}")
-        (self.home / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": login("one", 1000)}))
+        (self.home / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": login("one", LATER)}))
         self.fake("podman", '[ "$1" = run ] || exit 0\nprintf "%s\\0" "$@" > "$HOME/args"; env -0 > "$HOME/env"')
         r = self.run_box("open", "podman", "--resume", SID, GITHUB_TOKEN="token-1", MINIMAX_API_KEY="key-1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -510,12 +535,14 @@ class Command(CommandCase):
         self.assertNotIn("GITHUB_TOKEN", names)
         self.assertNotIn("key-1", "\0".join(args))
         self.assertEqual(args[-2:], ["--resume", SID])
-        self.assertEqual(json.loads((box / "home/.claude/.credentials.json").read_text()), {"claudeAiOauth": login("one", 1000)})
+        self.assertEqual(json.loads((box / "home/.claude/.credentials.json").read_text()),
+                         {"claudeAiOauth": login("one", LATER) | {"refreshToken": None}})
         self.assertIn("agent-box open podman --resume", r.stderr)
 
     def test_a_box_is_open_once(self):
         self.claude()
-        self.fake("podman", '[ "$1" = run ] || exit 0\ntouch "$HOME/open"; while [ ! -e "$HOME/close" ]; do sleep 0.05; done')
+        self.fake("podman", '[ "$1" = run ] || exit 0\ntouch "$HOME/open"\n'
+                            'for _ in {1..400}; do [ ! -e "$HOME/close" ] || exit 0; sleep 0.05; done')
         first = subprocess.Popen([str(COMMAND), "open", "podman"], cwd=self.clone, env=self.env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:

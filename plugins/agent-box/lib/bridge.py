@@ -2,7 +2,7 @@
 """bridge.py <box id> <box folder> <agy, or empty> [private folders...]: what a box needs from the host, and nothing else.
 
 Runs on the host while the box is open:
-1. Copies the Claude login into the box, and back when it is the box that renews it: only one of the same account.
+1. Lends the Claude login to the box, without the token that renews it, and has the host renew it in time.
 2. Answers the questions that the box's `agy` leaves: only the text and the model's name come through.
 3. Copies the box's session records to ~/.claude/sessions with the host's pid, so other tools can see them.
 
@@ -18,7 +18,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -29,7 +28,6 @@ MODEL = re.compile(r"gemini-[a-z0-9.-]{1,40}")
 SID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 TEXTS = ("sessionId", "cwd", "version", "kind", "entrypoint", "name", "status", "waitingFor")
 TIMES = ("startedAt", "updatedAt", "statusUpdatedAt", "promptedAt")
-KEYS = {"accessToken": str, "refreshToken": str, "expiresAt": int}
 
 
 def read_json(name, limit: int, folder=None) -> dict:
@@ -68,55 +66,68 @@ def opened(root: Path, *parts: str):
 
 def login_of(value: dict) -> dict:
     login = value.get("claudeAiOauth")
-    if not isinstance(login, dict) or not all(type(login.get(k)) is t and login[k] for k, t in KEYS.items()):
+    if not isinstance(login, dict) or type(login.get("accessToken")) is not str or type(login.get("expiresAt")) is not int:
         raise ValueError("no login")
     return login
 
 
-def account_of(token: str) -> str:
-    """Whose login it is, asked to Anthropic: the box could have written one of somebody else."""
-    request = urllib.request.Request("https://api.anthropic.com/api/oauth/profile", headers={
-        "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "agent-box"})
-    with urllib.request.urlopen(request, timeout=5) as reply:
-        return json.loads(reply.read(1 << 20))["account"]["uuid"]
+@contextmanager
+def keyring_bus():
+    """The session's bus with the keyring alone: on the whole one, anybody can have systemd run a command on the host."""
+    ready, writes = os.pipe()
+    with tempfile.TemporaryDirectory() as folder:
+        proxy = subprocess.Popen(["xdg-dbus-proxy", f"--fd={writes}", f"unix:path=/run/user/{os.getuid()}/bus", f"{folder}/bus",
+                                  "--filter", "--talk=org.freedesktop.secrets"], pass_fds=[writes], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(writes)
+        try:
+            os.read(ready, 1)       # it is listening, or it ended
+            yield f"{folder}/bus"
+        finally:
+            proxy.kill()
+            proxy.wait()
+            os.close(ready)
 
 
 class Bridge:
     def __init__(self, box: str, folder: Path, agy: str, private: list):
         self.box, self.folder, self.agy, self.private = box, folder, agy, private
         self.mark = f"AGENT_BOX={box}".encode()
-        self.given = None      # the login that both sides had the last time
-        self.wait = 0.0        # until when a login of the box is not looked at, after one that was refused
+        self.given = None      # the host's login that the box has
+        self.wait, self.pause = 0.0, 60      # when to ask for a renewal again, and how long to wait after that
         self.asking = threading.Semaphore(4)      # the box could ask without end
         self.over = False
         self.copied = {}       # host pid -> the record written for it
 
     # ------------------------------------------------------------ login
 
-    def sync_login(self) -> None:
-        whole = read_json(LOGIN, 1 << 20)
-        host = login_of(whole)
-        with opened(self.folder, "home", ".claude") as inside:
-            if host != self.given:
-                # The first time, or the host renewed it or changed account: the host's one always wins.
-                write_json(LOGIN.name, {"claudeAiOauth": host}, inside)
-                self.given = host
-                return
-            theirs = login_of(read_json(LOGIN.name, 65_536, inside))
-        if theirs["expiresAt"] <= host["expiresAt"] or theirs["accessToken"] == host["accessToken"] or time.monotonic() < self.wait:
-            return
-        self.wait = time.monotonic() + 30
-        mine = read_json(HOME / ".claude.json", 1 << 26)["oauthAccount"]["accountUuid"]
-        if account_of(theirs["accessToken"]) != mine:
-            raise ValueError("the login that the box left is not of this account")
-        whole = read_json(LOGIN, 1 << 20)       # again: the question took a while
-        if login_of(whole) != host:
-            return
-        renewed = host | {k: theirs[k] for k in KEYS}
-        with opened(LOGIN.parent) as outside:
-            write_json(LOGIN.name, whole | {"claudeAiOauth": renewed}, outside)
-        self.given, self.wait = renewed, 0.0
-        self.log("login renewed by the box")
+    def lend_login(self) -> None:
+        """The box gets the token that works for some hours, never the one that renews it, and nothing comes back: a
+        hostile box could keep the login for weeks, or leave in the host the login of somebody else."""
+        host = login_of(read_json(LOGIN, 1 << 20))
+        if host != self.given:
+            lent = {k: v for k, v in host.items() if not k.startswith("refreshToken")} | {"refreshToken": None}
+            with opened(self.folder, "home", ".claude") as inside:
+                write_json(LOGIN.name, {"claudeAiOauth": lent}, inside)
+            self.given, self.wait, self.pause = host, 0.0, 60
+        # Any session of the host renews it, a few minutes before its end. With only the box in use, nobody would.
+        if host["expiresAt"] / 1000 - time.time() < 240 and time.monotonic() >= self.wait:
+            self.wait = time.monotonic() + self.pause
+            self.pause = min(self.pause * 2, 900)
+            threading.Thread(target=self.renew, daemon=True).start()
+
+    def renew(self) -> None:
+        """The shortest question to the host's own Claude Code, which renews the login on its way."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE"))}
+        env["PATH"] = f"{HOME}/.local/bin:{env.get('PATH', '/usr/bin:/bin')}"
+        with tempfile.TemporaryDirectory() as empty:
+            try:
+                code = subprocess.run(["claude", "--safe-mode", "-p", "--model", "haiku", "--tools", "", "--no-session-persistence",
+                                       "Reply with the word OK"], cwd=empty, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+            except (OSError, subprocess.SubprocessError) as err:
+                code = type(err).__name__
+        self.log(f"asked the host's Claude Code to renew the login: exit {code}")
 
     # ------------------------------------------------------------ agy
 
@@ -124,34 +135,40 @@ class Bridge:
         if not self.agy or not MODEL.fullmatch(model) or not 0 < len(prompt.encode()) <= 120_000:
             return 2, "agy: the bridge refused the request"
         data = str(HOME / ".gemini")
-        with tempfile.TemporaryDirectory() as empty:
+        with tempfile.TemporaryDirectory() as empty, keyring_bus() as bus:
             # The question comes from the box: the CLI that reads it sees no home, no project, no variable of the owner and,
-            # of the session's sockets, only the bus, where its login is.
+            # of the sockets of the host, only the keyring, where its login is.
             run = f"/run/user/{os.getuid()}"
+            dns = os.path.dirname(os.path.realpath("/etc/resolv.conf"))
             jail = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--unshare-ipc"]
-            for path in [*self.private, *(["/run/user"] if os.path.isdir("/run/user") else [])]:
+            for path in ["/run", *self.private]:
                 jail += ["--tmpfs", path]
-            jail += ["--ro-bind-try", f"{run}/bus", f"{run}/bus", "--ro-bind", self.agy, self.agy, "--bind", data, data,
+            if dns.startswith("/run/"):
+                jail += ["--ro-bind-try", dns, dns]
+            jail += ["--ro-bind", bus, f"{run}/bus", "--ro-bind", self.agy, self.agy, "--bind", data, data,
                      "--ro-bind-try", f"{data}/config", f"{data}/config", "--bind", empty, empty, "--chdir", empty,
                      "--die-with-parent", "--clearenv"]
             for name, value in {"HOME": str(HOME), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": run,
                                 "DBUS_SESSION_BUS_ADDRESS": f"unix:path={run}/bus"}.items():
                 jail += ["--setenv", name, value]
-            r = subprocess.run([*jail, self.agy, "--print", prompt, "--model", model, "--mode", "plan", "--print-timeout", "600s"],
+            r = subprocess.run([*jail, self.agy, "--print", prompt, "--model", model, "--mode", "plan", "--no-server",
+                                "--print-timeout", "600s"],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=615)
         return r.returncode, (r.stdout if r.returncode == 0 else r.stdout + r.stderr).strip()
 
     def answer(self, name: str) -> None:
         """`name` is the question's file, already out of the reach of the next round."""
-        with opened(self.folder, "agy") as folder:
-            try:
-                question = read_json(name, 800_000, folder)
-                os.unlink(name, dir_fd=folder)
-                code, text = self.ask(str(question["prompt"]), str(question["model"]))
-            except Exception as err:
-                code, text = 1, f"agy: the bridge failed: {type(err).__name__}"
-            write_json(name.removesuffix(".taken") + ".answer", {"exit": code, "text": text}, folder)
-        self.asking.release()
+        try:
+            with opened(self.folder, "agy") as folder:
+                try:
+                    question = read_json(name, 800_000, folder)
+                    os.unlink(name, dir_fd=folder)
+                    code, text = self.ask(str(question["prompt"]), str(question["model"]))
+                except Exception as err:
+                    code, text = 1, f"agy: the bridge failed: {type(err).__name__}"
+                write_json(name.removesuffix(".taken") + ".answer", {"exit": code, "text": text}, folder)
+        finally:
+            self.asking.release()
         self.log(f"agy exit {code} {len(text)} characters")
 
     def take_questions(self) -> None:
@@ -159,7 +176,11 @@ class Bridge:
             for name in os.listdir(folder):
                 if re.fullmatch(r"[0-9a-f]{32}\.ask", name) and self.asking.acquire(blocking=False):
                     taken = name.removesuffix(".ask") + ".taken"
-                    os.rename(name, taken, src_dir_fd=folder, dst_dir_fd=folder)
+                    try:
+                        os.rename(name, taken, src_dir_fd=folder, dst_dir_fd=folder)
+                    except OSError:       # the box took it away, or left a folder with that name
+                        self.asking.release()
+                        continue
                     threading.Thread(target=self.answer, args=(taken,), daemon=True).start()
 
     # ------------------------------------------------------------ sessions
@@ -228,8 +249,6 @@ class Bridge:
         self.over = True
 
     def finish(self) -> None:
-        self.wait = 0.0
-        self.step(self.sync_login)     # a login renewed in the last second
         for pid in list(self.copied):
             self.forget(pid)
         os._exit(0)
@@ -238,11 +257,11 @@ class Bridge:
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGHUP, self.stop)           # the terminal was closed
         signal.signal(signal.SIGINT, signal.SIG_IGN)      # Ctrl-C in the box's terminal reaches this process too
-        self.step(self.sync_login)
+        self.step(self.lend_login)
         self.step(self.drop_old_records)
         print("ready", flush=True)
         while not self.over:
-            for work in (self.sync_login, self.take_questions, self.copy_sessions):
+            for work in (self.lend_login, self.take_questions, self.copy_sessions):
                 self.step(work)
             for _ in range(5):
                 if not self.over:

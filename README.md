@@ -27,6 +27,36 @@ Every open session redraws its line from what they share, every two seconds. Whe
 
 The numbers are white: the age, and each percentage until it turns yellow from 50%, orange from 75% and red from 90%. The account, `H`, `W` and `ago`, what belongs to the account and is shared across sessions, are a dim rose, so they read as one group. The status takes its own color, dot and word alike. The separators, the effort, `C` and the details in parentheses stay in a light gray so the numbers stand out.
 
+The line goes on after `/clear` and `/resume`, with the context of the conversation then open.
+
+### Desktop notifications
+
+Off by default. With the `notifications` option on (`/plugin`, or `pluginConfigs["usage-line@airvzxf"].options.notifications` in `settings.json`), the session tells on the desktop when it finishes or needs you: the state, then the project's folder, the session's name and one detail.
+
+```
+Question
+claude-marketplace
+Notifications in usage-line
+Which color should the title have? (+2)
+```
+
+| Title | When | Detail |
+|---|---|---|
+| Done | the turn ended and the session is idle | how long the turn took |
+| Done with handoff | the same, and the turn wrote a handoff (the `handoff` plugin) | the open questions, or the time when there are none |
+| Background | the turn ended, and a command it left in the background still runs | how long the turn took |
+| Question | Claude asks you something | the question, and how many more come with it |
+| Permission | a tool, of a subagent too, needs your permission | the tool and what it is for, never the command |
+| Waiting for you | any other wait | its reason |
+| Failed | an error or a refusal ended the turn | the error |
+
+- One notification per session: each takes the place of the last one, and a question or a permission leaves the screen once you answer it.
+- `Background`, and a `Done` within 10 seconds of what you last typed or answered, only pop up: they stay out of the desktop's history. One you stopped tells nothing.
+- After a handoff that says the work goes on alone, with `autoContinue` on, it waits: it tells only if the next session did not start.
+- Only the session you type in: never a subagent's turns, `claude -p` or an `agent-box`.
+- It needs Linux, with a desktop that shows notifications and `notify-send` 0.7.10 or later (`libnotify`); without them, nothing happens. `gdbus` (GLib) takes the answered ones off the screen.
+- The project's folder, the session's name, the text of a question and a tool's description reach your desktop, its history of notifications and, where it shows them, the lock screen.
+
 CI checks it with Claude Code 2.1.353; a version that lacks the `session.state` event does not load it.
 
 ```

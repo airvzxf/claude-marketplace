@@ -1,12 +1,12 @@
 {
   "name": "usage-line",
-  "version": "0.5.0",
-  "description": "The active account, model and effort, session status, context window and subscription usage (5-hour and weekly windows, and how old the reading is) in one line above the prompt.",
+  "version": "0.6.0",
+  "description": "The active account, model and effort, session status, context window and subscription usage (5-hour and weekly windows, and how old the reading is) in one line above the prompt; on Linux, optional desktop notifications when a session finishes or waits for you.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",
   "repository": "https://github.com/airvzxf/claude-marketplace",
   "license": "AGPL-3.0-or-later",
-  "keywords": ["usage", "context", "rate-limits", "status", "mod"],
+  "keywords": ["usage", "context", "rate-limits", "status", "notifications", "mod"],
   "types": "./types/index.d.ts",
   "userConfig": {
     "account": {
@@ -15,6 +15,12 @@
       "description": "How the line names the account signed in: full, the whole address; short, the start of its name and domain (someone.lo*@example*); none, left out.",
       "options": ["short", "full", "none"],
       "default": "short"
+    },
+    "notifications": {
+      "type": "boolean",
+      "title": "Desktop notifications",
+      "description": "On Linux, with notify-send: a desktop notification when this session finishes, fails, or waits for your answer or permission. It shows the project's folder, the session's name and one detail.",
+      "default": false
     }
   }
 }

@@ -501,3 +501,309 @@ test('on Windows the shells are never asked for', async ($, on) => {
   await ui.unmount()
   expect(asked).toBe(0)
 })
+
+type Body = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>
+type Answer = ProcessRunResult | { deny: string }
+
+/** A session with the notifications on: `sent` holds what reaches the desktop, `run` answers the commands. */
+async function desktop ($: Body[0], on: Body[1], env: Record<string, string> = {}) {
+  const clock = mock.clock(on, { now: NOW })
+  const sent: string[] = []
+  const world = {
+    clock,
+    sent,
+    children: '',
+    usage: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: [] } as unknown,
+    settings: {} as Record<string, unknown>,
+    briefs: [] as { name: string; mtimeMs: number; text: string }[],
+    run: (argv: readonly string[]): Answer | Promise<Answer> => ({
+      exitCode: 0, stdout: argv[0] === 'notify-send' ? '7\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false
+    }),
+    /** What was sent since the last look: title, then the body's lines, `quiet` and the id it replaces. */
+    seen: () => sent.splice(0),
+    prompt: async () => {
+      await $.prompt.submit({ text: 'go', wait: false, origin: { kind: 'composer' } })
+      await $.session.state({ status: 'busy' })
+      await $.turn.start({ text: 'go', turnId: 't' })
+    },
+    end: async (reason: 'answer' | 'aborted' | 'error' = 'answer', answer = 'ok') => {
+      await $.turn.complete({ turnId: 't', reason, answer, durationMs: 65_000, isAborted: reason === 'aborted' })
+      await $.session.state({ status: 'idle' })
+    }
+  }
+  mock.store(on)
+  mock.env(on, { HOME: '/home/me', ...env })
+  const transcript = '{"type":"ai-title","aiTitle":"Fix <it>","sessionId":"s"}\n'
+  on('fs.stat', (_, e) => {
+    if (e.path.endsWith('.claude.json')) return { deny: 'none' }
+    return { value: { kind: 'file', size: transcript.length, mtimeMs: NOW, realPath: '/w/api' } as never }
+  })
+  on('fs.list', () => ({ value: world.briefs.map(({ name, mtimeMs }) => ({ name, mtimeMs, kind: 'file' })) as never }))
+  on('fs.read', (_, e) => ({ value: (world.briefs.find(brief => e.path === `/home/me/.local/state/claude-handoffs/-w-api/${brief.name}`)?.text ?? transcript) as never }))
+  on('session.info', () => ({ value: { transcriptPath: '/t.jsonl', platform: 'linux' } }))
+  on('session.id', () => ({ value: 'abcdef12-0000' }))
+  on('session.root', () => ({ value: '/w/api' }))
+  on('session.repo', () => ({ value: null }))
+  on('agent.list', () => ({ value: [] }))
+  on('settings.read', () => ({ value: world.settings }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.usage', () => ({ value: world.usage as never }))
+  on('process.run', async (_, e) => {
+    if (e.argv[0] === 'sh') return { value: { exitCode: 0, stdout: world.children, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const id = e.argv[0] === 'gdbus' ? `close ${e.argv.at(-1)}` : ''
+    const replaced = e.argv.includes('-r') ? ` in place of ${e.argv[e.argv.indexOf('-r') + 1]}` : ''
+    sent.push(id || `${e.argv.at(-2)}|${e.argv.at(-1)!.replace(/\n/g, '|')}${e.argv.includes('low') ? ' quiet' : ''}${replaced}`)
+    const answer = await world.run(e.argv)
+    return 'deny' in answer ? answer : { value: answer }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('classic.PermissionRequest', () => ({}))
+  on('classic.StopFailure', () => ({}))
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  return world
+}
+
+const NOTIFY = { options: { notifications: true } }
+const start = { cwd: '/w/api', surface: 'terminal', isInteractive: true } as const
+
+test('a turn that ends is told once it stays idle: quietly when the person was just here, in place of the last one', NOTIFY, async ($, on) => {
+  const { clock, seen, prompt, end } = await desktop($, on)
+  await $.session.start(start)
+  await prompt()
+  await end()
+  await clock.advance(1900)
+  expect(seen()).toEqual([])
+  await clock.advance(200)
+  expect(seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s quiet'])
+  await $.session.state({ status: 'idle' })
+  await clock.advance(5000)
+  expect(seen()).toEqual([]) // told once
+
+  await prompt()
+  await clock.advance(20_000)
+  await end()
+  await clock.advance(2100)
+  expect(seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s in place of 7'])
+
+  // The ten seconds count to the end of the turn, not to the notification.
+  await prompt()
+  await clock.advance(9000)
+  await end()
+  await clock.advance(2100)
+  expect(seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s quiet in place of 7'])
+
+  // A command with no turn of its own right after the end: the person is here, and that end is past.
+  await prompt()
+  await clock.advance(20_000)
+  await end()
+  await clock.advance(1000)
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(5000)
+  expect(seen()).toEqual([])
+
+  // Stopped by the person, or followed by another turn at once: nothing to tell.
+  await prompt()
+  await clock.advance(20_000)
+  await end('aborted', '')
+  await clock.advance(5000)
+  await prompt()
+  await clock.advance(20_000)
+  await end()
+  await clock.advance(1000)
+  await prompt()
+  await clock.advance(5000)
+  expect(seen()).toEqual([])
+})
+
+test('a question or a permission is told while it waits, and taken off the screen once answered', NOTIFY, async ($, on) => {
+  const { clock, seen, prompt, end } = await desktop($, on)
+  const ask = (tool_name: string, tool_input: unknown) => $.classic.PermissionRequest({ tool_name, tool_input } as never)
+  await $.session.start(start)
+  await prompt()
+  await ask('AskUserQuestion', { questions: [{ question: 'Which color?' }, { question: 'Which size?' }] })
+  await $.session.state({ status: 'waiting', waitingFor: 'input needed' })
+  await clock.advance(1100)
+  expect(seen()).toEqual(['Question|<b>api</b>|Fix &lt;it&gt;|Which color? (+1)'])
+  await $.session.state({ status: 'busy' })
+  await clock.advance(100)
+  expect(seen()).toEqual(['close 7'])
+
+  // Answered within the second: never told, and its words are not left for the next one.
+  await ask('Bash', { command: 'rm -r build', description: 'Remove the build folder' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(500)
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'waiting', waitingFor: 'sandbox request' })
+  await clock.advance(1100)
+  expect(seen()).toEqual(['Permission|<b>api</b>|Fix &lt;it&gt;|sandbox request in place of 7'])
+
+  // A menu the person opens is no question; the error under it is told all the same.
+  await $.session.state({ status: 'busy' })
+  await clock.advance(20_000)
+  seen()
+  await $.classic.StopFailure({ error: 'rate_limit' } as never)
+  await $.turn.complete({ turnId: 't', reason: 'error', answer: '', durationMs: 1000, isAborted: false })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(2100)
+  expect(seen()).toEqual(['Failed|<b>api</b>|Fix &lt;it&gt;|rate limit in place of 7'])
+  await $.session.state({ status: 'idle' })
+  await clock.advance(5000)
+  expect(seen()).toEqual([])
+})
+
+test('a command left in the background is told as such only when this work left it', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  world.children = '4001 zsh\n' // a server of days ago
+  await $.session.start(start)
+  await world.prompt()
+  await world.clock.advance(20_000)
+  await world.end()
+  await world.clock.advance(2100)
+  expect(world.seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s'])
+  await world.prompt()
+  await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true } as never)
+  await world.clock.advance(20_000)
+  await world.end()
+  await world.clock.advance(2100)
+  expect(world.seen()).toEqual(['Background|<b>api</b>|Fix &lt;it&gt;|1m 5s quiet in place of 7'])
+
+  // That command tells its end, which starts another turn: the server alone is left.
+  await $.prompt.submit({ text: 'over', wait: false, origin: { kind: 'task-notification' } })
+  await $.session.state({ status: 'busy' })
+  await $.turn.start({ text: 'over', turnId: 't2' })
+  await world.end()
+  await world.clock.advance(2100)
+  expect(world.seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s in place of 7'])
+})
+
+test('a handoff is told with its questions; one that goes on alone, only when nothing went on', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, seen, prompt, end } = world
+  const brief = (alone: string) => {
+    world.briefs = [{ name: '20261102-120000-abcdef12.md', mtimeMs: NOW + 10_000_000, text: `# Goal\n- Continue alone: ${alone}\n\n## Open questions\n- **Q1** (discussion): Why?\n` }]
+  }
+  await $.session.start(start)
+  brief('no (after Q1)')
+  await prompt()
+  await end()
+  await clock.advance(2100)
+  expect(seen()).toEqual(['Done with handoff|<b>api</b>|Fix &lt;it&gt;|1 open question'])
+
+  // Nothing here goes on by itself: told at once.
+  brief('yes')
+  await prompt()
+  await end()
+  await clock.advance(2100)
+  expect(seen()).toEqual(['Done with handoff|<b>api</b>|Fix &lt;it&gt;|1 open question in place of 7'])
+
+  world.settings = { pluginConfigs: { 'handoff@m': { options: { autoContinue: true } } } }
+  await prompt()
+  await end()
+  await clock.advance(29_000)
+  expect(seen()).toEqual([])
+  await clock.advance(1100)
+  expect(seen()).toEqual(['Done with handoff|<b>api</b>|Fix &lt;it&gt;|did not go on by itself in place of 7'])
+
+  // The session is cleared and the next one starts on the handoff; its own end is told, on the same notification.
+  await prompt()
+  await end()
+  await clock.advance(10_000)
+  await $.session.end({ reason: 'clear', sessionId: 'abcdef12-0000', resume: { id: 'abcdef12-0000' } })
+  await clock.advance(60_000)
+  expect(seen()).toEqual([])
+  world.briefs = []
+  await prompt()
+  await clock.advance(20_000)
+  await end()
+  await clock.advance(2100)
+  expect(seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s in place of 7'])
+})
+
+test('nothing is told with the option off, from a box, with no person at the prompt, nor of a subagent', async ($, on) => {
+  const { clock, seen, prompt, end } = await desktop($, on)
+  await $.session.start(start)
+  await prompt()
+  await clock.advance(20_000)
+  await end()
+  await clock.advance(5000)
+  expect(seen()).toEqual([])
+})
+
+for (const [name, env, isInteractive] of [['a box', { AGENT_BOX_LINKS: '/x' }, true], ['`claude -p`', {}, false]] as const) {
+  test(`nothing is told from ${name}`, NOTIFY, async ($, on) => {
+    const { clock, seen, prompt, end } = await desktop($, on, env)
+    await $.session.start({ ...start, isInteractive })
+    await prompt()
+    await clock.advance(20_000)
+    await end()
+    await clock.advance(5000)
+    expect(seen()).toEqual([])
+  })
+}
+
+test('a subagent that ends tells nothing, and one notification at a time waits for the id of the one before', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, seen, prompt, end } = world
+  await $.session.start(start)
+  await prompt()
+  await clock.advance(20_000)
+  await $.turn.complete({ turnId: 'a', agentId: 'a1', reason: 'error', answer: '', durationMs: 1, isAborted: false })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(5000)
+  expect(seen()).toEqual([])
+
+  // A slow desktop: the question answered meanwhile is closed after it, and what is over by its turn is dropped.
+  let answer: (() => void) | undefined
+  const ok = world.run
+  world.run = argv => new Promise(resolve => (answer = () => resolve(ok(argv))))
+  await $.session.state({ status: 'waiting', waitingFor: 'input needed' })
+  await clock.advance(1100)
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(1100)
+  await $.session.state({ status: 'busy' })
+  expect(seen()).toEqual(['Question|<b>api</b>|Fix &lt;it&gt;'])
+  world.run = ok
+  answer!()
+  await clock.advance(100)
+  expect(seen()).toEqual(['close 7'])
+
+  // No `notify-send` here: asked once, never again.
+  world.run = () => ({ deny: 'failed to start: ENOENT: Executable not found in $PATH: "notify-send"' })
+  for (let i = 0; i < 2; i++) {
+    await prompt()
+    await clock.advance(20_000)
+    await end()
+    await clock.advance(2100)
+  }
+  expect(seen().length).toBe(1)
+})
+
+test('the line goes on after /clear, with the context of the new conversation', async ($, on) => {
+  const world = await desktop($, on)
+  const usage = (context: object) => ({ startedAt: NOW, context: { window: 1_000_000, ...context }, rateLimits: [{ kind: 'five_hour', percentUsed: 40, resetsAt: RESET_5H }] })
+  world.usage = usage({ percent: 12, tokens: 115_000 })
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const text = async () => {
+    const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+    const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text).join('')
+    await ui.unmount()
+    return texts
+  }
+  await $.session.start(start)
+  expect(await text()).toContain('C 12% (115k/1m) | H 40% (27m 17s)')
+  world.usage = usage({})
+  await $.session.end({ reason: 'clear', sessionId: 'abcdef12-0000', resume: { id: 'abcdef12-0000' } })
+  await world.clock.advance(5000)
+  expect(await text()).toContain('H 40% (27m 12s)')
+  expect(await text()).not.toContain('C 12%')
+})

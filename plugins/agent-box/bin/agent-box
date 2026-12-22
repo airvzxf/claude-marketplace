@@ -141,7 +141,7 @@ open_box() {
   fi
   COMMAND=(bash "$D/box/enter.sh" "${COMMAND[@]}")
 
-  BOX=$KIND-$$
+  BOX=$KIND-$$   # the bridge ends when this pid is no longer its parent
   # The only variables that go in: a token of yours in the environment stays out.
   VARS=("HOME=$HOME_IN" "GIT_CONFIG_GLOBAL=$W/gitconfig" DISABLE_AUTOUPDATER=1 "CLAUDE_CODE_TMPDIR=$W/tmp" LANG=C.UTF-8
         "TERM=${TERM:-dumb}" "AGENT_BOX=$BOX" "AGENT_BOX_FOLDER=$W")

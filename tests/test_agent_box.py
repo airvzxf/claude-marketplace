@@ -6,15 +6,19 @@ and a bwrap that can make user namespaces.
 Run from the repository root:  python3 -m unittest tests.test_agent_box -v
 """
 import importlib.util
+import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout, suppress
 from pathlib import Path
+from unittest import mock
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/agent-box"
 COMMAND = PLUGIN / "bin/agent-box"
@@ -231,6 +235,19 @@ class Sessions(BridgeCase):
             (bridge.SESSIONS / f"{name}.json").write_text(json.dumps(value))
         self.bridge.drop_old_records()
         self.assertEqual(sorted(p.stem for p in bridge.SESSIONS.iterdir()), ["2", "3", "4"])
+
+    def test_it_takes_its_records_back_when_its_agent_box_is_gone(self):
+        def copy():      # in the place of copy_sessions, which needs a process in another pid namespace
+            self.assertEqual(self.bridge.copied, {}, "it went on without its agent-box")
+            (bridge.SESSIONS / "77.json").write_text("{}")
+            self.bridge.copied[77] = {}
+        self.bridge.copy_sessions = copy
+        for name in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.addCleanup(signal.signal, name, signal.getsignal(name))
+        with mock.patch("os.getppid", side_effect=[1, 1, 2]), mock.patch("os._exit", side_effect=SystemExit), \
+                redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            self.bridge.run()
+        self.assertEqual(list(bridge.SESSIONS.iterdir()), [])
 
 
 class CommandCase(unittest.TestCase):
@@ -598,6 +615,82 @@ class Command(CommandCase):
             with self.subTest(lock):
                 [lock] = self.boxes.rglob(lock)
                 self.assertEqual(subprocess.run(["flock", "-n", lock, "true"]).returncode, 0, "still held")
+
+    def running(self, name):
+        """The processes of this test with `name` in their command line."""
+        found = []
+        for proc in Path("/proc").glob("[0-9]*"):
+            with suppress(OSError):      # it ended meanwhile
+                line = os.fsdecode((proc / "cmdline").read_bytes())
+                if name in line and str(self.tmp) in line:
+                    found.append(int(proc.name))
+        return found
+
+    def kill_leftovers(self):
+        def left():
+            return self.running("/lib/bridge.py") + self.running("/bin/podman")
+        for pid in left():
+            with suppress(ProcessLookupError):
+                os.kill(pid, 9)
+        self.wait_for(lambda: not left())
+
+    def wait_for(self, done):
+        """Whether it is so within 5 seconds."""
+        end = time.monotonic() + 5
+        while not done() and time.monotonic() < end:
+            time.sleep(0.05)
+        return done()
+
+    def test_a_killed_command_leaves_the_box_open_only_while_it_lives(self):
+        """After a `kill -9` no trap runs: what is left of the box keeps the lock, and the bridge is not part of it."""
+        self.claude()
+        self.fake("podman", '[ "$1" = run ] || exit 0\ntouch "$HOME/open"\n'
+                            'for _ in {1..400}; do [ ! -e "$HOME/close" ] || exit 0; sleep 0.05; done')
+        self.addCleanup(self.kill_leftovers)
+        first = subprocess.Popen([str(COMMAND), "open", "podman"], cwd=self.clone, env=self.env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(first.wait)
+        self.addCleanup(first.kill)
+        self.assertTrue(self.wait_for((self.home / "open").exists), "the box did not open")
+        self.assertTrue(self.running("/lib/bridge.py"))
+        first.kill()
+        first.wait()
+        ended = self.wait_for(lambda: not self.running("/lib/bridge.py"))     # first: it would hold the lock for the box
+        with self.subTest("while the box lives"):
+            self.assertTrue(self.running("/bin/podman"))
+            self.assertIn("already open", self.run_box("open", "podman").stderr)
+        (self.home / "close").touch()
+        self.assertTrue(self.wait_for(lambda: not self.running("/bin/podman")), "the box did not close")
+        with self.subTest("once it has ended"):
+            r = self.run_box("open", "podman")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        with self.subTest("the bridge"):
+            self.assertTrue(ended, "still running")
+
+    def test_a_command_killed_before_its_bridge_looks_does_not_leave_it_running(self):
+        """By then the bridge has another parent already, so the one it finds when it starts tells it nothing."""
+        self.claude()
+        self.fake("podman", "exit 0")
+        self.addCleanup(self.kill_leftovers)
+        # Its output goes to a file: writing to a pipe that nobody reads would end it too.
+        self.fake("python3", 'kill -9 "$PPID"; export PATH=${PATH#*:}; exec python3 "$@" > "$HOME/out"')
+        self.assertEqual(self.run_box("open", "podman").returncode, -9)
+        self.assertTrue(self.wait_for(lambda: not self.running("/lib/bridge.py")), "still running")
+        [log] = self.boxes.rglob("bridge.log")
+        self.assertIn("not started by its agent-box", log.read_text())
+
+    def test_a_box_never_opens_with_a_bridge_that_is_about_to_end(self):
+        """With a `python3` that is a wrapper without `exec`, the parent of the bridge is the wrapper."""
+        self.claude()
+        self.fake("podman", '[ "$1" = run ] || exit 0\ntouch "$HOME/open"')
+        self.addCleanup(self.kill_leftovers)
+        self.fake("python3", 'export PATH=${PATH#*:}; python3 "$@"; exit')
+        r = self.run_box("open", "podman")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the bridge did not start: see ", r.stderr)
+        [log] = self.boxes.rglob("bridge.log")
+        self.assertIn("not started by its agent-box", log.read_text())
+        self.assertFalse((self.home / "open").exists())
 
 
 if __name__ == "__main__":

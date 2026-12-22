@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bridge.py <box id> <box folder> <agy, or empty> [private folders...]: what a box needs from the host, and nothing else.
 
-Runs on the host while the box is open:
+Runs on the host while the box is open, and never longer than the `agent-box` that started it:
 1. Lends the Claude login to the box, without the token that renews it, and has the host renew it in time.
 2. Answers the questions that the box's `agy` leaves: only the text and the model's name come through.
 3. Copies the box's session records to ~/.claude/sessions with the host's pid, so other tools can see them.
@@ -248,6 +248,11 @@ class Bridge:
     def stop(self, *_) -> None:
         self.over = True
 
+    def orphan(self) -> bool:
+        """A `kill -9` of agent-box runs no trap, and this process would hold the box's lock for ever. The box's id ends in
+        the pid of its agent-box: the parent seen from here could already be the one that takes in the orphans."""
+        return os.getppid() != int(self.box.rpartition("-")[2])
+
     def finish(self) -> None:
         for pid in list(self.copied):
             self.forget(pid)
@@ -257,10 +262,13 @@ class Bridge:
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGHUP, self.stop)           # the terminal was closed
         signal.signal(signal.SIGINT, signal.SIG_IGN)      # Ctrl-C in the box's terminal reaches this process too
+        if self.orphan():       # before `ready`, so that a box never opens with a bridge that is about to end
+            self.log("not started by its agent-box: that one was killed, or `python3` is a wrapper that does not `exec`")
+            self.finish()
         self.step(self.lend_login)
         self.step(self.drop_old_records)
         print("ready", flush=True)
-        while not self.over:
+        while not (self.over or self.orphan()):
             for work in (self.lend_login, self.take_questions, self.copy_sessions):
                 self.step(work)
             for _ in range(5):

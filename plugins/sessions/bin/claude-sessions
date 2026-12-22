@@ -24,7 +24,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -207,6 +207,30 @@ def tail(path: Path, n: int = TAIL_BYTES) -> bytes:
         return b""
 
 
+def text(value) -> str | None:
+    """A string that a box may have written, without what a terminal obeys or hides; None for anything else."""
+    if not isinstance(value, str):
+        return None
+    return "".join(c for c in value if c in "\t\n" or unicodedata.category(c) not in ("Cc", "Cf", "Cs")) or None
+
+
+def word(value) -> str | None:
+    """The same, in one short line."""
+    return one_line(text(value))[:300] or None
+
+
+def parse(line) -> dict:
+    try:
+        x = json.loads(line)
+    except (ValueError, RecursionError):
+        return {}
+    return x if isinstance(x, dict) else {}
+
+
+def inner(x: dict, key: str) -> dict:
+    return x[key] if isinstance(x.get(key), dict) else {}
+
+
 TYPE_RE = re.compile(r'^\{"type":"([a-z-]+)"')
 WANTED = {"ai-title", "custom-title", "last-prompt", "session-owner",
           "pr-link", "permission-mode", "api-request"}
@@ -234,32 +258,22 @@ def transcript_info(path: Path) -> dict:
             last["away_summary"] = line
 
     def get(kind):
-        try:
-            return json.loads(last[kind]) if kind in last else {}
-        except ValueError:
-            return {}
+        return parse(last.get(kind, "{}"))
 
-    req = get("api-request").get("params") or {}
+    req = inner(get("api-request"), "params")
+    pr = get("pr-link").get("prNumber")
     return {
-        "title": get("custom-title").get("customTitle") or get("ai-title").get("aiTitle"),
-        "summary": get("away_summary").get("content"),
-        "last_prompt": get("last-prompt").get("lastPrompt"),
-        "owner": get("session-owner").get("accountUuid"),
-        "pr": get("pr-link").get("prNumber"),
-        "pr_url": get("pr-link").get("prUrl"),
-        "mode": get("permission-mode").get("permissionMode"),
-        "model": req.get("model"),
-        "effort": (req.get("output_config") or {}).get("effort"),
+        "title": text(get("custom-title").get("customTitle")) or text(get("ai-title").get("aiTitle")),
+        "summary": text(get("away_summary").get("content")),
+        "last_prompt": text(get("last-prompt").get("lastPrompt")),
+        "owner": word(get("session-owner").get("accountUuid")),
+        "pr": pr if type(pr) is int else None,
+        "pr_url": word(get("pr-link").get("prUrl")),
+        "mode": word(get("permission-mode").get("permissionMode")),
+        "model": word(req.get("model")),
+        "effort": word(inner(req, "output_config").get("effort")),
         "bg_ids": bg_ids,
     }
-
-
-def agent_meta(path: Path) -> dict:
-    try:
-        m = json.loads(tail(path, 1 << 20))
-    except ValueError:
-        return {}
-    return m if isinstance(m, dict) else {}
 
 
 def agents_info(cwd: str, sid: str) -> list[dict]:
@@ -269,8 +283,8 @@ def agents_info(cwd: str, sid: str) -> list[dict]:
     d = project_dir(cwd) / sid / "subagents"
     out = []
     for meta in sorted(d.glob("agent-*.meta.json")) if d.is_dir() else ():
-        m = agent_meta(meta)
-        out.append({"description": m.get("description"), "model": m.get("model"),
+        m = parse(tail(meta, 1 << 20))
+        out.append({"description": text(m.get("description")), "model": word(m.get("model")),
                     "finished": bool(m.get("finished")),
                     "bg_ids": bg_ids_in(tail(meta.with_name(meta.name[:-len(".meta.json")] + ".jsonl"), 1 << 20))})
     return out
@@ -291,7 +305,7 @@ def accounts() -> dict[str, dict]:
 
 
 def vkey(v: str):
-    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.-]", v or "0"))
+    return tuple(int(x) if x.isdecimal() else 0 for x in re.split(r"[.-]", v or "0"))
 
 
 def newest_installed() -> str | None:
@@ -410,18 +424,18 @@ def collect(project: str | None, offline: bool = False) -> dict:
         t = transcript_info(project_dir(cwd) / f"{sid}.jsonl")
         owner = t.get("owner") or active_uuid
         acc = accs.get(owner, {})
-        ver = s.get("version")
+        ver = word(s.get("version"))
         sessions.append({
             "pid": pid,
             "session_id": sid,
-            "name": s.get("name"),
+            "name": word(s.get("name")),       # a box chooses this one, the status and what it waits for
             "title": t.get("title"),
-            "cwd": cwd,
-            "kind": s.get("kind"),
-            "entrypoint": s.get("entrypoint"),
-            "status": s.get("status") or "-",
-            "raw_status": s.get("status") or "-",
-            "waiting_for": s.get("waitingFor"),
+            "cwd": text(cwd) or "",
+            "kind": word(s.get("kind")),
+            "entrypoint": word(s.get("entrypoint")),
+            "status": word(s.get("status")) or "-",
+            "raw_status": word(s.get("status")) or "-",
+            "waiting_for": word(s.get("waitingFor")),
             "status_since": (s.get("statusUpdatedAt") or 0) / 1000 or None,
             "started": (s.get("startedAt") or 0) / 1000 or None,
             "version": ver,
@@ -541,7 +555,7 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
             mark = C.w("1;35", "▶") if x["current"] else " "
             left = f"{mark} {C.w(code, dot)} "
             name = x["name"] or x["session_id"][:8]
-            right = f" {os.path.basename(x['cwd'].rstrip('/')) or '/'}  {ago(x['status_since'], now):>3}"
+            right = f" {one_line(os.path.basename(x['cwd'].rstrip('/'))) or '/'}  {ago(x['status_since'], now):>3}"
             room = width - dwidth(left) - dwidth(right)
             body = clip(name + " · " + (one_line(x["title"]) or "-"), max(room, 8))
             pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(right))
@@ -586,7 +600,7 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
                         if x["agents_running"] else f"agents {x['agents']}")
         if x["pr"]:
             bits.append(C.w("35", f"PR #{x['pr']}"))
-        path = tilde(x["cwd"])
+        path = one_line(tilde(x["cwd"]))
         tail = " · ".join(bits)
         cwd = clip_left(path, max(16, width - 4 - dwidth(tail) - 3))
         out.append("    " + C.w("38;5;250", cwd) + " · " + tail)

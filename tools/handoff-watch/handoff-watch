@@ -16,8 +16,10 @@ What counts as a problem, for a session the plugin started and nobody wrote in:
   - it is busy with no news for 30 minutes, or waits on a background command
     with no news for 2 hours
 And for any session with `autoContinue` on: its handoff says the work can
-continue alone, and 2 minutes later nobody has resumed it. And for any session
-at all: its transcript cannot be read, so nothing watches it.
+continue alone, and 2 minutes later nobody has resumed it. For any session of a
+box of the agent-box plugin, whoever started it: it has waited for your answer
+or permission for 2 minutes. And for any session at all: its transcript cannot
+be read, so nothing watches it.
 
 Install, from a clone of the repository:
   ln -s "$PWD/tools/handoff-watch/handoff-watch" ~/.local/bin/
@@ -51,7 +53,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION="1.1.0"  # no spaces: the release workflow reads this line
+VERSION="1.2.0"  # no spaces: the release workflow reads this line
 
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -78,11 +80,13 @@ SAFE_MODES = ("acceptEdits", "auto", "dontAsk")   # worth repeating in a command
 # The rule the plugin gives each session at its start when `autoContinue` is on.
 ALONE_RULE = "the plugin clears the session and resumes it by itself"
 WAITS_FOR_YOU = "handoff: Handoff ready, waiting for you: "
+MENU = "dialog open"          # what a session waits for while its person has a menu open, such as /model
 
 # Both names end up in a command, and a box can choose them: nothing in them may read as something else.
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 HANDOFF_NAME = re.compile(r"[\w.-]+?-([0-9a-f]{8})(?:\.claimed-([0-9a-f]{8}))?\.md", re.A)
 RESUMED = re.compile(r"<command-args>resume (/.+)/[^/]+\.md unattended</command-args>")
+BOX_PID = re.compile(r" \(box [a-z]+-(\d+)\)$")   # how agent-box ends the name of a session: the pid of its agent-box
 CONTINUE_ALONE = re.compile(r"^- Continue alone:(.*)$", re.M)
 
 
@@ -113,6 +117,7 @@ class Session:
     cwd: str = ""
     name: str = ""
     box: Box | None = None     # the box it works in
+    tmux: str = ""             # what shows the terminal of its box, when that is in tmux
     unreadable: str = ""       # why its transcript could not be read
     transcript: Path | None = None
     live: bool = False
@@ -208,6 +213,17 @@ def is_running(pid: int, started) -> bool:
     except OSError:
         return False
     return not started or stat.rpartition(")")[2].split()[19] == str(started)
+
+
+def tmux_of(name: str) -> str:
+    """Shows the terminal of the box with a session of this name: Claude may have opened it in a tmux that no window shows."""
+    box = BOX_PID.search(name)
+    try:
+        env = Path(f"/proc/{box[1]}/environ").read_bytes().decode(errors="replace").split("\0") if box else []
+    except OSError:
+        return ""
+    of = dict(v.split("=", 1) for v in env if v.startswith(("TMUX=/", "TMUX_PANE=%")))
+    return shlex.join(["tmux", "-S", of["TMUX"].rsplit(",", 2)[0], "attach", "-t", of["TMUX_PANE"]]) if len(of) == 2 else ""
 
 
 def text_of(message) -> str:
@@ -360,7 +376,7 @@ def collect(now: float) -> list[Session]:
             except Exception as err:                   # its fields are not what they were, or a box planted them
                 s.unreadable = repr(err)
         if s.box:                                      # where it is, whatever its transcript says
-            s.cwd = s.box.clone
+            s.cwd, s.tmux = s.box.clone, tmux_of(r.get("name") or "")
         elif s.folder and s.folder.parent != HANDOFFS: # it ran with another XDG_STATE_HOME
             s.handoffs = read_handoffs([s.folder]).get(sid[:8], [])
         if s.live or s.unreadable or os.path.isdir(s.cwd):   # without its folder there is nothing to resume
@@ -390,7 +406,8 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
     """What this session needs from its person, if anything; awake is when the machine last woke up."""
     h = s.handoff
     since = max(s.since, h.written if h else 0) if s.live else (h.written if h else s.last_news)
-    here, new = "in its terminal", "in a new terminal" + (f", from your own clone of {s.box.project}" if s.box else "")
+    here = "in its terminal" + (f" (to see it: {s.tmux})" if s.tmux else "")
+    new = "in a new terminal" + (f", from your own clone of {s.box.project}" if s.box else "")
     apart = f"close it and {new}" if s.box and s.live else new     # a box opens once
     is_working = s.live and s.status in ("busy", "shell")
 
@@ -406,7 +423,9 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
         if s.live:
             how.insert(0, (here, f"/clear, and then: {COMMAND} resume {h.path}"))
         return Problem(f"not-resumed:{h.path.name}", f"left its next task ready, but did not go on: {why}", how, since)
-    if not s.alone or s.replaced:
+    # A box is there to work with nobody looking, even when a person typed its task.
+    is_stuck = s.box and s.status == "waiting" and s.waiting_for != MENU
+    if s.replaced or not (s.alone or is_stuck):
         return None
     if h and not is_working and s.status != "waiting":
         if h.is_open and not h.alone:

@@ -221,7 +221,7 @@ export function offText (off: Off | undefined): string {
     case undefined: return 'Second opinion: on. Type /opinion off to turn it off for this session.'
     case 'session': return 'Second opinion: off for this session (/opinion on turns it back on).'
     case 'private': return 'Second opinion: off for this session, because it used a tool the offTools setting ' +
-      'names as private work. Restart Claude Code to turn it back on.'
+      'names as private work. Restart Claude Code and start a new session to turn it back on.'
     case 'environment': return 'Second opinion: off, because SECOND_OPINION=off is set in the environment.'
     case 'project': return `Second opinion: off for this project, because ${PROJECT_OFF_MARKER} exists.`
   }

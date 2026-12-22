@@ -16,6 +16,7 @@ import {
 // for a session after /opinion off or after a tool the offTools setting names as private work, and off where
 // SECOND_OPINION=off is set or the project holds the marker file. Turned off after the rule was told, it takes the
 // rule back; after private work it refuses ask.sh too, as the rule could still send that work to another vendor.
+// Private work is kept with the conversation, so it stays private when another process resumes or forks it.
 
 export const register: Register = (on, options) => {
   const model = modelsOf(options?.model, DEFAULT_MODEL)
@@ -26,7 +27,7 @@ export const register: Register = (on, options) => {
   const offTools = typeof options?.offTools === 'string' ? options.offTools : ''
   // Kept by the module: a reload starts a fresh prompt, so it may ask once more, never less.
   let turn: Turn = freshTurn()
-  // Set for the rest of this Claude Code process, a /clear included.
+  // Set for the rest of this Claude Code process, a /clear included; private work, for the conversation too.
   let sessionOff: Off | undefined
   // Whether the rule, as the model last heard it, holds; undefined when it was never told.
   let ruleHolds: boolean | undefined
@@ -53,6 +54,8 @@ export const register: Register = (on, options) => {
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
     if (e.agent_id) return result
+    // The conversation a /clear starts goes on with the private work.
+    if (sessionOff === 'private') await keepPrivate($)
     if (e.source === 'resume' || e.source === 'fork') {
       ruleHolds = true
       return result
@@ -63,6 +66,12 @@ export const register: Register = (on, options) => {
     if (off && !(sessionOff && e.source === 'compact')) return result
     const note = sessionOff ? ruleOffNote(sessionOff) : startRule(stopModels)
     return { ...result, additionalContext: [...(result.additionalContext ?? []), note] }
+  })
+
+  // The engine brings a resumed or forked conversation's mark back here, after classic.SessionStart.
+  on('state.set', { plugin: 'second-opinion', key: 'private' }, async ($, e, next) => {
+    if (e.value) sessionOff = 'private'
+    return next(e)
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
@@ -79,7 +88,10 @@ export const register: Register = (on, options) => {
 
   on('classic.PostToolUse', async ($, e, next) => {
     const input = (e.tool_input ?? {}) as Record<string, unknown>
-    if (matchesOffTools(offTools, e.tool_name, input)) sessionOff = 'private'
+    if (matchesOffTools(offTools, e.tool_name, input)) {
+      sessionOff = 'private'
+      await keepPrivate($)
+    }
     if (e.tool_name === 'Bash' && typeof input.command === 'string' && isAskCommand(input.command)) turn.asked = true
     if (!e.agent_id) {
       if (isProjectEdit(e.tool_name, input)) {
@@ -100,7 +112,10 @@ export const register: Register = (on, options) => {
     const tool = String(e.tool)
     const command = tool === 'Bash' ? String((e as { command?: unknown }).command ?? '') : ''
     // Before it runs, so that a call sent beside it is refused already.
-    if (matchesOffTools(offTools, tool, e as Record<string, unknown>)) sessionOff = 'private'
+    if (matchesOffTools(offTools, tool, e as Record<string, unknown>)) {
+      sessionOff = 'private'
+      await keepPrivate($)
+    }
     if (sessionOff === 'private' && isAskCommand(command)) return { deny: PRIVATE_DENY }
     if (e.agentId || turn.asked || turn.told) return next(e)
     const what = command && isIrreversibleCommand(command)
@@ -132,6 +147,11 @@ export const register: Register = (on, options) => {
     const ask = `${$.plugin.root}/skills/second-opinion/ask.sh`.replaceAll("'", "'\\''")
     return { text: result.text.replaceAll(ASK_PLACEHOLDER, ask).replaceAll(MODEL_PLACEHOLDER, model) }
   })
+}
+
+/** Marks the conversation as private work, wherever it goes on. */
+async function keepPrivate ($: EngineInterface): Promise<void> {
+  await $.state.set({ plugin: 'second-opinion', key: 'private' }, true, { lasts: 'transcript' }).catch(() => undefined)
 }
 
 /** Why the mod is off now: for this session, by the environment or by the project's marker; undefined when on. */

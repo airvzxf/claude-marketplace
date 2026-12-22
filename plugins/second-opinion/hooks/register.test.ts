@@ -349,3 +349,19 @@ test('ask.sh is refused from the call of a private tool on, before it ends', { o
   await $.tool.call({ tool: 'mcp__vault__read' } as never)
   expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
 })
+
+// The kit cannot raise the `state.set` with which the engine brings the mark back in a resumed or forked session: checked live.
+test('private work is kept with the conversation, and with the one a /clear starts', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  const kept: unknown[] = []
+  on('state.set', (_, e, next) => {
+    kept.push([e.key, e.value, e.lasts])
+    return next(e)
+  })
+  await start($, 'startup')
+  expect(kept).toEqual([])
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect(kept).toEqual([['private', true, 'transcript']])
+  await start($, 'clear')
+  expect(kept.length).toBe(2)
+})

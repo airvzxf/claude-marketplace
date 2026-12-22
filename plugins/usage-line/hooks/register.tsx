@@ -4,6 +4,8 @@ import type { EngineInterface, Register, RenderNode, RenderViewport, SessionCont
 import type { Account, Limit, Line } from '../types'
 import { AGO, BETWEEN, MUTED, WHITE, ROSE, SHELLS, STATUSES, accountName, accountOf, colorFor, percentOf, effortName, effortOfCommand, isEmpty, mergeLimits, modelName, roomNeeded, statusOf, statusText, textOf, viewOf, widthOf, windowsOf } from './format'
 import type { View } from './format'
+import { aloneWaitMs, bodyOf, briefOf, closeCommand, endNotice, handoffFolder, nameIn, projectOf, questionOf, sendCommand, toolOf, waitNotice } from './notify'
+import type { Ended, Notice } from './notify'
 
 const EMPTY: Line = { account: '', model: '', effort: '', status: '', context: null, limits: [] }
 const line = atom({ plugin: 'usage-line', key: 'line' } as const, EMPTY)
@@ -21,6 +23,14 @@ const FOOTER_PADDING = 4
 const FOOTER_GAP = 2
 const MODE_LABEL = 20
 const SEPARATOR = ' · '
+
+// A notification waits this long, for the session to stay as it is: a prompt answered at once, or a turn
+// that another follows, tells nothing. A turn's end within RECENT_MS of what the person last did is told quietly.
+const ASK_MS = 1000
+const END_MS = 2000
+const RECENT_MS = 10_000
+const NOTIFY_TIMEOUT_MS = 5000
+const TITLES_TAIL = 256 * 1024 // how much of the transcript's end holds the session's name
 
 const contextOf = (context: SessionContextUsage) =>
   context.percent === undefined ? null : { percent: context.percent, tokens: context.tokens ?? 0, window: context.window }
@@ -80,6 +90,28 @@ let looks = 0
 // find the other's `sh` before it becomes `pgrep`. False once the host cannot answer it (no `pgrep`).
 let probe: Promise<string[]> | undefined
 let canProbe = true
+// The desktop notifications: whether the `notifications` option is on, and whether this session sends them
+// (one with a person at the prompt, outside a box).
+let isNotifying = false
+let isTelling = false
+// What the hooks wrote down since the turn started: how it ended, what it asks, the API's error. Each is
+// forgotten once told, so none shows on a later notification.
+let facts: { ended?: Ended; question?: string; tool?: string; error?: string } = {}
+let turnAt = 0
+// When the turn ended, and when the person last sent a prompt or answered one.
+let endedAt = 0
+let inputAt: number | undefined
+// The commands left in the background since the person last wrote, less those that have told their end.
+let leftWork = 0
+let heard: SessionState | undefined
+// The notification to come, and the count of times one was called off: what a slow one found out by then is no longer so.
+let alarm: { cancel: () => void } | undefined
+let calledOff = 0
+// One command at a time: each notification takes the place of the one before, so it waits for that one's id.
+let sending: Promise<void> = Promise.resolve()
+let noticeId: string | undefined
+let isAskShown = false
+let canSend = true
 
 const idOf = (a: Account | undefined) => a?.id ?? ''
 // Each account keeps its windows under its own keys; with no login record, the keys of no account.
@@ -143,6 +175,122 @@ async function look ($: EngineInterface, state?: SessionState['status']) {
   const status = state ?? info?.state?.status ?? ''
   const working = status === 'idle' && (await isWorking($, info?.platform))
   if (n === looks) await show($, { status: statusOf(status, working) })
+}
+
+/** Calls off the notification to come, if any. */
+function callOff () {
+  calledOff++
+  alarm?.cancel()
+  alarm = undefined
+}
+
+/** The session's name, from the end of its transcript; '' when it has none. */
+async function sessionName ($: EngineInterface) {
+  const { transcriptPath } = await $.session.info()
+  if (!transcriptPath) return ''
+  const { size } = await $.fs.stat(transcriptPath)
+  return nameIn(await $.fs.read(transcriptPath, { offset: Math.max(0, size - TITLES_TAIL), length: TITLES_TAIL }))
+}
+
+/** The session's own handoff, when the turn that ended wrote it. */
+async function briefNow ($: EngineInterface) {
+  const home = await $.env.get('HOME')
+  if (!home) return undefined
+  const root = await $.session.root()
+  const real = (await $.fs.stat(root, { resolve: true }).catch(() => undefined))?.realPath ?? root
+  const folder = handoffFolder(await $.env.get('XDG_STATE_HOME'), home, real)
+  const end = `-${(await $.session.id()).slice(0, 8)}.md`
+  const mine = (await $.fs.list(folder).catch(() => []))
+    .filter(entry => entry.kind === 'file' && entry.name.endsWith(end) && entry.mtimeMs >= turnAt)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
+  return mine && briefOf(await $.fs.read(`${folder}/${mine.name}`))
+}
+
+/** Shows a notification in place of the session's last one, unless it is called off before its turn comes. */
+function send ($: EngineInterface, notice: Notice, isAsk: boolean) {
+  const n = calledOff
+  sending = sending.then(async () => {
+    if (n !== calledOff || !canSend) return
+    const [home, root, repo, name] = await Promise.all([
+      $.env.get('HOME'), $.session.root(), $.session.repo().catch(() => null), sessionName($).catch(() => '')
+    ])
+    const body = bodyOf(projectOf(repo?.root, root, home ?? ''), name, notice.detail)
+    if (n !== calledOff) return
+    const { exitCode, stdout } = await $.process.run(sendCommand(notice, body, noticeId), { timeoutMs: NOTIFY_TIMEOUT_MS })
+    const id = /^\d+/.exec(stdout.trim())?.[0]
+    if (exitCode !== 0 || id === undefined) return
+    noticeId = id
+    isAskShown = isAsk
+  }).catch(err => {
+    if (/Executable not found/.test(String(err))) canSend = false // no `notify-send` here: not tried again
+  })
+}
+
+/** Takes the notification of a prompt off the screen, once the person has answered it. */
+function closeAsk ($: EngineInterface) {
+  sending = sending.then(async () => {
+    if (!isAskShown || noticeId === undefined) return
+    isAskShown = false
+    await $.process.run(closeCommand(noticeId), { timeoutMs: NOTIFY_TIMEOUT_MS })
+  }).catch(() => {})
+}
+
+/**
+ * Tells how the turn ended. After a handoff that says the work goes on alone, it waits for the handoff plugin
+ * to start the next session, which calls this off; `isHeld` is that wait over, with nothing started.
+ */
+async function tellEnd ($: EngineInterface, isHeld = false) {
+  const n = calledOff
+  const { ended, error } = facts
+  if (ended === undefined) return
+  const brief = ended.reason === 'answer' ? await briefNow($).catch(() => undefined) : undefined
+  if (brief?.goesOn && !isHeld) {
+    const waitMs = aloneWaitMs(await $.settings.read().catch(() => undefined))
+    if (n !== calledOff) return
+    if (waitMs !== undefined) {
+      alarm = $.clock.after(waitMs - END_MS, () => void tellEnd($, true).catch(() => {}))
+      return
+    }
+    brief.goesOn = false // nothing here starts the next session
+  }
+  const platform = (await $.session.info().catch(() => undefined))?.platform
+  const working = leftWork > 0 && (await isWorking($, platform))
+  const isRecent = inputAt !== undefined && endedAt - inputAt < RECENT_MS
+  if (n !== calledOff) return
+  facts = {}
+  const notice = endNotice(ended, { error, brief, isWorking: working, isRecent })
+  if (notice) send($, notice, false)
+}
+
+/** The person did something here: sent a prompt, or answered one. */
+function noteInput ($: EngineInterface) {
+  void $.clock.now().then(now => (inputAt = now)).catch(() => {})
+}
+
+/** Whether the session waits on the person; a menu they opened themselves is no question. */
+const isAsk = (state: SessionState | undefined) => state?.status === 'waiting' && state.waitingFor !== 'dialog open'
+
+/** Follows the session's state, which alone says when there is something to tell. */
+function hear ($: EngineInterface, state: SessionState) {
+  const before = heard
+  heard = state
+  if (isAsk(before)) {
+    if (isAsk(state) && state.waitingFor === before?.waitingFor) return
+    callOff()
+    closeAsk($)
+    noteInput($)
+    if (!isAsk(state)) facts = { ...facts, question: undefined, tool: undefined }
+  }
+  if (state.status === 'busy') {
+    callOff()
+    // Work again after the end of a turn, even a command with no turn of its own (`/cost`): that end is past.
+    if (before?.status === 'idle') facts.ended = undefined
+  } else if (isAsk(state)) {
+    callOff()
+    alarm = $.clock.after(ASK_MS, () => send($, waitNotice(state.waitingFor, facts), true))
+  } else if (facts.ended !== undefined && alarm === undefined) {
+    alarm = $.clock.after(END_MS, () => void tellEnd($).catch(() => {}))
+  }
 }
 
 /** The account the engine's windows now belong to, or undefined while a request under another may be replacing them. */
@@ -345,10 +493,24 @@ export const register: Register = (on, options) => {
   beatAt = undefined
   syncedAt = undefined
   isSyncing = false
+  callOff()
+  isNotifying = options.notifications === true
+  isTelling = false
+  facts = {}
+  turnAt = 0
+  endedAt = 0
+  inputAt = undefined
+  leftWork = 0
+  heard = undefined
+  noticeId = undefined
+  isAskShown = false
+  canSend = true
 
   on('session.start', async ($, e, next) => {
     timers.forEach(t => t.cancel())
     timers = []
+    // A box shares the settings, and its host tells of it already.
+    isTelling = isNotifying && e.isInteractive && !(await $.env.get('AGENT_BOX_LINKS').catch(() => undefined))
     await sync($).catch(() => {}) // a failed read keeps the line on screen, and the loop still starts
     isInteractive = e.isInteractive
     if (isInteractive) arm($, await $.clock.now())
@@ -358,18 +520,76 @@ export const register: Register = (on, options) => {
   // The status as it changes (a prompt sent, a turn over), drawn at once rather than at the next look.
   // The hooks beneath hear it first: the look, which may ask for the session's children, holds none of them back.
   on('session.state', async ($, e, next) => {
+    if (isTelling) hear($, e)
     const result = await next(e)
     await look($, e.status).catch(() => {})
     return result
   })
 
   on('session.end', ($, e, next) => {
+    callOff()
+    closeAsk($)
+    facts = {}
+    leftWork = 0
+    heard = undefined
+    // After `/clear` or `/resume` the process goes on with another conversation, and no `session.start`
+    // comes for it: the loop goes on too, and the context shows again with that conversation's own.
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      void show($, { context: null }).catch(() => {})
+      return next(e)
+    }
+    isTelling = false
     isInteractive = false
     looks++ // a look still going writes nothing after the end
     timers.forEach(t => t.cancel())
     timers = []
     return next(e)
   })
+
+  // What the notifications tell, written down as it comes; `session.state` says when to tell it.
+  if (isNotifying) {
+    on('prompt.submit', ($, e, next) => {
+      if (e.origin.kind === 'composer') noteInput($)
+      if (e.origin.kind === 'composer' || e.origin.kind === 'bridge' || e.origin.kind === 'channel') leftWork = 0
+      else if (e.origin.kind === 'task-notification') leftWork = Math.max(0, leftWork - 1)
+      return next(e)
+    })
+
+    on('turn.start', async ($, e, next) => {
+      if (e.agentId === undefined) {
+        callOff()
+        facts = {}
+        turnAt = await $.clock.now()
+      }
+      return next(e)
+    })
+
+    on('turn.complete', async ($, e, next) => {
+      if (e.agentId === undefined) {
+        facts.ended = { reason: e.reason, durationMs: e.durationMs, isEmpty: e.answer === '' }
+        endedAt = await $.clock.now()
+      }
+      return next(e)
+    })
+
+    on('classic.StopFailure', ($, e, next) => {
+      if (e.agent_id === undefined) facts.error = e.error
+      return next(e)
+    })
+
+    on('tool.call', ($, e, next) => {
+      if ('run_in_background' in e && e.run_in_background === true) leftWork++
+      return next(e)
+    })
+
+    // A subagent's prompts count too: the person has to answer them. A question asks for permission like any tool.
+    on('classic.PermissionRequest', ($, e, next) => {
+      const isQuestion = e.tool_name === 'AskUserQuestion'
+      facts.question = isQuestion ? questionOf(e.tool_input) : undefined
+      facts.tool = isQuestion ? undefined : toolOf(e.tool_name, e.tool_input)
+      return next(e)
+    })
+  }
 
   // Each request to the model: main's names the effort it is sent at (after any downgrade for the
   // model), and every response, a subagent's too, is a new reading of the windows.

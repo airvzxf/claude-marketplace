@@ -10,7 +10,7 @@ import {
 // of substantial work. Where it did not, once per prompt it tells the main session to get a second opinion from another
 // vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when the model
 // runs the handoff skill or a prompt with work behind it starts a handoff, or, failing those, when a substantial turn ends. A handoff closes the
-// work, so nothing is asked after it. The gates name the `model` setting; the end of a turn, and the handoff of a
+// work, so nothing is asked after it. The gates name the `model` setting; the rule, the end of a turn, and the handoff of a
 // prompt that edited no project file, name the `stopModel` setting, one model or several asked in parallel,
 // which falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
 // for a session after /opinion off or after a tool the offTools setting names as private work, and off where
@@ -52,11 +52,17 @@ export const register: Register = (on, options) => {
   // A resumed or forked session has the rule, or its withdrawal, in its transcript already.
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
-    if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
+    if (e.agent_id) return result
+    if (e.source === 'resume' || e.source === 'fork') {
+      ruleHolds = true
+      return result
+    }
     const off = await offNow($, sessionOff)
     ruleHolds = off ? (sessionOff ? false : undefined) : true
-    if (off) return result
-    return { ...result, additionalContext: [...(result.additionalContext ?? []), startRule(stopModels)] }
+    // A compaction may keep the rule and drop its withdrawal.
+    if (off && !(sessionOff && e.source === 'compact')) return result
+    const note = sessionOff ? ruleOffNote(sessionOff) : startRule(stopModels)
+    return { ...result, additionalContext: [...(result.additionalContext ?? []), note] }
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
@@ -93,6 +99,8 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     const command = tool === 'Bash' ? String((e as { command?: unknown }).command ?? '') : ''
+    // Before it runs, so that a call sent beside it is refused already.
+    if (matchesOffTools(offTools, tool, e as Record<string, unknown>)) sessionOff = 'private'
     if (sessionOff === 'private' && isAskCommand(command)) return { deny: PRIVATE_DENY }
     if (e.agentId || turn.asked || turn.told) return next(e)
     const what = command && isIrreversibleCommand(command)

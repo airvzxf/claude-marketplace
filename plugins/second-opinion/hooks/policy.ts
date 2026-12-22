@@ -118,8 +118,8 @@ export const isHandoffSkill = (tool: string, input: Record<string, unknown>) => 
 /** A shell command that sends its output to a Markdown file. */
 const WRITES_MD = /(?:>|\btee\s)\s{0,3}["']?[^\n;|&]{1,200}\.md\b/
 
-/** A shell command that writes a file from a script (Python's or Node's calls) or edits it in place. */
-const SCRIPT_WRITES = /\.write(?:_text)?\(|\bwriteFile(?:Sync)?\(|\bsed\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*i/
+/** A shell command that writes a file from a script (Python's or Node's calls, not to its own output), edits it in place or copies it. */
+const SCRIPT_WRITES = /(?<!\bstd(?:out|err))\.write(?:_text)?\(|\bwriteFile(?:Sync)?\(|\b(?:sed|perl)\s+(?:-[a-zA-Z]+\s+)*(?:-[a-zA-Z]*i|--in-place)|\bcp\s/
 
 const writesFile = (command: string) => WRITES_MD.test(command) || SCRIPT_WRITES.test(command)
 
@@ -201,7 +201,7 @@ export const startRule = (models: string) =>
   'Second-opinion rule (second-opinion plugin): when a turn produced substantial work (code, a plan, a design, ' +
   `research, a decision or a recommendation), run the second-opinion skill once, with the models \`${models}\`, as ` +
   'soon as the work is ready and before you tell its result: the order is work, opinion, refine, handoff if one is ' +
-  'due, and one final summary. Not for trivial turns.'
+  'due, and one final summary of the whole work, with what is still open for the user. Not for trivial turns.'
 
 /** Takes the rule back once the mod is off for the session. */
 export const ruleOffNote = (off: Off) => '[second-opinion] The second-opinion rule no longer applies in this ' +

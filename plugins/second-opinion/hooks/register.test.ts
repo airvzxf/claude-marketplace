@@ -192,6 +192,7 @@ test('nothing is asked after a handoff; looking at one does not close the work',
   expect((await stop($)).block).toBeUndefined()
   await prompt($)
   await look($, 'Bash', { command: `ls ${HANDOFFS}/*.md 2>/dev/null` })
+  await look($, 'Bash', { command: `python3 -c 'import sys; sys.stdout.write(open("${HANDOFFS}/a.md").read())'` })
   await look($, 'Skill', { skill: 'handoff:handoff' })
   expect((await stop($)).block).toContain('[second-opinion]')
   // A project edit after the handoff opens the work again.
@@ -329,4 +330,22 @@ test('a turn that needs no opinion is told to end on its whole reply', async ($,
   const { block } = await stop($)
   expect(block).toContain('send your last reply again, whole')
   expect(block).not.toContain('without writing anything more')
+})
+
+test('a compaction while off takes the rule back again; a resumed session hears of /opinion off', async ($, on) => {
+  world(on)
+  const say = async () => ((await $.classic.UserPromptSubmit({ prompt: 'go' } as never)).additionalContext ?? []).join('\n')
+  await start($, 'resume')
+  expect(await say()).toBe('')
+  await $.command.run({ command: 'opinion', args: 'off' } as never)
+  expect(await say()).toContain('no longer applies')
+  expect(await start($, 'compact')).toContain('no longer applies')
+  expect(await say()).toBe('')
+})
+
+test('ask.sh is refused from the call of a private tool on, before it ends', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  await prompt($)
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
 })

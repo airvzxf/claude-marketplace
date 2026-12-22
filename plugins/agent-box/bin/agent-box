@@ -174,17 +174,21 @@ finish() {
 }
 
 run_srt() {
-  local x srt pkg entry path real domains=(api.anthropic.com '*.claude.com' claude.ai)
+  local x srt pkg entry path real own=$LINKS domains=(api.anthropic.com '*.claude.com' claude.ai)
   srt=$(readlink -f "$(command -v srt)"); pkg=${srt%/dist/*}
   [ "$pkg" != "$srt" ] || die "$srt is not the one of @anthropic-ai/sandbox-runtime"
   [ ! -e "$HOME/.mmx/config.json" ] && [ -z "${MINIMAX_API_KEY:-}" ] || domains+=(api.minimax.io)
   while IFS= read -r entry; do domains+=("$entry"); done < <(entries "$SETTINGS/srt.domains")
+  LINKS=''
   while IFS= read -r entry; do
-    path=${entry/#\~\//$HOME/}
+    path=$(realpath -ms -- "${entry/#\~\//$HOME/}")   # as written, but without a `/` at the end, `//` or `..`
     real=$(readlink -e "$path") || die "$SETTINGS/srt.read: there is no $entry"
-    case $HOME/ in "${real%/}"/*) die "$SETTINGS/srt.read: $entry would show your whole home folder";; esac
+    # The `/` goes inside the quotes: with it outside, bash does not match a `real` that is `/`.
+    case $(readlink -f "$HOME")/ in "${real%/}/"*) die "$SETTINGS/srt.read: $entry would show your whole home folder";; esac
+    case $(readlink -m "$HOME/.claude/.credentials.json")/ in "${real%/}/"*) die "$SETTINGS/srt.read: $entry would show your login";; esac
     READ+=("$real"); [ "${path#"$HOME"/}" = "$path" ] || link "${path#"$HOME"/}" "$real"
   done < <(entries "$SETTINGS/srt.read")
+  LINKS=$own$(printf %s "$LINKS" | LC_ALL=C sort)$'\n'   # a folder before what is in it, and those of the box before all
   RUN=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/agent-box.XXXXXX")   # srt's proxy sockets: a short path that the box can see
   READ+=("$pkg" "$RUN")
   list() { jq -nc '$ARGS.positional' --args -- "$@"; }

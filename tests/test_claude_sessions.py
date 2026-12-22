@@ -120,8 +120,8 @@ class Parsing(unittest.TestCase):
 
 def session(**kw):
     base = {"status": "busy", "raw_status": "busy", "waiting_for": None,
-            "current": False, "name": "MiniMax M4", "session_id": "2685810d-aaaa",
-            "pid": 4057214, "status_since": 100.0, "title": "MiniMax M4",
+            "current": False, "name": "MiniMax M4", "name_source": "user", "session_id": "2685810d-aaaa",
+            "pid": 4057214, "status_since": 100.0, "title": "MiniMax M4", "project": "minimax-m4",
             "model": "claude-opus-5-5", "effort": "xhigh", "mode": "default",
             "account": "work", "email": None, "owner_mismatch": False,
             "version": "2.1.346", "restart_needed": False, "entrypoint": "cli",
@@ -136,31 +136,125 @@ class Render(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, cs.C, "on", cs.C.on)
 
-    def first_row(self, x, color=False):
+    def first_row(self, x, color=False, short=False, width=120):
         cs.C.on = color
         data = {"generated": 103.0, "sessions": [x], "active_account": None,
                 "newest_installed": None, "update_available": False}
-        return cs.render(data, long=False, width=120).splitlines()[2]
+        return cs.render(data, long=False, width=width, short=short).splitlines()[1 if short else 2]
 
-    def test_status_comes_after_name_and_title(self):
+    def test_folder_then_name_then_status(self):
         line = self.first_row(session())
-        self.assertTrue(line.startswith("  ● MiniMax M4 MiniMax M4 busy "), line)
+        self.assertTrue(line.startswith("  ● minimax-m4 · MiniMax M4 busy "), line)
         self.assertTrue(line.endswith("4057214 2685810d   3s"), line)
-        self.assertLessEqual(cs.dwidth(line), 120)
+        self.assertEqual(cs.dwidth(line), 119)
+
+    def test_short_row_is_folder_name_and_age(self):
+        line = self.first_row(session(), short=True)
+        self.assertRegex(line, r"^  ● minimax-m4 · MiniMax M4 +3s$")
+        self.assertEqual(cs.dwidth(line), 119)
+        self.assertIn("\033[38;5;250mminimax-m4\033[0m · \033[1mMiniMax M4\033[0m",
+                      self.first_row(session(), color=True, short=True))
+
+    def test_ages_line_up_whatever_the_pid(self):
+        self.assertEqual({cs.dwidth(self.first_row(session(pid=pid))) for pid in (7, 86401, 4057214)}, {119})
+
+    def test_the_name_is_yours_then_the_title_then_the_alias(self):
+        alias = {"name": "minimax-m4-3f", "name_source": "derived"}
+        for x, name in ((session(title="Old title"), "MiniMax M4"), (session(**alias, title="A title"), "A title"),
+                        (session(**alias, title=None), "minimax-m4-3f"), (session(name=None, title=" "), "2685810d"),
+                        (session(name="minimax-m4-3f", name_source=None, title="A title"), "A title"),
+                        (session(name="minimax-m4 (box srt-12)", name_source="user", title="A title"), "minimax-m4 (box srt-12)"),
+                        (session(name="minimax-m4"), "minimax-m4")):
+            self.assertIn(f"minimax-m4 · {name} ", self.first_row(x, short=True))
+
+    def test_a_narrow_terminal_keeps_a_part_of_both(self):
+        x = session(project="assembly-from-the-ground-up-x86-64", name="Assembly 64 bits")
+        for short, cut in ((True, "assembly-from-the-ground-up-x86-64 · Assembly 64 b… "), (False, "assembly-fro… · Assembly 64… busy ")):
+            line = self.first_row(x, short=short, width=60)
+            self.assertIn(f"● {cut}", line)
+            self.assertLessEqual(cs.dwidth(line), 60)
 
     def test_waiting_detail_follows_the_status(self):
         x = session(status="waiting", raw_status="waiting", waiting_for="input needed")
-        self.assertIn("◆ MiniMax M4 MiniMax M4 waiting (input needed) ", self.first_row(x))
+        self.assertIn("◆ minimax-m4 · MiniMax M4 waiting (input needed) ", self.first_row(x))
 
     def test_dot_and_status_share_the_status_color(self):
         line = self.first_row(session(), color=True)
-        self.assertIn("\033[1;32m●\033[0m \033[1mMiniMax M4\033[0m "
-                      "\033[36mMiniMax M4\033[0m \033[1;32mbusy\033[0m", line)
+        self.assertIn("\033[1;32m●\033[0m \033[36mminimax-m4\033[0m "
+                      "\033[1mMiniMax M4\033[0m \033[1;32mbusy\033[0m", line)
 
-    def test_a_long_title_is_cut_before_the_status(self):
-        line = self.first_row(session(title="x" * 200))
+    def test_a_long_name_is_cut_before_the_status(self):
+        line = self.first_row(session(name="x" * 200))
         self.assertIn("x… busy ", line)
-        self.assertLessEqual(cs.dwidth(line), 120)
+        self.assertEqual(cs.dwidth(line), 119)    # the ages stay in one column
+
+
+class ProjectName(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.addCleanup(setattr, cs, "HOME", cs.HOME)
+        cs.HOME = self.root / "home"
+
+    def folder(self, path, git=None):
+        d = self.root / path
+        d.mkdir(parents=True, exist_ok=True)
+        if git == "dir":
+            (d / ".git").mkdir()
+        elif git:
+            (d / ".git").write_text(git)
+        return str(d)
+
+    def test_outside_a_repository_it_is_the_folder(self):
+        self.assertEqual(cs.project_name(self.folder("home/notes/flow")), "flow")
+        self.assertEqual([cs.project_name(p) for p in ("/", "")], ["/", "/"])
+
+    def test_inside_a_repository_it_is_its_top(self):
+        self.folder("home/api", "dir")
+        self.assertEqual(cs.project_name(self.folder("home/api/docs/en")), "api")
+        self.assertEqual(cs.project_name(str(self.root / "home/api/gone")), "api")
+
+    def test_a_worktree_is_its_main_repository(self):
+        self.folder("home/api", "dir")
+        for git in (f"gitdir: {self.root}/home/api/.git/worktrees/fix\n", "gitdir: ../../.git/worktrees/fix\n"):
+            self.assertEqual(cs.project_name(self.folder("home/api/.worktree/fix", git)), "api")
+        self.assertEqual(cs.project_name(self.folder("home/api-fix/src")), "src")
+        self.folder("home/api-fix", f"gitdir: {self.root}/home/api/.git/worktrees/api-fix\n")
+        self.assertEqual(cs.project_name(str(self.root / "home/api-fix/src")), "api")
+
+    def test_a_worktree_of_a_bare_repository(self):
+        for i, bare in enumerate(("api/.bare", "api.git")):
+            self.assertEqual(cs.project_name(self.folder(f"home/w{i}", f"gitdir: {self.root}/home/{bare}/worktrees/w{i}\n")), "api")
+
+    def test_a_relative_folder_is_not_looked_up(self):
+        self.folder("home/fix", f"gitdir: {self.root}/home/api/.git/worktrees/fix\n")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root / "home/fix")
+        self.assertEqual([cs.project_name(p) for p in ("", "src")], ["/", "src"])
+
+    def test_a_submodule_is_its_own_folder(self):
+        self.folder("home/api", "dir")
+        self.assertEqual(cs.project_name(self.folder("home/api/lib", "gitdir: ../.git/modules/lib\n")), "lib")
+
+    def test_a_repository_of_the_whole_home_is_not_a_project(self):
+        self.folder("home", "dir")
+        self.folder("", "dir")
+        self.assertEqual(cs.project_name(self.folder("home/notes")), "notes")
+        self.assertEqual(cs.project_name(str(self.root / "home")), "home")
+
+    def test_a_planted_git_file_neither_hangs_nor_drives_the_terminal(self):
+        d = self.folder("home/box")
+        os.mkfifo(d + "/.git")
+        self.assertEqual(cs.project_name(d), "box")
+        os.unlink(d + "/.git")
+        os.symlink("/dev/zero", d + "/.git")
+        self.assertEqual(cs.project_name(d), "box")
+        os.unlink(d + "/.git")
+        self.folder("home/box", "gitdir: /x/a\x1b[2Jb/.git/worktrees/w\n")
+        self.assertEqual(cs.project_name(d), "a[2Jb")
+        self.folder("home/box", "gitdir: //worktrees/w\n")
+        self.assertEqual(cs.project_name(d), "/")
 
 
 class Traps(unittest.TestCase):

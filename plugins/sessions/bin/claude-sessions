@@ -24,7 +24,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.1.8"
+VERSION = "0.2.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -240,6 +240,38 @@ def project_dir(cwd: str) -> Path:
     return CLAUDE_DIR / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
+WORKTREE_RE = re.compile(rb"gitdir: *(\S.*)/worktrees/[^/\n]+\s*\Z")
+
+
+def project_name(cwd: str) -> str:
+    """The folder that tells which project a session is in: the top of its git
+    repository (the main one, for a linked worktree), or its own folder. It
+    only looks at .git, never runs git: the folder may be a box's clone."""
+    p = Path(cwd)
+    name = p.name
+    for d in (p, *p.parents) if p.is_absolute() else ():
+        if d == HOME or d in HOME.parents:    # a repository of dotfiles names no project
+            break
+        git = d / ".git"
+        main = WORKTREE_RE.match(tail(git, 4096))
+        if main:
+            top = Path(os.path.normpath(d / os.fsdecode(main.group(1))))    # api/.git, api/.bare or api.git
+            name = top.parent.name if top.name.startswith(".") else top.name.removesuffix(".git")
+        elif os.path.lexists(git):
+            name = d.name
+        else:
+            continue
+        break
+    return word(name) or "/"
+
+
+def human_name(x: dict) -> str:
+    """The name a person gave the session, else the title Claude Code wrote,
+    else the alias it derives from the folder (claude-marketplace-14)."""
+    alias = x["name_source"] in (None, "derived")    # None: a version that does not say
+    return (None if alias else x["name"]) or word(x["title"]) or x["name"] or x["session_id"][:8]
+
+
 def transcript_info(path: Path) -> dict:
     """Keep the last line of each wanted record type, parse only those."""
     last: dict[str, str] = {}
@@ -429,7 +461,9 @@ def collect(project: str | None, offline: bool = False) -> dict:
             "pid": pid,
             "session_id": sid,
             "name": word(s.get("name")),       # a box chooses this one, the status and what it waits for
+            "name_source": word(s.get("nameSource")),
             "title": t.get("title"),
+            "project": project_name(cwd),
             "cwd": text(cwd) or "",
             "kind": word(s.get("kind")),
             "entrypoint": word(s.get("entrypoint")),
@@ -527,6 +561,14 @@ def one_line(s: str | None) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def names(x: dict, room: int, folder_code: str, sep: str) -> str:
+    """The project's folder, then the session's name, cut to fit the room."""
+    name = human_name(x)
+    folder = clip(x["project"], max(8, room - len(sep) - min(dwidth(name), 12)))
+    name = clip(name, max(8, room - dwidth(folder) - len(sep)))
+    return C.w(folder_code, folder) + sep + C.w("1", name)
+
+
 def render(data: dict, long: bool, width: int, short: bool = False) -> str:
     now = data["generated"]
     ss = data["sessions"]
@@ -554,12 +596,10 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
             code, dot = STATUS_STYLE.get(x["status"], ("0", "?"))
             mark = C.w("1;35", "▶") if x["current"] else " "
             left = f"{mark} {C.w(code, dot)} "
-            name = x["name"] or x["session_id"][:8]
-            right = f" {one_line(os.path.basename(x['cwd'].rstrip('/'))) or '/'}  {ago(x['status_since'], now):>3}"
-            room = width - dwidth(left) - dwidth(right)
-            body = clip(name + " · " + (one_line(x["title"]) or "-"), max(room, 8))
-            pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(right))
-            out.append(left + C.w("1", body) + " " * pad + C.w("90", right.lstrip(" ")))
+            right = f"{ago(x['status_since'], now):>3}"
+            body = names(x, width - dwidth(left) - dwidth(right) - 2, "38;5;250", " · ")
+            pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(right) - 1)
+            out.append(left + body + " " * pad + C.w("90", right))
         return "\n".join(out)
 
     for x in ss:
@@ -568,17 +608,16 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         status = x["status"] + (f" ({x['waiting_for']})" if x["waiting_for"] else "")
         if x["raw_status"] not in STATUS_ORDER:
             status += f" ({x['raw_status']})"
-        name = x["name"] or x["session_id"][:8]
         # The colored dot already tells the status: the word comes last,
-        # after the name and title, in the dot's color.
-        left = f"{mark} {C.w(code, dot)} {C.w('1', name)} "
+        # after the folder and the name, in the dot's color.
+        left = f"{mark} {C.w(code, dot)} "
         tag = " " + C.w(code, status)
         ids = f"{x['pid']:>7} {x['session_id'][:8]}"
         right = f" {ids}  {ago(x['status_since'], now):>3}"
-        room = width - dwidth(left) - dwidth(tag) - dwidth(right)
-        title = clip(one_line(x["title"]) or "-", max(room, 8))
-        pad = max(1, width - dwidth(left) - dwidth(title) - dwidth(tag) - dwidth(right))
-        out.append(left + C.w("36", title) + tag + " " * pad + C.w("90", right.lstrip(" ")))
+        room = width - dwidth(left) - dwidth(tag) - dwidth(right) - 1
+        body = names(x, room, "36", " " if C.on else " · ")    # without color, only a sign tells them apart
+        pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(tag) - dwidth(right))
+        out.append(left + body + tag + " " * pad + C.w("90", right[1:]))
 
         bits = [pretty_model(x["model"]) + (f" {x['effort']}" if x["effort"] else "")]
         if x["mode"] and x["mode"] != "default":

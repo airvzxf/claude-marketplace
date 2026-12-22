@@ -16,7 +16,8 @@ What counts as a problem, for a session the plugin started and nobody wrote in:
   - it is busy with no news for 30 minutes, or waits on a background command
     with no news for 2 hours
 And for any session with `autoContinue` on: its handoff says the work can
-continue alone, and 2 minutes later nobody has resumed it.
+continue alone, and 2 minutes later nobody has resumed it. And for any session
+at all: its transcript cannot be read, so nothing watches it.
 
 Install, from a clone of the repository:
   ln -s "$PWD/tools/handoff-watch/handoff-watch" ~/.local/bin/
@@ -27,8 +28,10 @@ Install, from a clone of the repository:
 It only reads local files: Claude Code's session records and transcripts, which
 are undocumented internals, so every field is read defensively, and the
 handoffs. A box of the agent-box plugin writes some of them, so it skips what
-could hang it: links, pipes and huge files. It needs Linux (/proc), and
-notify-send for the notifications.
+could hang it (links, pipes and huge files), a session that it cannot read does
+not stop the watch of the others, and the command for a session of a box opens
+it inside that box. It needs Linux (/proc), and notify-send for the
+notifications.
 """
 from __future__ import annotations
 
@@ -43,16 +46,18 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION="1.0.1"  # no spaces: the release workflow reads this line
+VERSION="1.1.0"  # no spaces: the release workflow reads this line
 
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")
 HANDOFFS = STATE_HOME / "claude-handoffs"
+BOXES = Path(os.path.realpath(STATE_HOME / "agent-box"))
 TOLD = STATE_HOME / "handoff-watch/told.json"
 
 GRACE = 2 * 60                # the plugin itself needs 10 to 20 s to go on
@@ -65,6 +70,7 @@ MAX_TRANSCRIPT = 512 << 20    # real ones reach some tens of MB
 MAX_LINE = 64 << 20
 MAX_HANDOFF = 1 << 20
 TIME_LIMIT = 30               # systemd stops the service after a minute, and tells nobody
+MAX_TOLD = 10                 # new notifications in one run; the rest wait for the next one
 
 COMMAND = "/handoff:handoff"
 GO_ON = "Go on where you left off."
@@ -73,9 +79,23 @@ SAFE_MODES = ("acceptEdits", "auto", "dontAsk")   # worth repeating in a command
 ALONE_RULE = "the plugin clears the session and resumes it by itself"
 WAITS_FOR_YOU = "handoff: Handoff ready, waiting for you: "
 
-HANDOFF_NAME = re.compile(r"-([0-9a-f]{8})(?:\.claimed-([0-9a-f]{8}))?\.md$")
+# Both names end up in a command, and a box can choose them: nothing in them may read as something else.
+SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+HANDOFF_NAME = re.compile(r"[\w.-]+?-([0-9a-f]{8})(?:\.claimed-([0-9a-f]{8}))?\.md", re.A)
 RESUMED = re.compile(r"<command-args>resume (/.+)/[^/]+\.md unattended</command-args>")
 CONTINUE_ALONE = re.compile(r"^- Continue alone:(.*)$", re.M)
+
+
+class TooSlow(BaseException):
+    """Not an Exception: what skips one bad file or session must not swallow it."""
+
+
+@dataclass
+class Box:
+    """A box of the agent-box plugin: a clone of the project where Claude Code works closed in."""
+    kind: str                  # srt or podman
+    project: str               # github.com/owner/repo
+    clone: str
 
 
 @dataclass
@@ -92,6 +112,9 @@ class Session:
     sid: str
     cwd: str = ""
     name: str = ""
+    box: Box | None = None     # the box it works in
+    unreadable: str = ""       # why its transcript could not be read
+    transcript: Path | None = None
     live: bool = False
     status: str = ""           # idle, busy, waiting, or shell (idle with a background command)
     since: float = 0           # when that status began
@@ -123,6 +146,10 @@ class Problem:
     since: float
     is_fault: bool = True       # False: it stopped where it should, and waits for you
 
+    def __post_init__(self):
+        self.what = shown(self.what, 400)
+        self.how = [(shown(where), shown(what)) for where, what in self.how]
+
 
 # ---------------------------------------------------------------- reading
 
@@ -143,6 +170,13 @@ def open_plain(path: Path, largest: int):
     raise OSError(f"not a plain file, or too large: {path}")
 
 
+def shown(text: str, most: int | None = None) -> str:
+    """One line, without what a terminal obeys or hides: a transcript can hold a line that passes for an instruction."""
+    line = "".join(" " if c.isspace() else c for c in text
+                   if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    return line if most is None or len(line) <= most else line[:most - 1] + "…"
+
+
 def seconds(stamp) -> float:
     try:
         return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
@@ -152,6 +186,19 @@ def seconds(stamp) -> float:
 
 def slug(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def find_boxes() -> dict[str, Box]:
+    """The boxes of agent-box, by the name of the folder that holds their transcripts, or their handoffs."""
+    found = {}
+    for folder, inner, _ in os.walk(BOXES):
+        if "mirror.git" in inner:
+            project = Path(folder)
+            for kind in ("srt", "podman"):
+                clone = str(project / kind / project.name)
+                found[slug(clone)] = Box(kind, str(project.relative_to(BOXES)), clone)
+            inner.clear()             # below it, the box writes
+    return found
 
 
 def is_running(pid: int, started) -> bool:
@@ -228,11 +275,16 @@ def read_entry(x: dict, s: Session) -> None:
             s.alone = False
 
 
+def archived(folder: Path):
+    """Not through a link: a box could show the open handoffs of another project as closed ones."""
+    return () if (folder / "archive").is_symlink() else folder.glob("archive/*.md")
+
+
 def read_handoffs(folders) -> dict[str, list[Handoff]]:
     """The handoffs of these folders, by the first 8 characters of the session that wrote them."""
     found: dict[str, list[Handoff]] = {}
-    for path in (p for folder in folders for p in [*folder.glob("*.md"), *folder.glob("archive/*.md")]):
-        name = HANDOFF_NAME.search(path.name)
+    for path in (p for folder in folders for p in [*folder.glob("*.md"), *archived(folder)]):
+        name = HANDOFF_NAME.fullmatch(path.name)
         if not name:
             continue
         is_open = path.parent.name != "archive"
@@ -263,8 +315,8 @@ def last_news(transcript: Path) -> float:
 
 
 def collect(now: float) -> list[Session]:
-    """Every live session, and those of the last day that worked alone or left an open handoff."""
-    handoffs = read_handoffs(HANDOFFS.glob("*"))
+    """Every live session, and those of the last days that worked alone or left an open handoff."""
+    handoffs, boxes = read_handoffs(HANDOFFS.glob("*")), find_boxes()
     records = {}
     for path in (CLAUDE_DIR / "sessions").glob("*.json"):
         r = read_json(path)
@@ -273,7 +325,9 @@ def collect(now: float) -> list[Session]:
 
     paths, replaced = {}, set()
     for path in (CLAUDE_DIR / "projects").glob("*/*.jsonl"):
-        sid = path.stem
+        sid, folder = path.stem, path.parent.name
+        if not SESSION_ID.fullmatch(sid) or (folder.startswith(slug(f"{BOXES}/")) and folder not in boxes):
+            continue                  # not a session, or one of a box that is gone
         is_waiting = any(h.is_open and h.alone for h in handoffs.get(sid[:8], []))
         try:
             is_recent = now - path.stat().st_mtime < RECENT
@@ -297,24 +351,31 @@ def collect(now: float) -> list[Session]:
                     waiting_for=str(r.get("waitingFor") or ""), replaced=sid in replaced,
                     handoffs=handoffs.get(sid[:8], []))
         if sid in paths:
+            s.transcript, s.box = paths[sid], boxes.get(paths[sid].parent.name)
             try:
+                s.last_news = last_news(paths[sid])
                 read_transcript(paths[sid], s)
             except OSError:
                 continue
-            s.last_news = last_news(paths[sid])
-        if s.folder and s.folder.parent != HANDOFFS:   # it ran with another XDG_STATE_HOME
+            except Exception as err:                   # its fields are not what they were, or a box planted them
+                s.unreadable = repr(err)
+        if s.box:                                      # where it is, whatever its transcript says
+            s.cwd = s.box.clone
+        elif s.folder and s.folder.parent != HANDOFFS: # it ran with another XDG_STATE_HOME
             s.handoffs = read_handoffs([s.folder]).get(sid[:8], [])
-        if s.live or os.path.isdir(s.cwd):             # without its folder there is nothing to resume
+        if s.live or s.unreadable or os.path.isdir(s.cwd):   # without its folder there is nothing to resume
             sessions.append(s)
     return sessions
 
 
 # ---------------------------------------------------------------- judging
 
-def command(s: Session, prompt: str, *flags: str) -> str:
-    if s.mode in SAFE_MODES:
-        flags = (*flags, "--permission-mode", s.mode)
-    return f"cd {shlex.quote(s.cwd)} && {shlex.join(['claude', *flags, prompt])}"
+def command(s: Session, *args: str) -> str:
+    """Opens Claude Code where this session works: one of a box must not go on outside of it."""
+    if s.box:
+        return shlex.join(["agent-box", "open", s.box.kind, *args])
+    mode = ["--permission-mode", s.mode] if s.mode in SAFE_MODES else []
+    return f"cd {shlex.quote(s.cwd)} && {shlex.join(['claude', *mode, *args])}"
 
 
 def resume_handoff(s: Session, path: Path) -> str:
@@ -322,22 +383,26 @@ def resume_handoff(s: Session, path: Path) -> str:
 
 
 def resume_session(s: Session) -> str:
-    return command(s, GO_ON, "--resume", s.sid)
+    return command(s, "--resume", s.sid, GO_ON)
 
 
 def check(s: Session, now: float, awake: float = 0) -> Problem | None:
     """What this session needs from its person, if anything; awake is when the machine last woke up."""
     h = s.handoff
     since = max(s.since, h.written if h else 0) if s.live else (h.written if h else s.last_news)
-    here, new = "in its terminal", "in a new terminal"
+    here, new = "in its terminal", "in a new terminal" + (f", from your own clone of {s.box.project}" if s.box else "")
+    apart = f"close it and {new}" if s.box and s.live else new     # a box opens once
     is_working = s.live and s.status in ("busy", "shell")
 
+    if s.unreadable:
+        return None if s.replaced else Problem(f"unreadable:{s.sid}", f"cannot be read, so nothing watches it: {s.unreadable}",
+                                               [("its transcript", str(s.transcript))], since or now)
     if h and h.is_open and h.alone and (s.enabled or s.alone) and s.status not in ("busy", "waiting"):
         # A background command wakes the session when it ends, so it may still go on.
         if now - since < (SILENT_BUSY if s.status == "shell" else GRACE):
             return None
         why = s.notice or ("its session closed first" if not s.live else "no reason was given")
-        how = [(new, resume_handoff(s, h.path))]
+        how = [(apart, resume_handoff(s, h.path))]
         if s.live:
             how.insert(0, (here, f"/clear, and then: {COMMAND} resume {h.path}"))
         return Problem(f"not-resumed:{h.path.name}", f"left its next task ready, but did not go on: {why}", how, since)
@@ -346,7 +411,7 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
     if h and not is_working and s.status != "waiting":
         if h.is_open and not h.alone:
             return Problem(f"ready:{h.path.name}", f"stopped and waits for you: {h.why or s.notice or 'see its handoff'}",
-                           [(new, resume_handoff(s, h.path))], since, is_fault=False)
+                           [(apart, resume_handoff(s, h.path))], since, is_fault=False)
         return None
 
     if not s.live:
@@ -368,7 +433,7 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
         what = "is busy, with no news" if s.status == "busy" else "waits on a background command, with no news"
         return Problem(f"silent:{s.sid}:{since:.0f}", what,
                        [(here, f"press Esc, and then: {GO_ON}"),
-                        ("if it does not react, close it and in a new terminal", resume_session(s))], since)
+                        (f"if it does not react, close it and {new}", resume_session(s))], since)
     if now - since < (LIMIT_RESETS if s.resumes else GRACE):
         return None
     return Problem(f"stopped:{s.sid}:{s.since:.0f}",
@@ -385,13 +450,13 @@ def ago(then: float, now: float) -> str:
 
 
 def title_of(s: Session) -> str:
-    folder = Path(s.cwd).name or "?"
-    return f"{s.name} · {folder} · {s.sid[:8]}" if s.name else f"{folder} · {s.sid[:8]}"
+    folder = (Path(s.cwd).name or "?") + (f" ({s.box.kind} box)" if s.box else "")
+    return shown(" · ".join(filter(None, (shown(s.name, 80), folder, s.sid[:8]))))
 
 
 def notify(title: str, body: str) -> None:
     subprocess.run(["notify-send", "--app-name=handoff-watch", "--urgency=critical", "--icon=dialog-warning",
-                    title, html.escape(body, quote=False)], check=True, timeout=20)
+                    "--", title, html.escape(body, quote=False)], check=True, timeout=20)
 
 
 def tell_new(problems: list[tuple[str, str, str]], state: dict, is_complete: bool = True) -> None:
@@ -399,9 +464,7 @@ def tell_new(problems: list[tuple[str, str, str]], state: dict, is_complete: boo
     told = set(state.get("told") or [])
     kept = {key for key, _, _ in problems if key in told} if is_complete else set(told)
     try:
-        for key, title, body in problems:
-            if key in told:
-                continue
+        for key, title, body in [p for p in problems if p[0] not in told][:MAX_TOLD]:
             print(f"{title}: {body}".replace("\n", " | "), flush=True)
             notify(title, body)   # if it fails, the next run tries again
             kept.add(key)
@@ -413,15 +476,15 @@ def tell_new(problems: list[tuple[str, str, str]], state: dict, is_complete: boo
 
 
 def find_faults(now: float, awake: float) -> list[tuple[str, str, str]]:
-    """The (key, title, body) of each fault. It gives up after TIME_LIMIT."""
+    """The (key, title, body) of each fault, those of the boxes last. It gives up after TIME_LIMIT."""
     def give_up(*_):
-        raise RuntimeError(f"it took more than {TIME_LIMIT} s")   # a TimeoutError is an OSError: it would skip one file
+        raise TooSlow(f"it took more than {TIME_LIMIT} s")
 
     faults = []
     signal.signal(signal.SIGALRM, give_up)
     signal.alarm(TIME_LIMIT)
     try:
-        for s in collect(now):
+        for s in sorted(collect(now), key=lambda s: s.box is not None):
             p = check(s, now, awake)
             if p and p.is_fault:
                 how = "\n".join(f"{where[0].upper()}{where[1:]}:\n{what}" for where, what in p.how)
@@ -440,7 +503,7 @@ def watch(now: float) -> None:
     state["ran"] = now
     try:
         problems = find_faults(now, state.get("awake", 0))
-    except Exception as err:      # a watcher that breaks must not go quiet
+    except (Exception, TooSlow) as err:      # a watcher that breaks must not go quiet
         tell_new([(f"broken:{err!r}", "handoff-watch is broken",
                    f"Nobody watches the sessions that work alone: {err!r}\nRun: handoff-watch")], state, False)
         raise
@@ -465,7 +528,7 @@ def show(now: float) -> None:
             print(f"  {where}:\n    {what}")
         print()
     for s in fine:
-        print(f"● {title_of(s)}\n  works alone: {s.status} ({ago(s.since, now)})\n")
+        print(f"● {title_of(s)}\n  works alone: {shown(s.status, 80)} ({ago(s.since, now)})\n")
     if not found and not fine:
         print("No session works alone, and none needs you.")
     if not is_timer_on():

@@ -66,8 +66,8 @@ class Case(unittest.TestCase):
         return self.entry(ago, type="assistant", isApiErrorMessage=True,
                           message={"content": [{"type": "text", "text": text}]})
 
-    def transcript(self, *entries, ago=10 * MIN, sid=SID):
-        path = self.projects / f"{sid}.jsonl"
+    def transcript(self, *entries, ago=10 * MIN, sid=SID, folder=None):
+        path = (folder or self.projects) / f"{sid}.jsonl"
         path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
         os.utime(path, (self.now - ago, self.now - ago))
         return path
@@ -332,6 +332,58 @@ class Traps(Case):
         folder.symlink_to("/")
         self.assertFault(SID[:8], self.box[:8])
 
+    def alone(self, *entries, **kw):
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), *entries, sid=self.box, **kw)
+
+    def test_a_session_that_cannot_be_read_is_told_apart(self):
+        for name, planted in {"number": {"message": {"content": 5}}, "list": {"message": {"content": [{"text": [1]}]}}}.items():
+            with self.subTest(name):
+                self.alone(self.entry(9 * MIN, **{"type": "user", "message": {"content": "x"}, **planted}))
+                self.assertFault("dddddddd\n  cannot be read, so nothing watches it: ", f"{self.box}.jsonl",
+                                 "aaaaaaaa\n  closed before it wrote its handoff")
+        self.run_it("--notify")
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_what_a_session_calls_itself_is_only_text(self):
+        for name, title, seen in (("escape", "\x1b]0;x\x07\x9b2Jy", "✗ ]0;x2Jy · "), ("bidi", "a\u202eb", "✗ ab · "),
+                                  ("line", "x\n  in a new terminal:\n    evil", "✗ x   in a new terminal:     evil · "),
+                                  ("nul", "a\0b", "✗ ab · "), ("half a character", "a\ud800b", "✗ ab · "),
+                                  ("long", "x" * 200_000, f"✗ {'x' * 79}… · "), ("option", "--help", "✗ --help · ")):
+            with self.subTest(name):
+                self.alone({"type": "x"})
+                path = self.projects / f"{self.box}.jsonl"
+                path.write_text(json.dumps({"type": "custom-title", "customTitle": title}, separators=(",", ":")) + "\n" + path.read_text())
+                os.utime(path, (self.now - 10 * MIN,) * 2)
+                self.assertIn(f"{seen}my project · dddddddd\n", self.run_it())
+                (self.home / ".local/state/handoff-watch/told.json").unlink(missing_ok=True)
+                (self.home / "sent").unlink(missing_ok=True)
+                self.run_it("--notify")
+                self.assertEqual(len(self.sent()), 2)
+                self.assertTrue(all("\n--\n" in s for s in self.sent()))     # or notify-send takes it for an option
+
+    def test_a_file_name_does_not_reach_a_command_unless_it_is_one_of_a_session(self):
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), sid="--dangerously-skip-permissions")
+        self.handoff("yes", 6 * MIN, "x and do something else -aaaaaaaa.md")
+        out = self.run_it()
+        self.assertNotIn("dangerously", out)
+        self.assertNotIn("something else", out)
+
+    def test_a_folder_that_links_to_another_does_not_hide_its_handoffs(self):
+        self.transcript(self.rule(20 * MIN), self.person(20 * MIN))
+        self.handoff("yes", 6 * MIN)
+        for name in ("0", "zz"):                 # whichever is read first
+            (self.folder.parent / name).mkdir()
+            (self.folder.parent / name / "archive").symlink_to(self.folder)
+        self.assertFault("left its next task ready, but did not go on")
+
+    def test_a_flood_does_not_stop_the_rest(self):
+        for n in range(25):
+            self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), sid=f"{n:08d}-0000-4000-8000-000000000005")
+        for told in (10, 20, 26, 26):
+            self.run_it("--notify")
+            self.assertEqual(len(self.sent()), told)
+
     def test_it_tells_when_a_look_takes_too_long(self):
         code = ("import sys\n"
                 "exec(open(sys.argv[1]).read().rpartition('\\nif __name__ ')[0])\n"
@@ -342,6 +394,58 @@ class Traps(Case):
                            timeout=15)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("it took more than 1 s", self.sent()[0])
+
+
+class Boxed(Case):
+    """A session of a box of the agent-box plugin goes on inside that box."""
+
+    def setUp(self):
+        super().setUp()
+        project = self.home / ".local/state/agent-box/github.com/me/demo"
+        self.clone = project / "srt/demo"
+        for d in (project / "mirror.git", self.clone):
+            d.mkdir(parents=True)
+        name = re.sub(r"[^A-Za-z0-9]", "-", str(self.clone))
+        self.boxed, self.briefs = self.projects.parent / name, self.folder.parent / name
+        self.boxed.mkdir()
+        self.outside, self.cwd = self.cwd, self.clone
+        self.where = "in a new terminal, from your own clone of github.com/me/demo:\n    agent-box open srt "
+
+    def start(self, *entries):
+        inside = self.home / ".local/state/agent-box/github.com/me/demo/srt/home/.local/state/claude-handoffs" / self.boxed.name
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN, inside), *entries, folder=self.boxed)
+
+    def test_the_commands_open_the_box(self):
+        self.start({"type": "permission-mode", "permissionMode": "auto", "sessionId": SID})
+        self.assertFault("✗ demo (srt box) · aaaaaaaa\n", f"{self.where}--resume {SID} 'Go on where you left off.'\n")
+        path = self.handoff("yes", 6 * MIN, folder=self.briefs)
+        self.assertFault("its session closed first", f"{self.where}'/handoff:handoff resume {path}'\n")
+        self.live("idle", 5 * MIN)
+        self.assertFault(f"  in its terminal:\n    /clear, and then: /handoff:handoff resume {path}\n", f"  close it and {self.where}")
+        self.handoff("no (waits for Q1)", 6 * MIN, folder=self.briefs)
+        self.assertIn(f"waits for you: waits for Q1 (5 min)\n  close it and {self.where}", self.run_it())
+
+    def test_its_transcript_does_not_say_where_it_is(self):
+        self.cwd = self.outside
+        self.start()
+        self.assertFault(self.where)
+        self.assertNotIn("cd ", self.run_it())
+
+    def test_quiet_when_the_box_is_gone(self):
+        self.cwd = self.outside
+        self.start()
+        self.clone.rename(self.home / "trash")
+        self.assertQuiet()
+        (self.home / ".local/state/agent-box/github.com/me/demo").rename(self.home / "more trash")
+        self.assertQuiet()
+
+    def test_the_sessions_outside_are_told_first(self):
+        for n in range(12):
+            self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), folder=self.boxed, sid=f"{n:08d}-0000-4000-8000-000000000005")
+        self.cwd = self.outside
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+        self.run_it("--notify")
+        self.assertIn(f"claude --resume {SID}", self.sent()[0])
 
 
 class Contract(unittest.TestCase):
@@ -355,6 +459,12 @@ class Contract(unittest.TestCase):
         self.assertIn(rule, RULE)
         self.assertIn("Handoff ready, waiting for you: ${why.reason}. ${why.path}", register)
         self.assertIn("args: `resume ${path} unattended`", register)
+
+    def test_with_agent_box(self):
+        script = (ROOT / "plugins/agent-box/bin/agent-box").read_text()
+        for line in ("agent-box open srt|podman [claude arguments...", "MIRROR=$BOXES/$ID/mirror.git", "W=$BOXES/$ID/$KIND",
+                     "REPO=$W/$NAME", "NAME=${ID##*/}", 'BOXES=$(readlink -f "$STATE/agent-box")'):
+            self.assertIn(line, script)
 
     def test_version_is_where_the_release_reads_it(self):
         self.assertRegex(SCRIPT.read_text(), r'(?m)^VERSION="\d+\.\d+\.\d+"')

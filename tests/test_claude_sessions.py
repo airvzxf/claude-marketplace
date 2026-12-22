@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -174,14 +175,23 @@ class Traps(unittest.TestCase):
         records = self.home / ".claude/sessions"
         for d in (self.agents, records):
             d.mkdir(parents=True)
-        (records / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "box", "cwd": tmp.name}))
+        self.record = {"pid": os.getpid(), "sessionId": "box", "cwd": tmp.name}
+        self.record_file = records / "1.json"
+        self.record_file.write_text(json.dumps(self.record))
         self.transcript, self.meta = self.projects / "box.jsonl", self.agents / "agent-1.meta.json"
 
-    def listed(self):
-        r = subprocess.run(["python3", "-B", str(SCRIPT), "--json", "--offline"], capture_output=True, text=True,
-                           timeout=15, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+    def run_it(self, *args):
+        r = subprocess.run(["python3", "-B", str(SCRIPT), "--offline", *args], capture_output=True, text=True,
+                           timeout=15, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        return json.loads(r.stdout)["sessions"][0]
+        return r.stdout
+
+    def listed(self):
+        return json.loads(self.run_it("--json"))["sessions"][0]
+
+    def write(self, **records):
+        self.transcript.write_text("".join(json.dumps({"type": k.replace("_", "-"), **v}, separators=(",", ":")) + "\n"
+                                           for k, v in records.items()))
 
     def test_plain_files_are_read(self):
         self.transcript.write_text('{"type":"custom-title","customTitle":"Demo"}\n')
@@ -205,6 +215,41 @@ class Traps(unittest.TestCase):
                         self.assertIsNone(self.listed()["title"])
                     finally:
                         trap.unlink()
+
+
+    def test_fields_of_another_kind_count_as_missing(self):
+        (self.agents / "agent-1.meta.json").write_text('{"description": 5, "model": {}}')
+        for odd in (5, [1], {"a": 1}, True):
+            with self.subTest(odd):
+                self.write(custom_title={"customTitle": odd}, last_prompt={"lastPrompt": odd}, api_request={"params": odd},
+                           session_owner={"accountUuid": odd}, permission_mode={"permissionMode": odd}, pr_link={"prNumber": str(odd)})
+                x = self.listed()
+                self.assertEqual([x[k] for k in ("title", "last_prompt", "model", "mode", "pr")], [None] * 5)
+                self.run_it("--long")
+        self.write(api_request={"params": {"model": odd, "output_config": 5}})
+        self.assertIsNone(self.listed()["model"])
+        self.transcript.write_text('{"type":"custom-title","customTitle":' + "[" * 100_000 + "\n")
+        self.assertIsNone(self.listed()["title"])
+
+    def test_nothing_it_shows_can_drive_the_terminal(self):
+        bad = "a\x1b]0;x\x07\x9b2J\u202eb\nc\ud800"
+        self.record_file.write_text(json.dumps({**self.record, "cwd": "/x/y\n  z"}))
+        for form in ("--long", "--short"):
+            self.assertIn("y z", self.run_it(form))
+        self.write(api_request={"params": {"model": "x" * 100_000}})
+        self.record_file.write_text(json.dumps(self.record))
+        self.assertLess(len(self.run_it()), 2000)
+        self.write(custom_title={"customTitle": bad}, last_prompt={"lastPrompt": bad}, permission_mode={"permissionMode": bad},
+                   api_request={"params": {"model": bad, "output_config": {"effort": bad}}})
+        self.record_file.write_text(json.dumps({**self.record, **dict.fromkeys(
+            ("name", "status", "waitingFor", "kind", "entrypoint"), bad), "version": "2.²." + bad}))
+        clean = "a]0;x2Jb c"
+        for args in (["--long"], ["--short"]):
+            out = self.run_it(*args)
+            self.assertIn(clean, out)
+            self.assertEqual([c for c in out if c != "\n" and unicodedata.category(c) in ("Cc", "Cf", "Cs")], [])
+            self.assertNotIn("\nc", out)
+        self.assertEqual(self.listed()["name"], clean)
 
 
 class Version(unittest.TestCase):

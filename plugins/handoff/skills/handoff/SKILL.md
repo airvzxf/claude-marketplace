@@ -132,9 +132,9 @@ work:
 ### Step 1: reach a clean point
 
 - Do not start anything new. Finish or back out the step in progress.
-- Whatever can still change the work comes before the handoff: a second
-  opinion or another review, its experiments and the changes it brings. A
-  handoff written before them has the wrong status, questions and next step.
+- Whatever can still change the work comes before the handoff: a review
+  still to come, its experiments and the changes it brings. A handoff written
+  before them has the wrong status, questions and next step.
 - Run the project's real checks for what was done (tests, build, lint, or
   the command that proves the feature works) and keep their exact result.
   Never write "done" or "passing" for something you did not run in this

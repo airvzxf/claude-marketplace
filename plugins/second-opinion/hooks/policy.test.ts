@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  isAskCommand, isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf
+  isAskCommand, isHandoffSkill, isHandoffStep, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf
 } from './policy'
 
 test('irreversible shell steps are recognised wherever they sit in a command line', async () => {
@@ -100,9 +100,10 @@ test('handoff steps are recognised by the handoff folder', async () => {
   expect(isHandoffStep('Write', { file_path: `${d}/20261211-090000-abcd1234.md` })).toBe(true)
   expect(isHandoffStep('Edit', { file_path: `${d}/20261211-090000-abcd1234.md` })).toBe(true)
   expect(isHandoffStep('Edit', { file_path: `${d}/archive/a.claimed-abcd1234.md` })).toBe(false)
-  expect(isHandoffStep('Skill', { skill: 'handoff:handoff' })).toBe(true)
-  expect(isHandoffStep('Skill', { skill: 'handoff:handoff', args: 'resume a.md' })).toBe(false)
-  expect(isHandoffStep('Skill', { skill: 'commit' })).toBe(false)
+  expect(isHandoffStep('Bash', { command: `ls ${d}; cat ${d}/a.md` })).toBe(false)
+  expect(isHandoffSkill('Skill', { skill: 'handoff:handoff' })).toBe(true)
+  expect(isHandoffSkill('Skill', { skill: 'handoff:handoff', args: 'resume a.md' })).toBe(false)
+  expect(isHandoffSkill('Skill', { skill: 'commit' })).toBe(false)
   expect(isHandoffStep('Read', { file_path: `${d}/20261211-090000-abcd1234.md` })).toBe(false)
   expect(isHandoffStep('Bash', { command: 'git status --short' })).toBe(false)
   expect(isHandoffStep('Write', { file_path: '/work/app/docs/handoff.md' })).toBe(false)

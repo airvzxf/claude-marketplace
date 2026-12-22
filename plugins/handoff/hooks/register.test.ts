@@ -189,7 +189,7 @@ test('a question that the new handoff no longer asks is told to the model once, 
     tool_name: 'Bash', tool_input: {}, tool_response: '', tool_use_id: 't', session_id: 'bbbbbbbb-0000'
   } as never)).additionalContext ?? []
 
-  expect((await write())[0]).toContain('- Q1: ¿El informe va en euros o en pesos?')
+  expect((await write())[0]).toContain('- Q1 (it blocked work): ¿El informe va en euros o en pesos?')
   expect(await write()).toEqual([])
   // Written again in this session: compared with this session's earlier one.
   files[`${FOLDER}/archive/20261221-120000-bbbbbbbb.md`] = asks(`${euros}\n- **Q2** (discussion): ¿Borramos el archivo viejo?`)

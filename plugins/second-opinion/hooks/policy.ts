@@ -11,7 +11,7 @@ export type Turn = {
   worked: boolean
   /** Tool calls of the main loop during this prompt, those that handle a handoff apart. */
   calls: number
-  /** A handoff was started during this prompt: it closes the work, so nothing is asked after it. */
+  /** A handoff was written during this prompt, with no project edit since: it closes the work, so nothing is asked after it. */
   closed: boolean
 }
 
@@ -21,7 +21,7 @@ export const freshTurn = (): Turn => ({ asked: false, told: false, worked: false
  * From how many tool calls a prompt that edited no project file has work behind its handoff: research, a plan, or
  * edits made from the shell. In 246 real handoffs without an edit, every one that went on to get an opinion had at least 5.
  */
-export const WORK_CALLS = 4
+export const WORK_CALLS = 5
 
 /** The prompt did work that a handoff would close: project edits, enough tool calls, or a subagent's work. */
 export const hasWork = (turn: Turn) => turn.worked || turn.calls >= WORK_CALLS
@@ -29,7 +29,7 @@ export const hasWork = (turn: Turn) => turn.worked || turn.calls >= WORK_CALLS
 /** How much a finished tool call adds to `calls`. */
 export function callsOf (tool: string, input: Record<string, unknown>): number {
   if (tool === 'Agent' || tool === 'Task') return WORK_CALLS
-  return isHandoffStep(tool, input) || (tool === 'Read' && HANDOFFS.test(String(input.file_path))) ? 0 : 1
+  return HANDOFFS.test(String(input.file_path ?? input.command ?? '')) || isHandoffSkill(tool, input) ? 0 : 1
 }
 
 export const DEFAULT_MODEL = 'gemini-4-neon-high'
@@ -111,19 +111,26 @@ export const isAskCommand = (command: string) => commandsOf(command).some(part =
 
 const HANDOFFS = /\/claude-handoffs\//
 
+/** The model runs the handoff skill to write one, not to resume one. */
+export const isHandoffSkill = (tool: string, input: Record<string, unknown>) => tool === 'Skill' &&
+  /(?:^|:)handoff$/.test(String(input.skill)) && !/^\s*resume\b/.test(String(input.args ?? ''))
+
+/** A shell command that sends its output to a Markdown file. */
+const WRITES_MD = /(?:>|\btee\s)\s{0,3}["']?[^\n;|&]{1,200}\.md\b/
+
 /**
- * A tool call that starts, writes or moves a handoff: the handoff skill, or a call on the `claude-handoffs` folder
- * where it keeps them. Resuming one is not: neither the skill's `resume` nor a call on a claimed copy.
+ * A tool call that prepares, moves or writes a handoff in the `claude-handoffs` folder, where the handoff skill keeps
+ * them. Looking at the folder is not one, nor is resuming: a call on a claimed copy.
  */
 export function isHandoffStep (tool: string, input: Record<string, unknown>): boolean {
-  if (tool === 'Skill') return /(?:^|:)handoff$/.test(String(input.skill)) && !/^\s*resume\b/.test(String(input.args ?? ''))
   const target = tool === 'Bash' ? input.command : tool === 'Write' || tool === 'Edit' ? input.file_path : undefined
-  return typeof target === 'string' && HANDOFFS.test(target) && !target.includes('.claimed-')
+  if (typeof target !== 'string' || !HANDOFFS.test(target) || target.includes('.claimed-')) return false
+  return tool !== 'Bash' || /\b(?:mkdir|mv)\s/.test(target) || WRITES_MD.test(target)
 }
 
-/** A handoff step that writes one, or runs the skill that does, not one that only looks at the folder or moves files. */
+/** A handoff step that writes one. */
 export const isHandoffWrite = (tool: string, input: Record<string, unknown>) => isHandoffStep(tool, input) &&
-  (tool !== 'Bash' || /(?:>|\btee\s)\s{0,3}["']?[^\n;|&]{1,200}\.md\b/.test(String(input.command)))
+  (tool !== 'Bash' || WRITES_MD.test(String(input.command)))
 
 /** A tool call that edits a file of the project, not a handoff, a memory or a scratch file. */
 export function isProjectEdit (tool: string, input: Record<string, unknown>): boolean {
@@ -180,7 +187,7 @@ export const stopNote = (models: string) =>
   '[second-opinion] Before ending this turn: if it produced substantial work (code, a plan, a design, research, ' +
   `a decision or a recommendation) that has not had a second opinion, ${how(models)} ` +
   'That reply replaces the one you just gave, so it repeats what still holds. ' +
-  'If the turn was trivial (a status report, a handoff, a short answer, chat), end it now without writing ' +
+  'If the turn was trivial (a status report, a short answer, chat), end it now without writing ' +
   'anything more. This note comes once per prompt.'
 
 /** Why the mod is off, in a word, or undefined when it is on. */

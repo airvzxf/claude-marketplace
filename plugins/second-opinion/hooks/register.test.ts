@@ -159,18 +159,23 @@ const skill = ($: Engine, args?: string) =>
 test('work without a project edit is gated at its handoff too, with the models of the end of a turn', { options: { stopModel: 'MiniMax-M4-medium gemini-4-neon-high' } }, async ($, on) => {
   world(on)
   await prompt($)
-  for (let i = 0; i < 3; i++) await look($)
-  expect((await skill($)).deny).toBeUndefined()
+  // Few calls: a handoff typed by a person goes on; one the model starts is asked about, below.
+  for (let i = 0; i < 4; i++) await look($)
+  await look($, 'Read', { file_path: `${HANDOFFS}/a.md` })
+  expect((await bash($, `mkdir -p "${HANDOFFS}/archive"`)).deny).toBeUndefined()
   await look($)
+  expect((await bash($, `ls ${HANDOFFS}/*.md 2>/dev/null; cat ${HANDOFFS}/a.md`)).deny).toBeUndefined()
   // Resuming one is not writing one, by the skill, by hand, or when an answer is noted in the claimed copy.
   expect((await skill($, 'resume /h/a.md unattended')).deny).toBeUndefined()
   expect((await bash($, `mv ${HANDOFFS}/a.md ${HANDOFFS}/archive/a.claimed-abcd1234.md`)).deny).toBeUndefined()
   expect((await skill($, 'note for later')).deny).toContain('`<brief> MiniMax-M4-medium gemini-4-neon-high`')
   expect((await skill($, 'note for later')).deny).toBeUndefined()
+  await prompt($)
+  expect((await skill($)).deny).toContain('about to write a handoff')
   // What a subagent found is work.
   await prompt($)
   await look($, 'Agent', { prompt: 'x' })
-  expect((await skill($)).deny).toContain('about to write a handoff')
+  expect((await bash($, `mkdir -p "${HANDOFFS}/archive"`)).deny).toContain('about to write a handoff')
 })
 
 test('nothing is asked after a handoff; looking at one does not close the work', async ($, on) => {
@@ -183,7 +188,13 @@ test('nothing is asked after a handoff; looking at one does not close the work',
   expect((await stop($)).block).toBeUndefined()
   await prompt($)
   await look($, 'Bash', { command: `ls ${HANDOFFS}/*.md 2>/dev/null` })
+  await look($, 'Skill', { skill: 'handoff:handoff' })
   expect((await stop($)).block).toContain('[second-opinion]')
+  // A project edit after the handoff opens the work again.
+  await prompt($)
+  await look($, 'Write', { file_path: `${HANDOFFS}/20261211-090000-abcd1234.md` })
+  await edit($)
+  expect((await stop($, 'Done.')).block).toContain('[second-opinion]')
 })
 
 test('a handoff is not gated without project edits, nor after the opinion', async ($, on) => {

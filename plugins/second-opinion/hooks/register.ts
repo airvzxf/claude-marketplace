@@ -1,13 +1,13 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
   ASK_PLACEHOLDER, callsOf, DEFAULT_MIN_REPLY_CHARS, DEFAULT_MODEL, freshTurn, gateNote, handoffNote, hasWork,
-  isAskCommand, isHandoffStep, isHandoffWrite, isIrreversibleCommand, isIrreversibleMcpTool, isProjectEdit, matchesOffTools, modelsOf,
-  MODEL_PLACEHOLDER, type Off, offText, PROJECT_OFF_MARKER, stopNote, type Turn
+  isAskCommand, isHandoffSkill, isHandoffStep, isHandoffWrite, isIrreversibleCommand, isIrreversibleMcpTool,
+  isProjectEdit, matchesOffTools, modelsOf, MODEL_PLACEHOLDER, type Off, offText, PROJECT_OFF_MARKER, stopNote, type Turn
 } from './policy'
 
 // The second-opinion mod: once per prompt it tells the main session to get a second opinion from another
-// vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when a prompt
-// with work behind it starts a handoff, or, failing those, when a substantial turn ends. A handoff closes the
+// vendor's model, at the first irreversible step (a push, a pull request, a release, a publish), when the model
+// runs the handoff skill or a prompt with work behind it starts a handoff, or, failing those, when a substantial turn ends. A handoff closes the
 // work, so nothing is asked after it. The gates name the `model` setting; the end of a turn, and the handoff of a
 // prompt that edited no project file, name the `stopModel` setting, one model or several asked in parallel,
 // which falls back to `model`. A prompt in which ask.sh already ran is never interrupted. The mod is off
@@ -49,7 +49,10 @@ export const register: Register = (on, options) => {
     if (matchesOffTools(offTools, e.tool_name, input)) sessionOff = 'private'
     if (e.tool_name === 'Bash' && typeof input.command === 'string' && isAskCommand(input.command)) turn.asked = true
     if (!e.agent_id) {
-      if (isProjectEdit(e.tool_name, input)) turn.worked = true
+      if (isProjectEdit(e.tool_name, input)) {
+        turn.worked = true
+        turn.closed = false
+      }
       turn.calls += callsOf(e.tool_name, input)
       if (isHandoffWrite(e.tool_name, input)) turn.closed = true
     }
@@ -65,7 +68,10 @@ export const register: Register = (on, options) => {
     const what = command && isIrreversibleCommand(command)
       ? `\`${command.length > 80 ? `${command.slice(0, 77)}...` : command}\``
       : isIrreversibleMcpTool(tool) ? tool : undefined
-    const handoff = !what && hasWork(turn) && isHandoffStep(tool, e as Record<string, unknown>)
+    // The model runs the skill at the end of a task, so that is asked about however few calls it took; a person who
+    // types /handoff runs it without a call, after a prompt that had its own turn to be asked.
+    const input = e as Record<string, unknown>
+    const handoff = !what && (isHandoffSkill(tool, input) || (hasWork(turn) && isHandoffStep(tool, input)))
     if ((!what && !handoff) || await offNow($, sessionOff)) return next(e)
     turn.told = true
     return { deny: what ? gateNote(what, model) : handoffNote(turn.worked ? model : stopModels) }

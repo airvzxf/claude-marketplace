@@ -254,6 +254,7 @@ class CommandCase(unittest.TestCase):
             self.git(self.home, "config", "--global", name, value)
         self.remote = self.tmp / "srv/owner/project.git"
         self.git(self.tmp, "init", "-q", "--bare", str(self.remote))
+        self.git(self.remote, "config", "gc.autoDetach", "false")   # a push does not pass on the setting of git() below
         self.clone = self.tmp / "work/project"
         self.git(self.tmp, "clone", "-q", str(self.remote), str(self.clone))
         self.commit(self.clone, "README.md", "hello\n", "first")
@@ -267,7 +268,10 @@ class CommandCase(unittest.TestCase):
         path.chmod(0o755)
 
     def git(self, folder, *args, **env):
-        r = subprocess.run(["git", "-C", str(folder), *args], env=self.env | env, capture_output=True, text=True)
+        # Upkeep that git leaves in the background writes in the folder while the test deletes it. Not in the owner's
+        # settings, where it would hide that the command does the same.
+        r = subprocess.run(["git", "-C", str(folder), "-c", "gc.autoDetach=false", *args], env=self.env | env,
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
@@ -464,6 +468,16 @@ class ShowAndPublish(CommandCase):
         r = self.run_box("show", "srt", "fix/it")
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("secret.txt", r.stdout + r.stderr)
+
+    def test_git_leaves_nothing_running_in_the_background(self):
+        tip = self.commit(self.box, "a.txt", "a\n", "first of the box")
+        for args in (("show", "srt", "fix/it"), ("publish", "srt", "fix/it", tip)):
+            with self.subTest(args[0]):
+                trace = self.tmp / args[0]
+                r = self.run_box(*args, GIT_TRACE=str(trace))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("maintenance run", trace.read_text())
+                self.assertNotIn("--detach", trace.read_text())
 
     def test_hooks_and_settings_planted_in_the_clone_do_not_run(self):
         self.first()

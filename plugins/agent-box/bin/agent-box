@@ -32,8 +32,9 @@ EOU
 
 die() { echo "agent-box: $*" >&2; exit 1; }
 need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which is not installed"; done; }
-# Git on the mirror, with only the settings of the owner that CONF took from their clone (see project).
-g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; exec git --git-dir="$MIRROR" -c core.quotePath=false "$@" )
+# Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
+# before git returns: left in the background, it would still write there, and hold our locks, after this command ends.
+g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; exec git --git-dir="$MIRROR" -c core.quotePath=false -c gc.autoDetach=false "$@" )
 # The entries of a settings file: no comments, no blank lines.
 entries() { [ ! -f "$1" ] || sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' "$1"; }
 

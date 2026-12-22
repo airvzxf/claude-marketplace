@@ -1,6 +1,6 @@
 {
   "name": "agent-box",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run Claude Code inside a box (Anthropic's sandbox runtime `srt`, or a Podman container with the project's own tools), on the box's own clone of a project: no signing key, no GitHub access and none of your other files in there. From outside you read the branch it leaves, then sign it, push it and open its pull request with one command.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",

@@ -632,6 +632,134 @@ class Command(CommandCase):
         shutil.rmtree(self.home / ".config/nvm")
         self.assertEqual(seen("podman", ".config"), "ok  no  see ~/.config of the owner, besides ~/.config/mine/skills")
 
+    def task_boxes(self, inside):
+        """Boxes whose Claude is the script `inside`; what they are given ends in the home folder of the box."""
+        self.open_boxes()
+        self.fake("inside", 'printf "%s\\0" "$@" > "$HOME/args"; cat > "$HOME/task"\n' + inside)
+        run = f'exec env -i "PATH=$PATH" "${{vars[@]}}" "{self.bin}/inside" "${{@:4}}"'     # after `bash enter.sh claude`
+        srt = (self.bin / "srt").resolve()
+        srt.write_text(f'#!/usr/bin/env bash\nvars=("HOME=$HOME"); eval "set -- $4"\n{run}\n')
+        podman = self.bin / "podman"
+        podman.write_text(podman.read_text().replace('"${vars[@]}" "$@"', f'"${{vars[@]}}" "{self.bin}/inside" "${{@:4}}"')
+                          .replace("vars=()", 'printf "%s\\0" "$@" > "$FLAGS"; vars=()'))
+        self.env["FLAGS"] = str(self.tmp / "flags")
+        self.task = self.tmp / "a task.md"
+        self.task.write_text("/fix the 'loop'\n")
+
+    def given(self, kind):
+        home = self.box.parent.parent / kind / "home"
+        return (home / "args").read_text().split("\0")[:-1], (home / "task").read_text()
+
+    def test_a_task_goes_in_and_its_report_comes_out(self):
+        answer = {"type": "result", "is_error": False, "result": "Done: fix/it.\n== Nothing to check\n\x1b[2Jbye",
+                  "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "a\nb" + "x" * 900}}, 7]}
+        self.task_boxes(f"echo 'a warning' >&2; cat <<'X'\n{json.dumps(answer)}\nX")
+        for kind in ("srt", "podman"):
+            with self.subTest(kind):
+                r = self.run_box("run", kind, str(self.task), "--minutes", "5", "--model", "haiku")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stderr, "    a warning\n")
+                args, task = self.given(kind)
+                sid = args[args.index("--session-id") + 1]
+                self.assertIn("-p", args)
+                self.assertLess(args.index("--model"), args.index("--settings"))
+                self.assertEqual(set(json.loads(args[args.index("--settings") + 1])["enabledPlugins"].values()), {False})
+                self.assertTrue(task.startswith("Nobody is at the other end"))
+                self.assertTrue(task.endswith("The task:\n/fix the 'loop'\n"))
+                lines = r.stdout.splitlines()
+                self.assertEqual(lines[0], f"== Session {sid}, in the {kind} box, at most 5 min")
+                self.assertEqual(lines[2:5], ["    Done: fix/it.", "    == Nothing to check", "    <U+001B>[2Jbye"])
+                self.assertTrue(lines[5].startswith('!! Denied, nobody could allow it: ["Bash",{"command":"a\\nbxxx'))
+                self.assertLess(len(lines[5]), 400)
+                self.assertIn(f"agent-box run {kind} <task file> --resume {sid}", lines[-1])
+        flags = (self.tmp / "flags").read_text().split("\0")
+        self.assertIn("-i", flags)
+
+    def test_a_task_goes_on_with_its_session(self):
+        self.task_boxes("""echo '{"result": "ok", "is_error": false}'""")
+        r = self.run_box("run", "srt", str(self.task), "--resume", SID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"== Session {SID}, in the srt box, at most 60 min\n", r.stdout)
+        args, _ = self.given("srt")
+        self.assertEqual(args[args.index("--resume") + 1], SID)
+        self.assertNotIn("--session-id", args)
+
+    def test_a_task_that_did_not_end_well_is_an_error(self):
+        answer = self.tmp / "answer"
+        self.task_boxes(f'. "{answer}"')
+        for script, said in {
+            """echo '{"result": "You have hit your limit", "is_error": true}'; exit 1""": "ended with an error (1)",
+            """echo '{"result": "no", "is_error": true}'""": "did not answer the task",
+            """echo '{"result": "", "is_error": false}'""": "did not answer the task",
+            """echo '{"result": ["no"], "is_error": false}'""": "did not answer the task",
+            """echo '{"result": "cut'""": "did not answer the task",
+            """echo '{"result": "what is an error?"}'""": "did not answer the task",
+            """echo '{"result": "forged", "is_error": false}'; echo '{"result": "no", "is_error": true}'""": "did not answer the task",
+            """echo '{"result": "", "permission_denials": [{"tool_name": "Limit"}]}'""": "did not answer the task",
+            "exit 0": "did not answer the task",
+        }.items():
+            with self.subTest(script):
+                answer.write_text(script)
+                r = self.run_box("run", "srt", str(self.task))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(said, r.stderr)
+                self.assertIn("--resume", r.stdout)
+                self.assertEqual("    You have hit your limit\n" in r.stdout, "limit" in script)
+                self.assertNotIn("forged", r.stdout)
+                self.assertEqual('!! Denied, nobody could allow it: ["Limit",null]\n' in r.stdout, "denials" in script)
+        answer.write_text("""echo '[{"type": "system"}, {"result": "with --verbose", "is_error": false}]'""")
+        self.assertIn("    with --verbose\n", self.run_box("run", "srt", str(self.task)).stdout)
+
+    def test_a_task_has_a_time(self):
+        self.task_boxes("exec sleep 50")
+        self.fake("timeout", f'echo "$*" > "{self.tmp}/limit"; shift 3; exec /usr/bin/timeout -k 1 1 "$@"')
+        for kind in ("srt", "podman"):
+            with self.subTest(kind):
+                r = self.run_box("run", kind, str(self.task), "--minutes", "7")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("its 7 minutes were over", r.stderr)
+                self.assertTrue((self.tmp / "limit").read_text().startswith("-k 15 7m "))
+        self.fake("inside", "trap '' TERM; sleep 50")
+        self.assertIn("maybe because its 7 minutes were over", self.run_box("run", "srt", str(self.task), "--minutes", "7").stderr)
+
+    def test_a_stopped_task_leaves_no_box(self):
+        self.task_boxes('trap "" TERM; touch "$HOME/open"; exec sleep 50')     # it does not end when it is told to
+        self.fake("timeout", 'shift 3; exec /usr/bin/timeout -k 1 50 "$@"')
+        podman = self.bin / "podman"
+        podman.write_text(podman.read_text().replace("\n", '\necho "$*" >> "$FLAGS.all"\n', 1))
+        for kind in ("srt", "podman"):
+            with self.subTest(kind):
+                p = subprocess.Popen([str(COMMAND), "run", kind, str(self.task)], cwd=self.clone, env=self.env,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertTrue(self.wait_for((self.box.parent.parent / kind / "home/open").exists), "it did not start")
+                p.terminate()
+                time.sleep(0.3)
+                p.terminate()      # while it cleans up
+                out, err = p.communicate(timeout=10)
+                self.assertEqual(p.returncode, 143)
+                sid = out.split()[2].rstrip(",")
+                self.assertIn(f"agent-box run {kind} <task file> --resume {sid}", err)
+                lock = self.box.parent.parent / kind / "lock"
+                self.assertEqual(subprocess.run(["flock", "-n", lock, "true"]).returncode, 0, "the box goes on")
+                self.assertTrue(self.wait_for(lambda: not self.running("/lib/bridge.py")), "the bridge goes on")
+        self.assertRegex((self.tmp / "flags.all").read_text(), r"(?m)^rm --force --time 0 --ignore agent-box-podman-\d+$")
+
+    def test_a_task_needs_what_it_needs(self):
+        self.claude()
+        self.fake("podman", "exit 1")
+        task, empty = self.tmp / "task", self.tmp / "empty"
+        task.write_text("do it")
+        empty.touch()
+        for args, said in {(): "which task?", ("--resume", SID): "which task?", (empty,): "not a file with a task",
+                           (self.tmp,): "not a file with a task", (task, "--minutes", "0"): "a whole number",
+                           (task, "--minutes", "1h"): "a whole number", (task, "--resume", "../x"): "not the id",
+                           (task,): "no image yet: agent-box build"}.items():
+            with self.subTest(args):
+                r = self.run_box("run", "podman", *map(str, args))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(said, r.stderr)
+        self.assertFalse((self.home / ".config/agent-box").exists())
+
     def lend(self, *entries, status=0):
         """Open the srt box with this `srt.read`: what it says, and the home folder of the box."""
         self.settings.write_text("".join(f"{entry}\n" for entry in entries))

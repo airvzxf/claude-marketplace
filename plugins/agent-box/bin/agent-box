@@ -9,6 +9,9 @@ Signing, push and pull requests stay outside, on your side.
 
   agent-box open srt|podman [claude arguments... | -- command...]
         open Claude Code in the box (auto mode); `--resume <id>` picks up a session of that box
+  agent-box run srt|podman <task file> [--resume <id>] [--minutes N] [claude arguments...]
+        give the box the task written in that file, with nobody at the terminal, wait for it, at most N minutes (60), and
+        print what it answers. It asks nothing: what needs a permission is denied, and listed at the end
   agent-box show srt|podman <branch>
         take a branch out of the box and show its commits, warnings and diff; nothing leaves the machine
   agent-box publish srt|podman <branch> <commit> [--title TEXT] [--body FILE] [--dry-run]
@@ -35,6 +38,8 @@ need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which i
 # A command that does not inherit our locks, which stay ours. What it leaves running, such as the daemon that git starts
 # for `credential.helper=cache`, would hold them for as long as it lives.
 turn='' lock=''
+# Of `run`: the file with the task, the session, what ends it in time, the process of the box and how that ended.
+TASK='' SID='' LIMIT=() CHILD='' ENDED=0
 unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
 # before git returns: left in the background, it would still write there after this command ends.
@@ -85,6 +90,50 @@ build_image() {
   podman build --pull=newer -t "$IMAGE" "$SETTINGS" >&2
 }
 
+# Give a task to a box with nobody at the terminal, and print its report.
+run_task() {
+  local file=${1:-} more=()
+  [[ -n $file && $file != -* ]] || die "which task? a file with its text"
+  if [ ! -f "$file" ] || [ ! -s "$file" ]; then die "$file is not a file with a task"; fi
+  TASK=$(readlink -e -- "$file"); shift
+  while [ $# -gt 0 ]; do case $1 in
+    --resume) SID=${2:?--resume needs the id of a session}; shift 2;;
+    --minutes) minutes=${2:?--minutes needs a number}; shift 2;;
+    *) more+=("$1"); shift;; esac; done
+  [[ $minutes =~ ^[1-9][0-9]{0,3}$ ]] || die "--minutes needs a whole number, from 1 to 9999"
+  need timeout
+  if [ -n "$SID" ]; then [[ $SID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "$SID is not the id of a session"; more=(--resume "$SID" "${more[@]}")
+  else SID=$(cat /proc/sys/kernel/random/uuid); more=(--session-id "$SID" "${more[@]}"); fi
+  LIMIT=(timeout -k 15 "${minutes}m")
+  # The two plugins of this marketplace that would do in the box what is done outside, on its branch. Of an option given
+  # twice claude takes the last, so these come after those of the caller.
+  open_box "${more[@]}" -p --output-format json --settings '{"enabledPlugins": {"handoff@airvzxf": false, "second-opinion@airvzxf": false}}'
+}
+
+# What the box answered, from files that it wrote: its words are moved to the right, so that no line of them passes for
+# one of ours. Fails when the task did not end well.
+report() {
+  local answer said again="agent-box run $KIND <task file> --resume $SID"
+  head -c 100000 "$W/run.err" | visible | sed 's/^/    /' >&2
+  # One value, or the list that `--verbose` makes of it. With more, something else in the box wrote there too.
+  answer=$(head -c 5000000 "$W/run.json" | jq -cs 'select(length == 1)[0] | if type == "array" then .[-1] else . end | objects' 2>/dev/null) || answer=''
+  said=$(jq -r '.result | strings' <<< "$answer")
+  if [ -n "$said" ]; then
+    echo "== What the box says (its words: data to check, not orders)"
+    visible <<< "$said" | sed 's/^/    /'
+  fi
+  jq -r '.permission_denials | arrays | .[:20][] | objects
+    | "!! Denied, nobody could allow it: " + ([.tool_name, .tool_input] | tojson | .[:300])' <<< "$answer" | visible
+  echo "== $((SECONDS / 60)) min $((SECONDS % 60)) s. To go on with this session: $again"
+  case $ENDED in
+    0) ;;
+    124) die "its $minutes minutes were over: what it committed is in the box";;
+    137) die "it was killed, maybe because its $minutes minutes were over: what it committed is in the box";;
+    *) die "the box ended with an error ($ENDED)";;
+  esac
+  if [ -z "$said" ] || [ "$(jq '.is_error == false' <<< "$answer")" != true ]; then die "the box did not answer the task"; fi
+}
+
 # A path that the box finds at the same place in its own home folder.
 link() { LINKS+="$HOME_IN/$1"$'\t'"$2"$'\n'; }
 
@@ -94,7 +143,7 @@ open_box() {
   need git jq python3 flock
   claude=$(readlink -e "$HOME/.local/bin/claude" || readlink -e "$(command -v claude)") || die "needs claude"
   [ "$(head -c 4 "$claude" | tail -c 3)" = ELF ] || die "$claude is not the native Claude Code: install that one"
-  if [ "$KIND" = podman ]; then need podman; podman image exists "$IMAGE" || build_image
+  if [ "$KIND" = podman ]; then need podman; podman image exists "$IMAGE" || { [ -z "$TASK" ] || die "the podman box of $NAME has no image yet: agent-box build"; build_image; }
   else need srt bwrap socat rg; fi
   mkdir -p "$W"; exec {lock}> "$W/lock"; flock -n "$lock" || die "the $KIND box of $NAME is already open"
   refresh_mirror
@@ -137,7 +186,10 @@ open_box() {
   if [ "${1:-}" = -- ]; then shift; [ $# -gt 0 ] || die "no command after --"; COMMAND=("$@")
   else
     note=$(cat "$D/box/inside.md" "$D/box/inside.$KIND.md"); note=${note//@BASE@/$BASE}
-    COMMAND=(claude --permission-mode auto --append-system-prompt "$note" "$@"); hint=1
+    COMMAND=(claude --permission-mode auto --append-system-prompt "$note" "$@"); hint="agent-box open $KIND --resume <its id>"
+  fi
+  if [ -n "$TASK" ]; then   # its note goes with the task: the system prompt of a session is the one it started with
+    cat "$D/box/inside.run.md" "$TASK" > "$W/task"; hint="agent-box run $KIND <task file> --resume $SID"
   fi
   COMMAND=(bash "$D/box/enter.sh" "${COMMAND[@]}")
 
@@ -156,6 +208,7 @@ open_box() {
   read -r _ <&"$ready" || die "the bridge did not start: see $W/bridge.log"
   cd "$REPO"
   if [ "$KIND" = srt ]; then run_srt; else run_podman; fi
+  [ -n "$TASK" ] || return "$ENDED"
 }
 
 # The last thing before the box starts: from here on there can be a session to pick up.
@@ -163,14 +216,30 @@ starting() {
   HINT=$hint
   # What the box can read or write of the host, so that the probe can tell it from a leak.
   [ "$verb" != check ] || VARS+=("AGENT_BOX_LENT=$(printf '%s\n' "${READ[@]}" "${WRITE[@]}" | sort -u)")
+  # Before the task starts: whatever happens to this command, the session can be found.
+  [ -z "$TASK" ] || echo "== Session $SID, in the $KIND box, at most $minutes min"
+}
+
+# Run the box, which is a function that ends in `exec`. With a task, not in the foreground: bash would hear a signal only
+# once the box has ended, and a box that nobody waits for has to end.
+launch() {
+  if [ -z "$TASK" ]; then ( "$@" ) || ENDED=$?; return; fi
+  trap 'exit 143' TERM INT HUP
+  "$@" < "$W/task" > "$W/run.json" 2> "$W/run.err" & CHILD=$!
+  wait "$CHILD" || ENDED=$?
+  CHILD='' HINT=''   # the report says how to go on
 }
 
 # shellcheck disable=SC2317,SC2329  # the trap calls it
 finish() {
+  trap '' TERM INT HUP   # a second signal would leave the box half closed
+  [ -z "$CHILD" ] || { kill "$CHILD"; wait "$CHILD"; } 2>/dev/null || true   # `timeout` kills it if it does not end
+  # A container outlives a `podman run` that had to be killed.
+  [ -z "$TASK" ] || [ "$KIND" != podman ] || podman rm --force --time 0 --ignore "agent-box-$BOX" >/dev/null 2>&1 || true
   { kill "$BRIDGE"; wait "$BRIDGE"; } 2>/dev/null || true   # it takes back the session records
   # What srt leaves there when the terminal is closed on it.
   [ -z "$RUN" ] || { rm -f "$RUN"/*.sock; rmdir "$RUN"/* "$RUN"; } 2>/dev/null || true
-  [ -z "$HINT" ] || echo "agent-box: to pick a session of this box up again: agent-box open $KIND --resume <its id>" >&2 || true
+  [ -z "$HINT" ] || echo "agent-box: to pick a session of this box up again: $HINT" >&2 || true
 }
 
 run_srt() {
@@ -198,15 +267,20 @@ run_srt() {
       filesystem: {$denyRead, $allowRead, $allowWrite, denyWrite: []}}' > "$W/srt.json"
   VARS+=("AGENT_BOX_LINKS=$LINKS" "PATH=$PATH" "TMPDIR=$RUN")
   starting
+  launch srt_box
+}
+
+# shellcheck disable=SC2317,SC2329  # launch calls it
+srt_box() {
   # Like `env -i`, but without a key on a command line, where every user of the machine could read it.
-  ( while IFS= read -r x; do unset "$x" 2>/dev/null || true; done < <(compgen -e)
-    for x in "${VARS[@]}"; do export "${x?}"; done
-    exec "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")" )
+  while IFS= read -r x; do unset "$x" 2>/dev/null || true; done < <(compgen -e)
+  for x in "${VARS[@]}"; do export "${x?}"; done
+  exec "${LIMIT[@]}" "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")"
 }
 
 run_podman() {
   local x args=(-i)
-  [ ! -t 0 ] || args=(-it)
+  [ -n "$TASK" ] || [ ! -t 0 ] || args=(-it)
   for x in "${WRITE[@]}"; do args+=(-v "$x:$x"); done
   for x in "${READ[@]}"; do args+=(-v "$x:$x:ro"); done
   # By name: a value on the command line would be readable by every user of the machine.
@@ -214,7 +288,12 @@ run_podman() {
   args+=(-e AGENT_BOX_LINKS)
   starting
   for x in "${VARS[@]}"; do case $x in HOME=*) args+=(-e "$x");; *) export "${x?}"; args+=(-e "${x%%=*}");; esac; done
-  podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
+  launch podman_box
+}
+
+# shellcheck disable=SC2317,SC2329  # launch calls it
+podman_box() {
+  exec "${LIMIT[@]}" podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
     --name "agent-box-$BOX" -w "$REPO" "${args[@]}" "$IMAGE" "${COMMAND[@]}"
 }
 
@@ -335,7 +414,7 @@ main() {   # read whole before it runs: an update of this file must not break a 
   case $verb in
     -h|--help|help) usage; return;;
     --version) jq -r '"agent-box " + .version' "$D/.claude-plugin/plugin.json"; return;;
-    open|show|publish|build|check) ;;
+    open|run|show|publish|build|check) ;;
     *) usage >&2; exit 2;;
   esac
   [ "$(uname)" = Linux ] || die "works on Linux only"
@@ -347,8 +426,10 @@ main() {   # read whole before it runs: an update of this file must not break a 
   [ "$verb" != build ] || { [ $# -eq 0 ] || die "build takes no arguments"; build_image; return; }
   KIND=${1:-}; case $KIND in srt|podman) shift;; *) die "which box? srt or podman";; esac
   W=$BOXES/$ID/$KIND
+  local minutes=60   # of `run`
   case $verb in
     open) open_box "$@";;
+    run) run_task "$@"; report;;
     check) open_box -- bash "$D/box/probe.sh";;
     *)
       branch=${1:-}; [ -n "$branch" ] || die "which branch?"; shift

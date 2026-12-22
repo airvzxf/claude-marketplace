@@ -72,7 +72,10 @@ work:
 2. Claim it, so no other session takes the same work:
    `mv "<file>" "$d/archive/$(basename "<file>" .md).claimed-$sid8.md"`.
    If `mv` fails, another session already claimed it: tell the user and
-   stop. Read the claimed copy.
+   stop. Read the claimed copy whole, with the Read tool: a shell command's
+   output may be cut. When Read gives only a part, call it again with `offset`
+   until the last line. Never skip "Lasting facts", however long the list is:
+   any of its lines may be a rule for the next step.
 3. Check that reality still matches it before trusting it: run
    `git status --short`, `git log --oneline -5` and the "Verify" command
    from the handoff. Report any mismatch (unexpected commits, dirty files,
@@ -162,11 +165,15 @@ something tried and ruled out, with its result. Not: which task was asked for
 or done, how the code behaves, what `git log` or the code shows, an
 instruction meant for one session only, or what a line already says.
 
+The section has no size limit. Never retire, shorten or merge lines to save
+space, however long it gets: a detail left out is lost for good.
+
 Retire a line only when a new one replaces it, when it was wrong, when the
-user takes it back, or when the work it belongs to is finished; how the user
-works and what they forbid stays from one piece of work to the next. In doubt,
-keep it. The line that replaces another says the whole fact again, with
-everything of the old one that still holds, not only what changed.
+user takes it back, or when the work it belongs to is finished and it can
+serve no other; how the user works and what they forbid stays from one piece
+of work to the next. In doubt, keep it. The line that replaces another says
+the whole fact again, with everything of the old one that still holds, not
+only what changed.
 
 Never put secrets, tokens or e-mail addresses in it. If one got in, delete its
 line, first from the claimed copy and this session's archived handoffs, then

@@ -431,6 +431,44 @@ class Boxed(Case):
         self.assertFault(self.where)
         self.assertNotIn("cd ", self.run_it())
 
+    def test_a_box_that_waits_is_told_even_when_a_person_started_it(self):
+        self.transcript(self.person(20 * MIN), folder=self.boxed)
+        for asks in ("permission prompt", "input needed"):
+            with self.subTest(asks):
+                self.live("waiting", 3 * MIN, waitingFor=asks)
+                self.assertFault("Demo · demo (srt box) · aaaaaaaa\n", f"waits for your answer ({asks}) (3 min)\n  in its terminal:\n")
+        for told, ago in ((1, 4), (1, 4), (2, 3)):       # once each time that it waits
+            self.live("waiting", ago * MIN, waitingFor="permission prompt")
+            self.run_it("--notify")
+            self.assertEqual(len(self.sent()), told)
+
+    def test_quiet_when_a_person_is_there_or_the_box_does_not_wait(self):
+        self.transcript(self.person(200 * MIN), folder=self.boxed, ago=190 * MIN)
+        for status, ago, more in (("waiting", 1, {"waitingFor": "permission prompt"}), ("waiting", 9, {"waitingFor": "dialog open"}),
+                                  ("idle", 9, {}), ("busy", 190, {})):
+            with self.subTest(status, **more):
+                self.live(status, ago * MIN, **more)
+                self.assertQuiet()
+        self.cwd = self.outside
+        self.transcript(self.person(20 * MIN))           # the same session, outside of a box
+        (self.boxed / f"{SID}.jsonl").unlink()
+        self.live("waiting", 9 * MIN, waitingFor="permission prompt")
+        self.assertQuiet()
+
+    def test_it_tells_how_to_see_the_tmux_of_the_box(self):
+        self.transcript(self.person(20 * MIN), folder=self.boxed)
+        for env, where in (({"TMUX": "/tmp/a, b/boxes,12,0", "TMUX_PANE": "%3"},
+                            "in its terminal (to see it: tmux -S '/tmp/a, b/boxes' attach -t %3):\n"),
+                           ({"TMUX": "", "TMUX_PANE": "%3"}, "in its terminal:\n"), ({}, "in its terminal:\n")):
+            with self.subTest(env), subprocess.Popen(["sleep", "60"], env={"PATH": "/usr/bin:/bin", **env}) as agent_box:
+                try:
+                    self.live("waiting", 3 * MIN, waitingFor="permission prompt", name=f"x (box srt-1) (box podman-{agent_box.pid})")
+                    self.assertFault(f"  {where}    answer the open question or permission\n")
+                finally:
+                    agent_box.kill()
+        self.live("waiting", 3 * MIN, waitingFor="permission prompt", name="x (box srt-4194305)")    # no process has that pid
+        self.assertFault("  in its terminal:\n")
+
     def test_quiet_when_the_box_is_gone(self):
         self.cwd = self.outside
         self.start()
@@ -465,6 +503,8 @@ class Contract(unittest.TestCase):
         for line in ("agent-box open srt|podman [claude arguments...", "MIRROR=$BOXES/$ID/mirror.git", "W=$BOXES/$ID/$KIND",
                      "REPO=$W/$NAME", "NAME=${ID##*/}", 'BOXES=$(readlink -f "$STATE/agent-box")'):
             self.assertIn(line, script)
+        self.assertIn("BOX=$KIND-$$ ", script)
+        self.assertIn("""(box {self.box})")""", (ROOT / "plugins/agent-box/lib/bridge.py").read_text())
 
     def test_version_is_where_the_release_reads_it(self):
         self.assertRegex(SCRIPT.read_text(), r'(?m)^VERSION="\d+\.\d+\.\d+"')

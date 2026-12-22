@@ -21,8 +21,6 @@ type Guard = {
   limits: Limits
   /** Per session: the highest level already told to the model and to the person. */
   told: Map<string, Levels>
-  /** The sessions already asked to retire facts. */
-  asked: Set<string>
 }
 type Measure = { level: Level; tokens: number; seen: Levels }
 /** What the module knows about going on alone; it outlives a /clear, not a reload. */
@@ -59,8 +57,7 @@ export const register: Register = (on, options) => {
       warn: limit(options?.warnTokens, DEFAULT_LIMITS.warn),
       hard: limit(options?.hardTokens, DEFAULT_LIMITS.hard)
     },
-    told: new Map(),
-    asked: new Set()
+    told: new Map()
   }
   const alone: Alone = {
     enabled: options?.autoContinue === true,
@@ -78,7 +75,7 @@ export const register: Register = (on, options) => {
     // A subagent's edit too: it leaves a handoff already written just as stale.
     if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
     const facts = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
-      ? await carryFacts($, guard, e.session_id).catch(err =>
+      ? await carryFacts($, e.session_id).catch(err =>
         `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed.`)
       : undefined
     const notes = [facts, await noteForModel($, guard, e)].filter(note => note !== undefined)
@@ -205,7 +202,7 @@ async function openHandoffs ($: EngineInterface, folder: string): Promise<Handof
 }
 
 /** Completes the "Lasting facts" of this session's handoff, when it has one; the note for the model if that changed it. */
-async function carryFacts ($: EngineInterface, guard: Guard, sessionId: string | undefined): Promise<string | undefined> {
+async function carryFacts ($: EngineInterface, sessionId: string | undefined): Promise<string | undefined> {
   const id = sessionId?.slice(0, 8)
   const folder = id ? await sessionFolder($) : undefined
   if (!id || !folder) return undefined
@@ -226,9 +223,7 @@ async function carryFacts ($: EngineInterface, guard: Guard, sessionId: string |
     `${day ? day.slice(1).join('-') : new Date(await $.clock.now()).toISOString().slice(0, 10)} ${id}`)
   if (carried.text === text) return undefined
   await $.fs.write(path, carried.text)
-  const isAsking = carried.isOver && !guard.asked.has(id)
-  if (isAsking) guard.asked.add(id)
-  return carriedNote(path, carried, isAsking)
+  return carriedNote(path, carried)
 }
 
 /** What to do with this session's handoff, as things stand now. */

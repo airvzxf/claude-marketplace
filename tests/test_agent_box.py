@@ -632,6 +632,120 @@ class Command(CommandCase):
         shutil.rmtree(self.home / ".config/nvm")
         self.assertEqual(seen("podman", ".config"), "ok  no  see ~/.config of the owner, besides ~/.config/mine/skills")
 
+    def lend(self, *entries, status=0):
+        """Open the srt box with this `srt.read`: what it says, and the home folder of the box."""
+        self.settings.write_text("".join(f"{entry}\n" for entry in entries))
+        r = self.run_box("open", "srt", "--", "true")
+        self.assertEqual(r.returncode, status, r.stderr)
+        return r.stderr, self.box.parent / "home"
+
+    def lent_folder(self):
+        """~/a, with b and c in it, read-only as it is in a real box."""
+        self.settings = self.open_boxes()
+        folder = self.home / "a"
+        for name in ("b", "c"):
+            (folder / name).mkdir(parents=True)
+            (folder / name / "file").write_text(name)
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        return folder
+
+    def test_a_folder_and_something_in_it_can_both_be_lent(self):
+        """In any order, and when the list changes from one time to the next: the home folder of the box stays."""
+        folder = self.lent_folder()
+        for entries in (["~/a", "~/a/b"], ["~/a/b"], ["~/a/b", "~/a"], ["~/a/b", "~/a/c/file"], ["~/a/"], ["~/a/b", "~/a/b/file"]):
+            with self.subTest(entries):
+                said, home = self.lend(*entries)
+                self.assertNotIn("of its own", said)
+                self.assertEqual((home / "a/b").resolve(), folder / "b")
+                self.assertEqual((home / "a/b/file").read_text(), "b")
+                whole = {"~/a", "~/a/"} & set(entries)
+                self.assertEqual((home / "a").is_symlink(), bool(whole))
+                self.assertEqual((home / "a/c/file").exists(), bool(whole) or "~/a/c/file" in entries)
+        self.assertEqual(sorted(str(x.relative_to(folder)) for x in folder.rglob("*")), ["b", "b/file", "c", "c/file"])
+
+    def test_a_folder_where_the_box_wrote_stays(self):
+        folder = self.lent_folder()
+        _, home = self.lend("~/a/b")
+        for mine in ("a/mine", "a/empty/", "a/link", "a/broken"):
+            with self.subTest(mine):
+                path = home / mine
+                if mine.endswith("/"):
+                    path.mkdir()
+                elif mine == "a/link":
+                    path.symlink_to(home / ".claude")
+                elif mine == "a/broken":
+                    path.symlink_to("not yet")
+                else:
+                    path.write_text("mine")
+                said, _ = self.lend("~/a", "~/a/b")
+                self.assertIn(f"the box has something of its own at ~/a, so what you lend is only at {folder}\n", said)
+                self.assertTrue(path.exists() or path.is_symlink())
+                self.assertEqual((home / "a/b/file").read_text(), "b")
+                path.rmdir() if mine.endswith("/") else path.unlink()
+        with self.subTest("a folder that cannot be read"):
+            (home / "a/c").mkdir()
+            (home / "a/c").chmod(0o311)
+            (home / "a/c/mine").write_text("mine")
+            self.assertIn("at ~/a, so", self.lend("~/a")[0])
+            self.assertTrue((home / "a/b").is_symlink())
+            (home / "a/c/mine").unlink()
+            (home / "a/c").rmdir()
+        with self.subTest("a folder that cannot be written"):
+            (home / "a/b").unlink()
+            (home / "a").chmod(0o555)
+            (folder / "b").chmod(0o555)
+            self.addCleanup((folder / "b").chmod, 0o755)
+            self.assertIn("at ~/a/b, so", self.lend("~/a/b")[0])
+            (home / "a").chmod(0o755)
+        with self.subTest("a link of before that leads nowhere now"):
+            (home / "a/gone").symlink_to(folder / "gone")
+            self.lend("~/a")
+            self.assertTrue((home / "a").is_symlink())
+        with self.subTest("nothing left"):
+            self.lend("~/a")
+            self.assertTrue((home / "a").is_symlink())
+        with self.subTest("a link of the box to another folder of its own"):
+            (home / "a").unlink()
+            (home / "elsewhere").mkdir()
+            (home / "a").symlink_to("elsewhere")
+            self.lend("~/a/b")
+            self.assertEqual((home / "elsewhere/b/file").read_text(), "b")
+        with self.subTest("a file on the way"):
+            (home / "a").unlink()
+            (home / "a").write_text("mine")
+            self.assertIn("at ~/a/b, so", self.lend("~/a/b")[0])
+            self.assertEqual((home / "a").read_text(), "mine")
+
+    def test_the_box_keeps_the_folders_that_it_needs(self):
+        """Lending what holds them does not take from the box its own ~/.local, where its programs write."""
+        self.settings = self.open_boxes()
+        self.lend()
+        (self.home / ".local").chmod(0o555)
+        self.addCleanup((self.home / ".local").chmod, 0o755)
+        said, home = self.lend("~/.local")
+        self.assertIn("at ~/.local, so", said)
+        self.assertFalse((home / ".local").is_symlink())
+        with self.subTest("what it writes for the host"):
+            [link] = (home / ".claude/projects").iterdir()
+            link.unlink()
+            link.mkdir()
+            (link / "transcript").touch()
+            self.assertIn(f"move it away from {link} ", self.lend(status=1)[0])
+            self.assertTrue((link / "transcript").exists())
+
+    def test_the_login_cannot_be_lent(self):
+        self.settings = self.open_boxes()
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": login("one", LATER)}))
+        (self.home / "other").symlink_to(".claude")
+        for entry in ("~/.claude", "~/.claude/", "~/other", "~/.claude/.credentials.json"):
+            with self.subTest(entry):
+                self.assertIn(f"{entry} would show your login", self.lend(entry, status=1)[0])
+        for entry in ("~/", "/", "~/../"):
+            with self.subTest(entry):
+                self.assertIn(f"{entry} would show your whole home folder", self.lend(entry, status=1)[0])
+
     def test_the_hint_to_resume_needs_a_box_that_started(self):
         lend = self.open_boxes()
         self.fake("claude", "exit 0")

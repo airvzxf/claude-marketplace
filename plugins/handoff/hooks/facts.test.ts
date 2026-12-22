@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { carry, carriedNote, MAX_FACTS } from './facts'
+import { carry, carriedNote } from './facts'
 
 const NEW = '2026-12-21 bbbbbbbb'
 const doc = (...facts: string[]) => `# Goal\n\n## Next step\nTask 2.\n\n## Lasting facts\n${facts.map(f => `- ${f}`).join('\n')}\n\n## Pitfalls\n- none\n`
@@ -40,6 +40,12 @@ test('a retired fact is gone in the handoff after the next, and its number is no
   expect(third.added).toEqual([5])
 })
 
+test('a fact retired and written again in the same handoff is a new one', () => {
+  const c = carry(doc('retire F4: mal fechado', 'Máximo 3 procesos.'), [OLD], NEW)
+  expect([c.kept, c.added, c.retired, c.problems]).toEqual([2, [5], [4], []])
+  expect(carry(c.text, [OLD], NEW).text).toBe(c.text)
+})
+
 test('a section left empty, with "None" or missing still gets every fact', () => {
   for (const text of [doc(), doc('None'), doc('Ninguno.'), '# Goal\n\n## Pitfalls\n- x\n', '# Goal\n']) {
     const c = carry(text, [OLD], NEW)
@@ -75,11 +81,13 @@ test('several are retired in one line; a wrong number is told; the number the mo
   expect(c.text).toContain('] F5 recarga la página del panel.')
 })
 
-test('past the limit the model is asked to retire some, and nothing is dropped', () => {
-  const c = carry(doc(...Array.from({ length: MAX_FACTS + 1 }, (_, i) => `Dato ${i}.`)), [], NEW)
-  expect([c.added.length, c.isOver]).toEqual([MAX_FACTS + 1, true])
-  expect(carriedNote('/h/1.md', c, true)).toContain('past its limit')
-  expect(carriedNote('/h/1.md', c, false)).not.toContain('past its limit')
+test('hundreds of long facts are carried whole, and the model is not asked to retire any', () => {
+  const old = Array.from({ length: 500 }, (_, i) => `F${i + 1} [2026-12-20 aaaaaaaa] Dato ${i + 1}: ${'detalle '.repeat(100)}fin.`)
+  const c = carry(doc('Uno más.'), [doc(...old)], NEW)
+  expect(facts(c.text)).toEqual([...old.map(fact => `- ${fact}`), `- F501 [${NEW}] Uno más.`])
+  expect(carriedNote('/h/1.md', c)).toBe(
+    '[handoff] The plugin completed "Lasting facts" in /h/1.md: 500 carried, 1 new (F501), 0 retired. ' +
+    'Do not copy them yourself. The file changed on disk: read it again before editing it.')
 })
 
 test('without facts the handoff is left alone', () => {

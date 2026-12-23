@@ -21,7 +21,7 @@ someone.lo*@example* | Opus 5.5 Xhigh | ● busy | C 3% (29k/1m) | H 92% (3h 7m)
 - **H and W, the 5-hour and weekly windows**: percentage used, then the time until they reset: `5d 19h`, `8h 59m`, then `20m 5s` and `59s` counting down by the second in the last hour. `N/A` when the window is not open: it closed at its reset, and the next request opens a new one.
 - **Age**: how long ago a response last reported the account's windows, in this session or any other: `5s`, `35m 3s`, `1h 35m`, `2d 4h`. The percentages only change with a response, so a session left alone shows them as they were, and this says how old they are.
 
-Each account keeps its own windows: a response counts toward the account it was sent under, and sessions share what they read for each account. Right after a change of login, the line shows what was last read for that account (or what its login record kept) until its first response.
+Each account keeps its own windows: a response counts toward the account it was sent under, and sessions share what they read for each account. Right after a change of login, the line shows what was last read for that account (or what its login record kept) until its first response. A request still running when the login changes, or at the same time as another account's in the same session, counts toward no account: the line keeps what was last read until a later response that does count.
 
 Every open session redraws its line from what they share, every two seconds. When that timer stops (Claude Code ends a timer when the machine sleeps or its plugin worker restarts), the next redraw of the prompt or the next response starts it again, and each response names the login on disk at once. A failed read of one figure never stops the others.
 

@@ -76,13 +76,19 @@ let account: Account | undefined
 // The account whose windows the line shows ('' with no login record), undefined before the first look.
 let shownId: string | undefined
 // The account the session's own last response came under: the windows the engine holds are that one's.
+// Undefined while no one knows whose they are: before any response this module saw (loaded again in a
+// session left idle, the engine may hold those of a login since replaced), after a request that may or
+// may not have replaced them, and after a change of login, since the engine also makes requests that no
+// hook here sees: from then on it may hold the new one's.
 let readingId: string | undefined
-// When the request of that response went out, undefined before any: it dates the windows the engine
-// holds, so a session left idle never passes its old ones for new.
+// When the request of that response went out, undefined with `readingId`: it dates the windows the
+// engine holds, so a session left idle never passes its old ones for new.
 let readingAt: number | undefined
-// The accounts of the requests out now: a response under another account than `readingId` may replace
-// what the engine holds at any moment, so until it is back, the engine's windows belong to no one sure.
-let pending: string[] = []
+// The requests out now, each with its account: a response under another account than `readingId` may replace
+// what the engine holds at any moment, so until it is back, the engine's windows belong to no one sure. One is
+// mixed when another account's was out at the same time, or the login changed to another meanwhile: whose
+// windows the engine holds when it ends, no one knows.
+let pending: { id: string; isMixed: boolean }[] = []
 // Looks at the session's status started so far: only the latest writes it, so a slow one never puts back
 // a status a newer one has replaced.
 let looks = 0
@@ -298,8 +304,11 @@ function hear ($: EngineInterface, state: SessionState) {
   }
 }
 
-/** The account the engine's windows now belong to, or undefined while a request under another may be replacing them. */
-const readingOwner = () => (readingId === undefined || pending.some(id => id !== readingId) ? undefined : readingId)
+/** The account the engine's windows now belong to, or undefined when unknown or while a request under another may be replacing them. */
+const readingOwner = () => (readingId === undefined || pending.some(({ id }) => id !== readingId) ? undefined : readingId)
+
+/** Marks as mixed the requests out now under any other account than this one. */
+const mix = (id: string) => pending.forEach(request => (request.isMixed ||= request.id !== id))
 
 /** Columns the footer leaves at its right end on the terminal, beside the mode label and the hint; elsewhere, no limit. */
 function roomOf (e: { surface: string; viewport?: RenderViewport }) {
@@ -346,9 +355,15 @@ async function follow ($: EngineInterface) {
   const active = await activeAccount($).catch(() => account)
   const id = idOf(active)
   const name = accountName(active?.email ?? '', accountForm)
+  // At every look, not only when the line changes account: a request may start under a login that is put
+  // on disk and replaced between two looks.
+  mix(id)
+  if (readingId !== id) {
+    readingId = undefined
+    readingAt = undefined
+  }
   if (id !== shownId) {
     shownId = id
-    readingId ??= id // before any response, what the engine holds came under this login
     await show($, { account: name, limits: [], readAt: undefined })
   } else {
     await show($, { account: name })
@@ -381,13 +396,17 @@ async function head ($: EngineInterface) {
   await show($, patch)
 }
 
-/** The context, and the windows the engine holds while they surely belong to one account. */
+/**
+ * The context, and the windows the engine holds while they surely belong to one account: the one they had
+ * when asked for, if it is still theirs once told, whatever response ends or request goes out meanwhile.
+ */
 async function measure ($: EngineInterface) {
+  const owner = readingOwner()
+  const at = readingAt
   const usage = await $.session.usage()
   const context = contextOf(usage.context)
   if (context) await show($, { context })
-  const owner = readingOwner()
-  if (owner !== undefined) await remember($, owner, windowsOf(usage.rateLimits, readingAt))
+  if (owner !== undefined && owner === readingOwner()) await remember($, owner, windowsOf(usage.rateLimits, at))
 }
 
 /**
@@ -607,28 +626,40 @@ export const register: Register = (on, options) => {
   // The request goes out under the login on disk as it starts, so its response reads that account's windows.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId === undefined) void show($, { effort: effortName(e.effort) }).catch(() => {})
-    const id = idOf(await activeAccount($).catch(() => account))
     const startedAt = await $.clock.now()
-    pending.push(id)
-    let result
+    const id = idOf(await activeAccount($).catch(() => account))
+    // Among the requests out as soon as its account is known: a change of login seen from here on marks it.
+    const request = { id, isMixed: pending.some(other => other.id !== id) }
+    mix(id)
+    pending.push(request)
+    // Null when no response came; undefined when `next` threw or the turn was cut, which end here too.
+    let stopReason: string | null | undefined
     try {
-      result = yield* next(e)
+      const result = yield* next(e)
+      stopReason = result.stopReason
+      return result
     } finally {
-      pending.splice(pending.indexOf(id), 1)
+      pending.splice(pending.indexOf(request), 1)
+      const isReading = typeof stopReason === 'string' && !request.isMixed
+      if (isReading) {
+        readingAt = id === readingId ? Math.max(readingAt ?? 0, startedAt) : startedAt
+        readingId = id
+      } else if (request.isMixed || stopReason === undefined || id !== readingId) {
+        // Its headers, or another's, may or may not have replaced the windows the engine holds: no one's until a response.
+        readingId = undefined
+        readingAt = undefined
+      }
+      const at = readingAt
+      void (async () => {
+        const [usage, now] = await Promise.all([isReading ? $.session.usage() : undefined, $.clock.now()])
+        // The login on disk first, as the loop would: a response never waits for the loop to name its account.
+        await follow($).catch(() => {})
+        // With no response there is nothing new read, and the windows are as old as they were. Nor is there when
+        // the login changed just before the end, which only this look at it finds.
+        if (usage !== undefined && readingOwner() === id) await remember($, id, windowsOf(usage.rateLimits, at), now)
+        revive($, now)
+      })().catch(() => {})
     }
-    if (id !== readingId) readingAt = undefined
-    // No stop reason, no response: the engine still holds the windows it had.
-    if (result.stopReason !== null) readingAt = Math.max(readingAt ?? 0, startedAt)
-    readingId = id
-    const at = readingAt
-    void (async () => {
-      const [usage, now] = await Promise.all([$.session.usage(), $.clock.now()])
-      // The login on disk first, as the loop would: a response never waits for the loop to name its account.
-      await follow($).catch(() => {})
-      await remember($, id, windowsOf(usage.rateLimits, at), now)
-      revive($, now)
-    })().catch(() => {})
-    return result
   })
 
   // `/effort max`: the line shows the new level as soon as it is set, saved or for this session only.
@@ -641,10 +672,9 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     revive($, await $.clock.now())
+    // The context alone: this may come before a change of login is seen. The loop takes the windows, after it looks.
     const context = contextOf(e.context)
     if (context) await show($, { context })
-    const owner = readingOwner()
-    if (owner !== undefined) await remember($, owner, windowsOf(e.rateLimits, readingAt))
     return next(e)
   })
 

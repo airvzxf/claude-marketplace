@@ -7,7 +7,7 @@ const FOLDER = '/state/claude-handoffs/-work-app'
 
 function world (
   on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
-  env: Record<string, string> = {}
+  env: Record<string, string> = {}, ages: Record<string, number> = {}, reads: string[] = []
 ) {
   mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state', ...env })
   // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
@@ -24,7 +24,7 @@ function world (
   on('fs.list', (_, e) => {
     if (files) {
       const names = Object.keys(files).filter(path => path.slice(0, path.lastIndexOf('/')) === e.path).map(path => path.slice(path.lastIndexOf('/') + 1))
-      return { value: names.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: NOW, isLink: false })) }
+      return { value: names.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: NOW - (ages[name] ?? 0), isLink: false })) }
     }
     if (e.path !== FOLDER) throw new Error('ENOENT')
     return {
@@ -35,7 +35,10 @@ function world (
       ]
     }
   })
-  on('fs.read', (_, e) => ({ value: files?.[e.path] ?? '# Ship the guard\n\n- Date: today\n' }))
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    return { value: files?.[e.path] ?? '# Ship the guard\n\n- Date: today\n' }
+  })
   // No settings hook beneath: each classic event answers nothing of its own.
   for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
   on('skill.prompt', (_, e) => ({ text: e.text }))
@@ -86,13 +89,65 @@ test('the person is told once per level when a turn ends', async ($, on) => {
   ])
 })
 
-test('after a /clear the model gets the rule and the previous session\'s handoff, not the stale one', async ($, on) => {
+test('after a /clear the model gets the rule, the previous session\'s handoff, and the old one in the last line', async ($, on) => {
   world(on, {})
   await $.classic.SessionStart({ source: 'startup', session_id: 'aaaaaaaa-0000', cwd: '/work/app' } as never)
   const [text] = (await $.classic.SessionStart({ source: 'clear', session_id: 'bbbbbbbb-0000', cwd: '/work/app' } as never)).additionalContext ?? []
   expect(text).toContain('Handoff rule (handoff plugin): at every task boundary')
   expect(text).toContain(`The previous session in this terminal left a handoff: ${FOLDER}/20261205-114800-aaaaaaaa.md ("Ship the guard", 12 min ago).`)
-  expect(text).not.toContain('dddddddd')
+  expect(text?.split('\n').at(-1)).toContain(
+    `Not counted above: 1 handoff of this directory older than 7 days, ${FOLDER}/20261120-100000-dddddddd.md ("Ship the guard", 15 days ago).`)
+})
+
+const DAY = 24 * 3_600_000
+/** With these files in the folder (name and age): the lines of the notice after a /clear, if any, and the files read for it. */
+async function noticeWith ($: any, on: On, ages: Record<string, number>) {
+  const files = Object.fromEntries(Object.keys(ages).map(name => [`${FOLDER}/${name}`, `# Title of ${name}\n`]))
+  const reads: string[] = []
+  world(on, {}, [], '/work/app', files, true, {}, ages, reads)
+  await $.classic.SessionStart({ source: 'startup', session_id: 'aaaaaaaa-0000', cwd: '/work/app' })
+  reads.length = 0
+  const [text] = (await $.classic.SessionStart({ source: 'clear', session_id: 'bbbbbbbb-0000', cwd: '/work/app' })).additionalContext
+  return { lines: text.split('\n\n')[1]?.split('\n') as string[] | undefined, reads }
+}
+
+test('several old handoffs, and none recent, give one line, and only the newest is read', async ($, on) => {
+  const { lines = [], reads } = await noticeWith($, on, {
+    '20261110-100000-cccccccc.md': 25 * DAY,
+    '20261121-100000-eeeeeeee.md': 14 * DAY - 1,
+    '20261120-100000-dddddddd.md': 15 * DAY
+  })
+  expect(lines.length).toBe(2)
+  expect(lines[0]).toContain('Do not read any handoff unless the user asks to continue.')
+  expect(lines[1]).toContain(`Not counted above: 3 handoffs of this directory older than 7 days, the newest of them ${FOLDER}/20261121-100000-eeeeeeee.md ("Title of 20261121-100000-eeeeeeee.md", 13 days ago).`)
+  expect(reads).toEqual([`${FOLDER}/20261121-100000-eeeeeeee.md`])
+})
+
+test('an old file without the name of a handoff is not counted, not even when it is the newest', async ($, on) => {
+  const { lines = [], reads } = await noticeWith($, on, { 'design.md': 8 * DAY, '20261120-100000-dddddddd.md': 15 * DAY })
+  expect(lines.at(-1)).toContain(`Not counted above: 1 handoff of this directory older than 7 days, ${FOLDER}/20261120-100000-dddddddd.md (`)
+  expect(reads).toEqual([`${FOLDER}/20261120-100000-dddddddd.md`])
+})
+
+test('old files without the name of a handoff, alone, give no notice', async ($, on) => {
+  const { lines, reads } = await noticeWith($, on, {
+    'design.md': 8 * DAY, '20261120-design.md': 15 * DAY, '20261120-100000-DDDDDDDD.md': 15 * DAY, '20261120-100000-dddddddd-2.md': 15 * DAY
+  })
+  expect(lines).toBe(undefined)
+  expect(reads).toEqual([])
+})
+
+test('the previous session\'s handoff, when it is old, is one more old one', async ($, on) => {
+  const { lines = [] } = await noticeWith($, on, { '20261125-100000-aaaaaaaa.md': 10 * DAY, '20261120-100000-dddddddd.md': 15 * DAY })
+  expect(lines.length).toBe(2)
+  expect(lines[0]).toContain('Do not read any handoff')
+  expect(lines[1]).toContain(`Not counted above: 2 handoffs of this directory older than 7 days, the newest of them ${FOLDER}/20261125-100000-aaaaaaaa.md (`)
+})
+
+test('a handoff of exactly 7 days is still a recent one, whatever its name', async ($, on) => {
+  const { lines = [] } = await noticeWith($, on, { 'notes.md': 7 * DAY, '20261128-115959-cccccccc.md': 7 * DAY + 1 })
+  expect(lines[1]).toBe(`- ${FOLDER}/notes.md ("Title of notes.md", 168 h ago)`)
+  expect(lines.at(-1)).toContain(`Not counted above: 1 handoff of this directory older than 7 days, ${FOLDER}/20261128-115959-cccccccc.md ("Title of 20261128-115959-cccccccc.md", 7 days ago)`)
 })
 
 test('a resumed session gets nothing; a compacted one gets the rule alone', async ($, on) => {

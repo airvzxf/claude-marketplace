@@ -347,18 +347,36 @@ function accounts ($: Body[0], on: Body[1], stored: Record<string, unknown>) {
     /** The windows the engine holds. */
     rateLimits: [] as Windows,
     /** What a request comes to: the windows its headers bring, if any, and how it ends. */
-    answer: { ends: 'response' } as { headers?: Windows; ends: 'response' | 'nothing' | 'throws' | 'cut' },
+    answer: { ends: 'response' } as { headers?: Windows; ends: 'response' | 'nothing' | 'throws' | 'cut'; until?: Promise<void> },
+    /** What the next ask for the usage waits for: the windows it then tells. */
+    slow: undefined as Promise<Windows> | undefined,
     login: { id: '', mtimeMs: 0 },
     signIn: (id: string) => {
       world.login = { id, mtimeMs: world.login.mtimeMs + 1 }
     },
     request: async () => {
       const step = $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', effort: 'medium', messageCount: 1 })
+      const { ends } = world.answer
       try {
-        for await (const _ of step) if (world.answer.ends === 'cut') break
-        if (world.answer.ends !== 'cut') await step.result
+        for await (const _ of step) if (ends === 'cut') break
+        if (ends !== 'cut') await step.result
       } catch { /* the request failed */ }
       await world.clock.settle()
+    },
+    /** A request that is out, its headers in, until the function this gives is called: then its response ends. */
+    send: async (headers: Windows) => {
+      let end = () => {}
+      world.answer = { headers, ends: 'response', until: new Promise(resolve => (end = resolve)) }
+      const request = world.request()
+      await world.clock.settle()
+      return async () => {
+        end()
+        await request
+      }
+    },
+    /** The engine tells what it holds, as it does on its own. */
+    measure: async () => {
+      await $.session.measure({ context: { window: 1_000_000 }, rateLimits: world.rateLimits, changed: ['rateLimits'] } as never)
     },
     text: async () => {
       const ui = await $.ui.mount({ plugin: 'usage-line', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
@@ -377,12 +395,17 @@ function accounts ($: Body[0], on: Body[1], stored: Record<string, unknown>) {
   on('fs.read', () => ({ value: JSON.stringify({ oauthAccount: { accountUuid: world.login.id, emailAddress: `${world.login.id}@example.com` } }) }))
   on('settings.read', () => ({ value: {} }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
-  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: world.rateLimits } }))
+  on('session.usage', async () => {
+    const { slow } = world
+    world.slow = undefined
+    return { value: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: slow ? await slow : world.rateLimits } }
+  })
   on('session.measure', () => ({ changed: ['rateLimits'] }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.step', async function * (_, e) {
-    const { headers, ends } = world.answer
+    const { headers, ends, until } = world.answer
     world.rateLimits = headers ?? world.rateLimits
+    await until
     if (ends === 'cut') yield { kind: 'text', index: 0, text: 'Hel' }
     if (ends === 'throws') throw new Error('connection reset')
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: ends === 'response' ? 'end_turn' : null, usage: null }
@@ -396,9 +419,10 @@ function accounts ($: Body[0], on: Body[1], stored: Record<string, unknown>) {
 
 // Two accounts, as measured: ana's week resets days after bob's, and is far less used.
 const HOUR = 3_600_000
+const RESET_ANA = new Date(NOW + 129 * HOUR + 60_000).toISOString()
 const ANA = [
   { kind: 'five_hour', percentUsed: 40, resetsAt: RESET_5H },
-  { kind: 'seven_day', percentUsed: 26, resetsAt: new Date(NOW + 129 * HOUR + 60_000).toISOString() }
+  { kind: 'seven_day', percentUsed: 26, resetsAt: RESET_ANA }
 ]
 const RESET_BOB = new Date(NOW + 35 * HOUR + 60_000).toISOString()
 const bobs = (fiveHour: number, week: number) => [
@@ -485,6 +509,110 @@ for (const [name, ends] of [['gets no response', 'nothing'], ['throws', 'throws'
     await world.request()
     expect(await world.text()).toBe('bob@example* | Opus 5.5 Medium | H 61% (27m 9s) | W 91% (1d 11h) | 0s ago')
     expect(stored).toEqual({ ...kept, 'limits:bob': dated(bobs(61, 91), NOW + 8000), 'readAt:bob': NOW + 8000 })
+  })
+}
+
+/** Both accounts' windows, as read a minute ago. */
+const known = () => ({
+  'limits:ana': dated(ANA, NOW - 60_000), 'readAt:ana': NOW - 60_000, 'limits:bob': dated(bobs(50, 84), NOW - 60_000), 'readAt:bob': NOW - 60_000
+})
+
+for (const [first, last] of [['bob', 'bob'], ['ana', 'bob'], ['ana', 'ana']] as const) {
+  test(`requests out under two accounts, ${first}'s ending first and ${last}'s headers the last, store nothing`, async ($, on) => {
+    const stored: Record<string, unknown> = known()
+    const world = accounts($, on, stored)
+    world.signIn('ana')
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const endAna = await world.send(ANA)
+    world.signIn('bob')
+    const endBob = await world.send(bobs(61, 91))
+    if (last === 'ana') world.rateLimits = ANA
+    for (const end of first === 'bob' ? [endBob, endAna] : [endAna, endBob]) {
+      await end()
+      for (const wait of [0, 4000]) {
+        await world.clock.advance(wait)
+        // The reset of the week tells whose a reading is.
+        expect(JSON.stringify(stored['limits:ana'])).not.toContain(RESET_BOB)
+        expect(JSON.stringify(stored['limits:bob'])).not.toContain(RESET_ANA)
+      }
+    }
+    expect(stored).toEqual(known())
+    expect(await world.text()).toBe('bob@example* | Opus 5.5 Medium | H 50% (27m 9s) | W 84% (1d 11h) | 1m 8s ago')
+
+    world.answer = { headers: bobs(62, 92), ends: 'response' }
+    await world.request()
+    expect(stored).toEqual({ ...known(), 'limits:bob': dated(bobs(62, 92), NOW + 8000), 'readAt:bob': NOW + 8000 })
+  })
+}
+
+test('a change of login leaves what an idle session\'s engine holds to no one, back under the first login too', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  const world = accounts($, on, stored)
+  world.signIn('ana')
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  world.answer = { headers: ANA, ends: 'response' }
+  await world.request()
+  const kept = { 'limits:ana': dated(ANA, NOW), 'readAt:ana': NOW }
+  expect(stored).toEqual(kept)
+
+  // Bob's windows come by a request of the engine that no `turn.step` tells of, first before the loop looks.
+  world.signIn('bob')
+  world.rateLimits = bobs(61, 91)
+  await world.measure()
+  expect(stored).toEqual(kept)
+  await world.clock.advance(4000)
+  await world.measure()
+  expect(await world.text()).toBe('bob@example* | Opus 5.5 Medium')
+  expect(stored).toEqual(kept)
+
+  world.signIn('ana')
+  await world.clock.advance(4000)
+  await world.measure()
+  expect(await world.text()).toBe('ana@example* | Opus 5.5 Medium | H 40% (27m 9s) | W 26% (5d 9h) | 8s ago')
+  expect(stored).toEqual(kept)
+})
+
+for (const [name, seenMs] of [['seen by the loop', 4000], ['right before it ends', 0]] as const) {
+  test(`a change of login while a request is out, ${name}, leaves its response no windows to store`, async ($, on) => {
+    const stored: Record<string, unknown> = known()
+    const world = accounts($, on, stored)
+    world.signIn('ana')
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const end = await world.send(ANA)
+    world.signIn('bob')
+    world.rateLimits = bobs(61, 91) // by a request that no `turn.step` tells of
+    await world.clock.advance(seenMs)
+    await end()
+    expect(stored).toEqual(known())
+    await world.clock.advance(4000)
+    expect(stored).toEqual(known())
+    expect(await world.text()).toMatch(/^bob@example\* \| Opus 5\.5 Medium \| H 50% \(27m \d+s\) \| W 84% \(1d 11h\)/)
+  })
+}
+
+for (const isBack of [true, false]) {
+  test(`usage told late is not given to another account: a response under it ${isBack ? 'ended' : 'is out'} meanwhile`, async ($, on) => {
+    const stored: Record<string, unknown> = {}
+    const world = accounts($, on, stored)
+    world.signIn('ana')
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    world.answer = { headers: ANA, ends: 'response' }
+    await world.request()
+    let tell = (_: Windows) => {}
+    world.slow = new Promise(resolve => (tell = resolve))
+    await world.clock.advance(2000)
+    expect(world.slow).toBeUndefined() // the loop has asked
+
+    world.signIn('bob')
+    const end = await world.send(bobs(61, 91))
+    if (isBack) await end()
+    tell(isBack ? ANA : bobs(61, 91)) // as they were when asked for, or as they are now
+    await world.clock.settle()
+    const kept = { 'limits:ana': dated(ANA, NOW), 'readAt:ana': NOW }
+    const bob = { 'limits:bob': dated(bobs(61, 91), NOW + 2000), 'readAt:bob': NOW + 2000 }
+    expect(stored).toEqual(isBack ? { ...kept, ...bob } : kept)
+    await end()
+    expect(stored).toEqual({ ...kept, ...bob })
   })
 }
 

@@ -3,6 +3,8 @@
 
   claude-sessions              every live session, 2 lines each
   claude-sessions -l           add a third line: summary or last prompt
+  claude-sessions -p           a table: the version of each plugin per session
+  claude-sessions -o           that table, only the sessions with an outdated plugin
   claude-sessions --json       machine-readable output (for scripts/plugins)
   claude-sessions --watch N    redraw every N seconds (Ctrl-C to stop)
   claude-sessions --project [PATH]
@@ -24,13 +26,14 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
               if os.environ.get("CLAUDE_CONFIG_DIR") else HOME / ".claude.json")
 ACCOUNTS_DIR = Path(os.environ.get("CLAUDE_ACCOUNTS_DIR")
                     or HOME / ".local/share/claude-accounts")
+PLUGINS_DIR = CLAUDE_DIR / "plugins"
 VERSIONS_DIR = HOME / ".local/share/claude/versions"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "claude-sessions"
 RELEASES_URL = "https://downloads.claude.ai/claude-code-releases/{channel}"
@@ -348,6 +351,45 @@ def newest_installed() -> str | None:
     return max(vs, key=vkey) if vs else None
 
 
+def installed_plugins() -> dict[str, str]:
+    """plugin@marketplace -> the newest version installed, whatever its scope."""
+    data = read_json(PLUGINS_DIR / "installed_plugins.json")
+    out = {}
+    for key, entries in inner(data if isinstance(data, dict) else {}, "plugins").items():
+        found = [(vkey(e["version"]), str(e.get("lastUpdated") or ""), e["version"])
+                 for e in (entries if isinstance(entries, list) else ())
+                 if isinstance(e, dict) and isinstance(e.get("version"), str)]
+        if found:                         # the date decides between commit ids
+            out[key] = max(found)[2]
+    return out
+
+
+def loaded_plugins(table) -> dict[int, dict[str, str]]:
+    """pid -> {plugin@marketplace: version}, from the mark a session leaves in
+    the folder of each version it loads. After /reload-plugins the mark of the
+    version before stays, so the newest one tells. A plugin of a marketplace
+    in a local folder leaves none, nor does a session in a box."""
+    best: dict[int, dict[str, tuple]] = {}
+    for mark in (PLUGINS_DIR / "cache").glob("*/*/*/.in_use/*"):
+        market, plugin, version = mark.parts[-5:-2]
+        pid = int(mark.name) if mark.name.isdecimal() else 0
+        if pid not in table or str(parse(tail(mark, 4096)).get("procStart")) != table[pid][2]:
+            continue                      # the process is gone or the pid reused
+        try:
+            rank = (mark.stat().st_mtime_ns, vkey(version), version)
+        except OSError:
+            continue
+        mine = best.setdefault(pid, {})
+        key = f"{plugin}@{market}"
+        mine[key] = max(mine.get(key, rank), rank)
+    return {pid: {key: rank[2] for key, rank in mine.items()} for pid, mine in best.items()}
+
+
+def outdated(x: dict, installed: dict[str, str]) -> bool:
+    """Whether a session loaded a plugin version other than the installed one."""
+    return any(v != installed.get(k) for k, v in x["plugins"].items())
+
+
 def update_channel() -> str:
     """Release channel of the native installer (settings.autoUpdatesChannel)."""
     for f in (CLAUDE_DIR / "settings.json", STATE_FILE):
@@ -440,6 +482,7 @@ def collect(project: str | None, offline: bool = False) -> dict:
     active = (state.get("oauthAccount") or {})
     active_uuid = active.get("accountUuid")
     newest = newest_installed()
+    loaded = loaded_plugins(table)
 
     sessions = []
     for f in (CLAUDE_DIR / "sessions").glob("*.json"):
@@ -474,6 +517,7 @@ def collect(project: str | None, offline: bool = False) -> dict:
             "started": (s.get("startedAt") or 0) / 1000 or None,
             "version": ver,
             "restart_needed": bool(ver and newest and vkey(ver) < vkey(newest)),
+            "plugins": loaded.get(pid, {}),
             "model": t.get("model"),
             "effort": t.get("effort"),
             "mode": t.get("mode"),
@@ -499,7 +543,8 @@ def collect(project: str | None, offline: bool = False) -> dict:
     return {"generated": time.time(), "newest_installed": newest,
             "released": released, "channel": update_channel(),
             "update_available": bool(released and newest and vkey(released) > vkey(newest)),
-            "active_account": active_name, "offline": offline, "sessions": sessions}
+            "active_account": active_name, "offline": offline,
+            "plugins": installed_plugins(), "sessions": sessions}
 
 
 # ---------------------------------------------------------------- render
@@ -651,6 +696,53 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
     return "\n".join(out)
 
 
+def render_plugins(data: dict, width: int) -> str:
+    """A row per session, a column per plugin: the version the session loaded,
+    dim when it is the installed one, which the header shows. Columns that do
+    not fit the width go in another table below."""
+    ss, installed = data["sessions"], data["plugins"]
+    keys = sorted(set(installed).union(*(x["plugins"] for x in ss)), key=lambda k: k.split("@"))
+    short = [k.split("@")[0] for k in keys]
+    titles = [k if short.count(t) > 1 else t for k, t in zip(keys, short)]
+
+    def cell(x, k):
+        v = x["plugins"].get(k)
+        if v in (None, installed.get(k)):
+            return C.w("90", v or "-")
+        return C.w("1;33", v) if C.on else f"{v} ⟳"    # without color, only a sign tells it
+
+    cells = [[installed.get(k, "-") for k in keys]] + [[cell(x, k) for k in keys] for x in ss]
+    least = [max(map(dwidth, column)) for column in zip(*cells)]    # a version is never cut
+    longest = max([7] + [dwidth(names(x, 1000, "0", " · ")) for x in ss])
+    shortest = min(longest, 24)           # of the first column, before a plugin moves below
+
+    def table(a, b):
+        """The columns of the plugins a to b."""
+        low = least[a:b]
+        wide = [max(n, dwidth(t)) for n, t in zip(low, titles[a:b])]
+        room = width - 3 * len(wide) - 4      # what the bars and spaces leave
+        first = min(longest, max(shortest, room - sum(wide)))
+        while first + sum(wide) > room and wide != low:    # then the longest titles
+            i = max((i for i in range(len(wide)) if wide[i] > low[i]), key=lambda i: wide[i])
+            wide[i] -= 1
+
+        def line(*row):
+            bar = C.w("90", "|")
+            return f"{bar} " + f" {bar} ".join(c + " " * (n - dwidth(c)) for c, n in zip(row, [first, *wide])) + f" {bar}"
+
+        return "\n".join([
+            line(C.w("1", "Session"), *(C.w("1", clip(t, n)) for t, n in zip(titles[a:b], wide))),
+            line("", *cells[0][a:b]),
+            line(*(C.w("90", "-" * n) for n in [first, *wide])),
+            *(line(names(x, first, "38;5;250", " · "), *row[a:b]) for x, row in zip(ss, cells[1:]))])
+
+    starts = [0]
+    for i in range(1, len(keys)):
+        if shortest + 4 + sum(n + 3 for n in least[starts[-1]:i + 1]) > width:
+            starts.append(i)
+    return "\n\n".join(table(a, b) for a, b in zip(starts, [*starts[1:], len(keys)]))
+
+
 # ---------------------------------------------------------------- main
 
 def main() -> None:
@@ -661,6 +753,10 @@ def main() -> None:
     form = ap.add_mutually_exclusive_group()
     form.add_argument("-l", "--long", action="store_true", help="add the summary / last prompt line")
     form.add_argument("-s", "--short", action="store_true", help="one line per session")
+    form.add_argument("-p", "--plugins", action="store_true",
+                      help="a table: the version of each plugin per session")
+    ap.add_argument("-o", "--outdated", action="store_true",
+                    help="like -p, only the sessions with an outdated plugin")
     ap.add_argument("--json", action="store_true", help="print JSON instead of text")
     ap.add_argument("--watch", type=float, metavar="N", help="redraw every N seconds")
     ap.add_argument("--project", nargs="?", const=".", metavar="PATH",
@@ -670,6 +766,8 @@ def main() -> None:
     ap.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
     a = ap.parse_args()
+    if a.outdated and (a.short or a.long):
+        ap.error("argument -o/--outdated: not allowed with -s/--short or -l/--long")
 
     if not (CLAUDE_DIR / "sessions").is_dir():
         die(f"no session directory at {CLAUDE_DIR / 'sessions'}")
@@ -679,9 +777,14 @@ def main() -> None:
 
     def once():
         data = collect(project, a.offline)
+        if a.outdated:
+            data["sessions"] = [x for x in data["sessions"] if outdated(x, data["plugins"])]
         if a.json:
             return json.dumps(data, ensure_ascii=False, indent=2)
-        return render(data, a.long, shutil.get_terminal_size((120, 40)).columns, a.short)
+        if a.outdated and not data["sessions"]:
+            return "No session has an outdated plugin."
+        width = shutil.get_terminal_size((120, 40)).columns
+        return render_plugins(data, width) if a.plugins or a.outdated else render(data, a.long, width, a.short)
 
     if not a.watch:
         print(once())

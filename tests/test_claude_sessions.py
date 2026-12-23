@@ -206,8 +206,8 @@ class PluginsTable(unittest.TestCase):
     def test_a_row_per_session_and_a_column_per_plugin(self):
         self.assertEqual(self.rows(("0.3.0", "0.7.0", "0.6.1"), ("0.3.0", "0.5.0", "0.6.1"), ("0.2.1", "0.0.1")), [
             "| Session                   | agent-box | handoff | usage-line |",
-            "|                           | 0.3.0     | 0.7.0   | 0.6.1      |",
             "| ------------------------- | --------- | ------- | ---------- |",
+            "|                           | 0.3.0     | 0.7.0   | 0.6.1      |",
             "| ubithings · Ubithings     | 0.3.0     | 0.7.0   | 0.6.1      |",
             "| ferrumland · Ferrumland   | 0.3.0     | 0.5.0 ⟳ | 0.6.1      |",
             "| quiztractor · Quiztractor | 0.2.1 ⟳   | 0.0.1 ⟳ | -          |"])
@@ -215,12 +215,12 @@ class PluginsTable(unittest.TestCase):
     def test_a_star_and_a_legend_for_a_session_to_restart(self):
         self.assertEqual(self.rows(("0.3.0*", "0.7.0", "0.6.1"), ("0.3.0", "0.5.0*", "0.6.0")), [
             "| Session                 | agent-box | handoff  | usage-line |",
-            "|                         | 0.3.0     | 0.7.0    | 0.6.1      |",
             "| ----------------------- | --------- | -------- | ---------- |",
+            "|                         | 0.3.0     | 0.7.0    | 0.6.1      |",
             "| ubithings · Ubithings   | 0.3.0*    | 0.7.0    | 0.6.1      |",
             "| ferrumland · Ferrumland | 0.3.0     | 0.5.0* ⟳ | 0.6.0 ⟳    |",
             "",
-            "* reloaded, not restarted: restart the session to drop the previous version"])
+            "(*) reloaded, not restarted: restart the session to drop the previous version"])
 
     def test_only_the_pending_columns(self):
         def titles(*versions, **kw):
@@ -230,8 +230,8 @@ class PluginsTable(unittest.TestCase):
         now = ("0.3.0", "0.7.0", "0.6.1")
         self.assertEqual(self.rows(now, ("0.3.0", "0.5.0", "0.6.1"), only_pending=True), [
             "| Session                 | handoff |",
-            "|                         | 0.7.0   |",
             "| ----------------------- | ------- |",
+            "|                         | 0.7.0   |",
             "| ubithings · Ubithings   | 0.7.0   |",
             "| ferrumland · Ferrumland | 0.5.0 ⟳ |"])
         self.assertEqual(titles(("0.3.0*", "0.7.0", "0.6.1")), ["agent-box"])
@@ -241,7 +241,7 @@ class PluginsTable(unittest.TestCase):
 
     def test_only_another_version_stands_out(self):
         cs.C.on = True
-        head, versions, _, line = self.rows(("0.3.0", "0.5.0", "0.6.1"))
+        head, _, versions, line = self.rows(("0.3.0", "0.5.0", "0.6.1"))
         self.assertIn("\033[38;5;250mubithings\033[0m · \033[1mUbithings\033[0m", line)
         for cell in ("\033[90m0.3.0\033[0m", "\033[1;33m0.5.0\033[0m", "\033[90m0.6.1\033[0m"):
             self.assertIn(cell, line)
@@ -288,7 +288,7 @@ class PluginsTable(unittest.TestCase):
     def test_a_plugin_removed_since_and_two_of_one_name(self):
         rows = cs.render_plugins({"plugins": {"a-b@x": "4.0.0", "a@x": "1.0.0", "a@y": "2.0.0"}, "sessions": [
             session(plugins={"a@x": "1.0.0", "gone@x": "3.0.0"})]}, 120).splitlines()
-        self.assertEqual([re.split(r" +\| ?", x)[1:-1] for x in (rows[0], rows[1], rows[3])],
+        self.assertEqual([re.split(r" +\| ?", x)[1:-1] for x in (rows[0], rows[2], rows[3])],
                          [["a@x", "a@y", "a-b", "gone"], ["1.0.0", "2.0.0", "4.0.0", "-"], ["1.0.0", "-", "-", "3.0.0 ⟳"]])
 
     def test_nothing_open_or_installed(self):

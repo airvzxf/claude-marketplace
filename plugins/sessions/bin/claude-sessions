@@ -28,7 +28,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -706,14 +706,15 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
     return "\n".join(out)
 
 
-HELD = "* reloaded, not restarted: restart the session to drop the previous version"
+# "(*)": /sessions shows this as Markdown, where "* " would start a list.
+HELD = "(*) reloaded, not restarted: restart the session to drop the previous version"
 
 
 def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
     """A row per session, a column per plugin: the version the session runs,
-    dim when it is the installed one, which the header shows, and with a * when
-    it still holds the previous one. Columns that do not fit the width go in
-    another table below."""
+    dim when it is the installed one, which the first row shows, and with a *
+    when it still holds the previous one. Columns that do not fit the width go
+    in another table below."""
     ss, installed = data["sessions"], data["plugins"]
     keys = sorted(set(installed).union(*(x["plugins"] for x in ss)), key=lambda k: k.split("@"))
     short = [k.split("@")[0] for k in keys]
@@ -752,8 +753,8 @@ def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
 
         return "\n".join([
             line(C.w("1", "Session"), *(C.w("1", clip(t, n)) for t, n in zip(titles[a:b], wide))),
-            line("", *cells[0][a:b]),
             line(*(C.w("90", "-" * n) for n in [first, *wide])),
+            line("", *cells[0][a:b]),
             *(line(names(x, first, "38;5;250", " · "), *row[a:b]) for x, row in zip(ss, cells[1:]))])
 
     starts = [0]

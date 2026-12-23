@@ -227,19 +227,21 @@ class Render(unittest.TestCase):
 
     def test_the_short_header_counts_the_icons(self):
         now, claude, plugin, held = (session(**why) for why in ({}, self.OLD_CLAUDE, self.OLD_PLUGIN, self.HELD_PLUGIN))
-        for ss, count, code in (((now, claude, plugin, held), 3, "1;33"), ((held, plugin), 2, "1;33"), ((held, claude), 2, "1;33"),
-                                ((now, held, held), 2, "38;5;97")):
+        for ss, count, code in (((now, claude, plugin, held), "3 need", "1;33"), ((held, plugin), "2 need", "1;33"),
+                                ((held, claude), "2 need", "1;33"), ((now, held, held), "2 need", "38;5;97"),
+                                ((now, plugin), "1 needs", "1;33"), ((now, held), "1 needs", "38;5;97")):
             head, *rows = self.lines(*ss, color=True, short=True)
-            self.assertIn(f" · \033[{code}m⟳ {count} need a restart\033[0m", head)
-            self.assertEqual(sum("⟳" in x for x in rows), count)
+            self.assertIn(f" · \033[{code}m⟳ {count} a restart\033[0m", head)
+            self.assertEqual(sum("⟳" in x for x in rows), int(count.split()[0]))
         self.assertNotIn("⟳", "".join(self.lines(now, now, short=True)))
 
     def test_the_other_forms_tell_only_of_claude_code(self):
-        plugin, held = session(**self.OLD_PLUGIN), session(**self.HELD_PLUGIN)
+        claude, plugin, held = (session(**why) for why in (self.OLD_CLAUDE, self.OLD_PLUGIN, self.HELD_PLUGIN))
         for long in (False, True):
             self.assertNotIn("⟳", "".join(self.lines(plugin, held, long=long)))
-            head, *rows = self.lines(plugin, held, session(**self.OLD_CLAUDE), color=True, long=long)
-            self.assertIn(" · \033[1;33m⟳ 1 need a restart\033[0m", head)
+            self.assertIn(" · \033[1;33m⟳ 2 need a restart\033[0m", self.lines(claude, held, claude, color=True, long=long)[0])
+            head, *rows = self.lines(plugin, held, claude, color=True, long=long)
+            self.assertIn(" · \033[1;33m⟳ 1 needs a restart\033[0m", head)
             self.assertEqual([x.count("⟳") for x in rows if "⟳" in x], [1])
             self.assertIn("\033[1;33m2.1.346 ⟳ restart\033[0m", rows[-1])
 

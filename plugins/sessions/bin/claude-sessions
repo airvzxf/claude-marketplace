@@ -659,9 +659,10 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         restarts = [restart_code(x, data["plugins"]) for x in ss]
     else:    # these rows only tell of Claude Code's own version
         restarts = ["1;33" if x["restart_needed"] else None for x in ss]
-    if any(restarts):
+    count = sum(map(bool, restarts))
+    if count:
         head.append(C.w("1;33" if "1;33" in restarts else RELOADED,
-                        f"⟳ {sum(map(bool, restarts))} need a restart"))
+                        f"⟳ {count} need{'s' if count == 1 else ''} a restart"))
     out = [" · ".join(head), ""]
 
     if short:

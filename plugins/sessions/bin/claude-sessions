@@ -706,13 +706,13 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
     return "\n".join(out)
 
 
-HELD = "* reloaded, not restarted: restart the session to drop the older version"
+HELD = "* reloaded, not restarted: restart the session to drop the previous version"
 
 
 def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
     """A row per session, a column per plugin: the version the session runs,
     dim when it is the installed one, which the header shows, and with a * when
-    it still holds an older one. Columns that do not fit the width go in
+    it still holds the previous one. Columns that do not fit the width go in
     another table below."""
     ss, installed = data["sessions"], data["plugins"]
     keys = sorted(set(installed).union(*(x["plugins"] for x in ss)), key=lambda k: k.split("@"))
@@ -806,7 +806,7 @@ def main() -> None:
         if a.json:
             return json.dumps(data, ensure_ascii=False, indent=2)
         if a.outdated and not data["sessions"]:
-            return "No session has an outdated plugin."
+            return "No session has an outdated plugin or a restart pending."
         width = shutil.get_terminal_size((120, 40)).columns
         if a.plugins or a.outdated:
             return render_plugins(data, width, a.outdated)

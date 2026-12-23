@@ -11,7 +11,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'sessions',
-      description: 'List every open Claude Code session (-s: one line each, -l: add summaries, -p: the plugin versions each one loaded, -o: only those with an outdated one, --project: this folder only, --offline)',
+      description: 'List every open Claude Code session (-s: one line each, -l: add summaries, -p: the plugin versions each one loaded, -o: only what is pending, an update or a restart, --project: this folder only, --offline)',
     })
     return next(e)
   })

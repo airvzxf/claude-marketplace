@@ -220,7 +220,7 @@ class PluginsTable(unittest.TestCase):
             "| ubithings · Ubithings   | 0.3.0*    | 0.7.0    | 0.6.1      |",
             "| ferrumland · Ferrumland | 0.3.0     | 0.5.0* ⟳ | 0.6.0 ⟳    |",
             "",
-            "* reloaded, not restarted: restart the session to drop the older version"])
+            "* reloaded, not restarted: restart the session to drop the previous version"])
 
     def test_only_the_pending_columns(self):
         def titles(*versions, **kw):
@@ -364,7 +364,7 @@ class PluginVersions(unittest.TestCase):
         self.assertIn("New one", run("0.7.0", "-o").stdout)
         for held in ("handoff/0.6.0", "lsp/0.9.0"):    # what /restart does
             (cs.PLUGINS_DIR / f"cache/m/{held}/.in_use/{parent[0]}").unlink()
-        self.assertEqual(run("0.7.0", "-o").stdout, "No session has an outdated plugin.\n")
+        self.assertEqual(run("0.7.0", "-o").stdout, "No session has an outdated plugin or a restart pending.\n")
         self.assertEqual(run("0.7.0", "-o", "-s").returncode, 2)
 
     def test_the_newest_installed_of_every_scope(self):

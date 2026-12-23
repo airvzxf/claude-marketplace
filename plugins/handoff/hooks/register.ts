@@ -1,8 +1,8 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { carriedNote, carry } from './facts'
 import {
-  boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, type Handoff, handoffNotice, handoffRoot, type Level,
-  type Limits, levelOf, MAX_AGE_MS, modelNote, personNote, projectSlug, titleOf
+  boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
+  type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug, titleOf
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
 import { type Decision, decide, isPerson } from './rotate'
@@ -115,7 +115,8 @@ export const register: Register = (on, options) => {
     const notes = [boundaryRule(alone.enabled)]
     if (e.source === 'startup' || e.source === 'clear') {
       const folder = await sessionFolder($, e.cwd)
-      const notice = folder ? handoffNotice(await openHandoffs($, folder), previous) : undefined
+      const found = folder ? await openHandoffs($, folder) : undefined
+      const notice = found && handoffNotice(found.recent, previous, found.old)
       if (notice) notes.push(notice)
     }
     return { ...result, additionalContext: [...(result.additionalContext ?? []), notes.join('\n\n')] }
@@ -194,20 +195,30 @@ async function noteForModel ($: EngineInterface, guard: Guard, e: { session_id: 
   return modelNote(m.level, m.tokens, guard.limits)
 }
 
-/** The open handoffs of a handoffs folder, at most a week old; none when the folder is missing. */
-async function openHandoffs ($: EngineInterface, folder: string): Promise<Handoff[]> {
+/**
+ * The open handoffs of a handoffs folder: each one of at most a week, and how many are older, with the newest of
+ * those, the only old one it reads; none when the folder is missing.
+ */
+async function openHandoffs (
+  $: EngineInterface, folder: string
+): Promise<{ recent: Handoff[]; old: OldHandoffs | undefined }> {
   const entries = await $.fs.list(folder).catch(() => [])
   const now = await $.clock.now()
-  const found: Handoff[] = []
+  const withTitle = async (file: { path: string; ageMs: number }): Promise<Handoff> =>
+    ({ ...file, title: titleOf(await $.fs.read(file.path, { length: 4096 }).catch(() => '')) })
+  const recent: Handoff[] = []
+  let count = 0
+  let newest: { path: string; ageMs: number } | undefined
   for (const entry of entries) {
     if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue
-    const ageMs = now - entry.mtimeMs
-    if (ageMs > MAX_AGE_MS) continue
-    const path = `${folder}/${entry.name}`
-    const title = titleOf(await $.fs.read(path, { length: 4096 }).catch(() => ''))
-    found.push({ path, title, ageMs })
+    const file = { path: `${folder}/${entry.name}`, ageMs: now - entry.mtimeMs }
+    if (file.ageMs <= MAX_AGE_MS) recent.push(await withTitle(file))
+    else if (HANDOFF_NAME.test(entry.name)) {
+      count++
+      if (!newest || file.ageMs < newest.ageMs) newest = file
+    }
   }
-  return found
+  return { recent, old: newest && { count, newest: await withTitle(newest) } }
 }
 
 /**

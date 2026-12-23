@@ -71,6 +71,33 @@ test('without a previous session every handoff is listed, and none gives no noti
   expect(handoffNotice([], 'aaaaaaaa')).toBe(undefined)
 })
 
+const DAY = 24 * 3_600_000
+const NO_READ = 'Do not read any handoff unless the user asks to continue. When resuming one, ask its open questions before ' +
+  'doing any work, and talk to the user in the language the handoff is written in.'
+const newestOld = { path: '/h/20261122-100000-eeeeeeee.md', title: 'Stale', ageMs: 14 * DAY - 1 }
+const THREE_OLD = 'Not counted above: 3 handoffs of this directory older than 7 days, the newest of them /h/20261122-100000-eeeeeeee.md ' +
+  '("Stale", 13 days ago). If the user asks to continue or resume without naming a handoff, begin your reply with one sentence ' +
+  'that mentions them, also when you resume another one; never resume any of them unless the user picks it.'
+
+test('only old handoffs give the rule about reading them and one line, for one or for several', async () => {
+  expect(handoffNotice([], undefined, { count: 3, newest: newestOld })).toBe(`${NO_READ}\n${THREE_OLD}`)
+  expect(handoffNotice([], undefined, { count: 1, newest: newestOld })).toBe(`${NO_READ}\n` +
+    'Not counted above: 1 handoff of this directory older than 7 days, /h/20261122-100000-eeeeeeee.md ("Stale", 13 days ago). ' +
+    'If the user asks to continue or resume without naming a handoff, begin your reply with one sentence that mentions it, ' +
+    'also when you resume another one; never resume it, not even as the only one, unless the user picks it.')
+})
+
+test('with recent handoffs, the old ones only add a last line to the notice', async () => {
+  const mine = { path: '/h/20261205-100000-aaaaaaaa.md', title: 'Mine', ageMs: 12 * 60_000 }
+  const other = { path: '/h/20261204-100000-cccccccc.md', title: 'Other', ageMs: 5 * 3_600_000 }
+  const old = { count: 3, newest: newestOld }
+  for (const [found, previous] of [[[other], undefined], [[mine], 'aaaaaaaa-1111'], [[other, mine], 'aaaaaaaa-1111']] as const) {
+    const notice = handoffNotice(found, previous)
+    expect(notice).toContain(found[0].path)
+    expect(handoffNotice(found, previous, old)).toBe(`${notice}\n${THREE_OLD}`)
+  }
+})
+
 test('a section ends at the next heading, and is empty when missing', async () => {
   const text = '# Goal\n\n## Next step\n\nTask 2.\n### Detail\nMore.\n\n## Verify\n`true`\n'
   expect(section(text, 'Next step')).toBe('Task 2.\n### Detail\nMore.')

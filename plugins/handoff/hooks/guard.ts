@@ -3,10 +3,14 @@
 export type Level = 0 | 1 | 2
 export type Limits = { warn: number; hard: number }
 export type Handoff = { path: string; title: string; ageMs: number }
+export type OldHandoffs = { count: number; newest: Handoff }
 
 export const DEFAULT_LIMITS: Limits = { warn: 100_000, hard: 150_000 }
-/** Handoffs older than this are not announced. */
-export const MAX_AGE_MS = 7 * 24 * 3_600_000
+const DAY_MS = 24 * 3_600_000
+/** Handoffs older than this are announced together, in one line. */
+export const MAX_AGE_MS = 7 * DAY_MS
+/** The name the skill gives a handoff. Only these count as old: a design document in the folder would be announced for ever. */
+export const HANDOFF_NAME = /^\d{8}-\d{6}-[0-9a-f]{8}\.md$/
 
 /** The handoffs folder of a working directory: every character but a letter or digit becomes `-`. */
 export const projectSlug = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
@@ -132,12 +136,26 @@ export function section (text: string, name: string): string {
   return at ? lines.slice(at.start + 1, at.end).join('\n').replace(/^(\s*\n)+/, '').trimEnd() : ''
 }
 
+/** The line about the handoffs older than `MAX_AGE_MS`. */
+function oldLine ({ count, newest }: OldHandoffs): string {
+  const isOne = count === 1
+  return `Not counted above: ${count} handoff${isOne ? '' : 's'} of this directory older than ${MAX_AGE_MS / DAY_MS} days, ` +
+    `${isOne ? '' : 'the newest of them '}${newest.path} ("${newest.title}", ${Math.floor(newest.ageMs / DAY_MS)} days ago). ` +
+    'If the user asks to continue or resume without naming a handoff, begin your reply with one sentence that ' +
+    (isOne
+      ? 'mentions it, also when you resume another one; never resume it, not even as the only one, unless the user picks it.'
+      : 'mentions them, also when you resume another one; never resume any of them unless the user picks it.')
+}
+
 /**
- * The notice about the open handoffs of this folder, newest first, pointing at the one the previous
- * session of this Claude Code process left when there is one; undefined when there are none.
+ * The notice about the open handoffs of this folder: the recent ones (`found`), newest first, pointing at the
+ * one the previous session of this Claude Code process left when it is among them, and the old ones in a last
+ * line; undefined when there are none of either.
  */
-export function handoffNotice (found: readonly Handoff[], previousSessionId: string | undefined): string | undefined {
-  if (!found.length) return undefined
+export function handoffNotice (
+  found: readonly Handoff[], previousSessionId: string | undefined, old?: OldHandoffs
+): string | undefined {
+  if (!found.length && !old) return undefined
   const sorted = [...found].sort((a, b) => a.ageMs - b.ageMs)
   const mine = previousSessionId
     ? sorted.find(h => h.path.endsWith(`-${previousSessionId.slice(0, 8)}.md`))
@@ -159,5 +177,6 @@ export function handoffNotice (found: readonly Handoff[], previousSessionId: str
   }
   lines.push('Do not read any handoff unless the user asks to continue. When resuming one, ask its open ' +
     'questions before doing any work, and talk to the user in the language the handoff is written in.')
+  if (old) lines.push(oldLine(old))
   return lines.join('\n')
 }

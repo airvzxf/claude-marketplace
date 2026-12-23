@@ -355,13 +355,15 @@ async function follow ($: EngineInterface) {
   const active = await activeAccount($).catch(() => account)
   const id = idOf(active)
   const name = accountName(active?.email ?? '', accountForm)
+  // At every look, not only when the line changes account: a request may start under a login that is put
+  // on disk and replaced between two looks.
+  mix(id)
+  if (readingId !== id) {
+    readingId = undefined
+    readingAt = undefined
+  }
   if (id !== shownId) {
     shownId = id
-    mix(id)
-    if (readingId !== id) {
-      readingId = undefined
-      readingAt = undefined
-    }
     await show($, { account: name, limits: [], readAt: undefined })
   } else {
     await show($, { account: name })

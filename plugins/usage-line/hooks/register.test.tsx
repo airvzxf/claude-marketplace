@@ -590,6 +590,28 @@ for (const [name, seenMs] of [['seen by the loop', 4000], ['right before it ends
   })
 }
 
+for (const [name, seenMs] of [['seen by the loop', 4000], ['right before it ends', 0]] as const) {
+  test(`a login that comes back to the one shown while a request under another is out, ${name}, leaves nothing to store`, async ($, on) => {
+    const stored: Record<string, unknown> = known()
+    const world = accounts($, on, stored)
+    world.signIn('bob')
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    world.signIn('ana') // and back before the loop looks: the line shows bob all along
+    const end = await world.send(ANA)
+    world.signIn('bob')
+    world.rateLimits = bobs(61, 91) // by a request that no `turn.step` tells of
+    await world.clock.advance(seenMs)
+    await end()
+    await world.clock.advance(4000)
+    expect(stored).toEqual(known())
+    expect(await world.text()).toMatch(/^bob@example\* \| Opus 5\.5 Medium \| H 50% \(27m \d+s\) \| W 84% \(1d 11h\)/)
+
+    world.answer = { headers: bobs(62, 92), ends: 'response' }
+    await world.request()
+    expect(stored['limits:bob']).toEqual(dated(bobs(62, 92), NOW + seenMs + 4000))
+  })
+}
+
 for (const isBack of [true, false]) {
   test(`usage told late is not given to another account: a response under it ${isBack ? 'ended' : 'is out'} meanwhile`, async ($, on) => {
     const stored: Record<string, unknown> = {}

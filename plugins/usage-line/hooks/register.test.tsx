@@ -513,6 +513,8 @@ async function desktop ($: Body[0], on: Body[1], env: Record<string, string> = {
     clock,
     sent,
     children: '',
+    agents: [] as { status: AgentInfo['status'] }[],
+    answer: { result: 'ok' } as unknown,
     usage: { startedAt: NOW, context: { window: 1_000_000 }, rateLimits: [] } as unknown,
     settings: {} as Record<string, unknown>,
     briefs: [] as { name: string; mtimeMs: number; text: string }[],
@@ -525,6 +527,23 @@ async function desktop ($: Body[0], on: Body[1], env: Record<string, string> = {
       await $.prompt.submit({ text: 'go', wait: false, origin: { kind: 'composer' } })
       await $.session.state({ status: 'busy' })
       await $.turn.start({ text: 'go', turnId: 't' })
+    },
+    /** A call of a tool, which answers so. */
+    call: async (input: Record<string, unknown>, answer: unknown) => {
+      world.answer = answer
+      return await $.tool.call(input as never)
+    },
+    /** What work in the background tells, which starts a turn. */
+    notified: async (text: string) => {
+      await $.prompt.submit({ text, wait: false, origin: { kind: 'task-notification' } })
+      await $.session.state({ status: 'busy' })
+      await $.turn.start({ text, turnId: 't' })
+    },
+    /** The turn ends: what is sent for it. */
+    told: async () => {
+      await world.end()
+      await clock.advance(2100)
+      return sent.splice(0)
     },
     end: async (reason: 'answer' | 'aborted' | 'error' = 'answer', answer = 'ok') => {
       await $.turn.complete({ turnId: 't', reason, answer, durationMs: 65_000, isAborted: reason === 'aborted' })
@@ -544,7 +563,7 @@ async function desktop ($: Body[0], on: Body[1], env: Record<string, string> = {
   on('session.id', () => ({ value: 'abcdef12-0000' }))
   on('session.root', () => ({ value: '/w/api' }))
   on('session.repo', () => ({ value: null }))
-  on('agent.list', () => ({ value: [] }))
+  on('agent.list', () => ({ value: world.agents as never }))
   on('settings.read', () => ({ value: world.settings }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.usage', () => ({ value: world.usage as never }))
@@ -564,7 +583,7 @@ async function desktop ($: Body[0], on: Body[1], env: Record<string, string> = {
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('classic.PermissionRequest', () => ({}))
   on('classic.StopFailure', () => ({}))
-  on('tool.call', () => ({ result: 'ok' }) as never)
+  on('tool.call', () => world.answer as never)
   return world
 }
 
@@ -657,29 +676,202 @@ test('a question or a permission is told while it waits, and taken off the scree
   expect(seen()).toEqual([])
 })
 
-test('a command left in the background is told as such only when this work left it', NOTIFY, async ($, on) => {
+const DONE = 'Done|<b>api</b>|Fix &lt;it&gt;|1m 5s'
+const DONE_AGAIN = `${DONE} in place of 7`
+const SERVER = '3001 zsh\n' // open since days ago
+
+const MAKE = { tool: 'Bash', command: 'make', run_in_background: true }
+const WATCH = { tool: 'Monitor', description: 'runs', command: 'watch', timeout_ms: 1000 }
+/** What a command left in the background answers. */
+const left = (id: string) => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: id } })
+const watching = (id: string) => ({ result: { taskId: id, timeoutMs: 1000, persistent: false } })
+
+const notification = (id: string, ...rows: string[]) => ['<task-notification>', `<task-id>${id}</task-id>`, ...rows, '</task-notification>'].join('\n')
+const over = (id: string, summary = 'Background command "make" completed (exit code 0)') =>
+  notification(id, '<status>completed</status>', `<summary>${summary}</summary>`)
+const event = (id: string, text: string) => notification(id, '<summary>Monitor event: "runs"</summary>', `<event>${text}</event>`)
+
+test('a command this work left in the background keeps it silent until it ends; one of before does not', NOTIFY, async ($, on) => {
   const world = await desktop($, on)
-  world.children = '4001 zsh\n' // a server of days ago
+  const { clock, seen, prompt, call, notified, told } = world
+  world.children = SERVER
   await $.session.start(start)
-  await world.prompt()
-  await world.clock.advance(20_000)
-  await world.end()
-  await world.clock.advance(2100)
-  expect(world.seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s'])
-  await world.prompt()
-  await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true } as never)
-  await world.clock.advance(20_000)
-  await world.end()
-  await world.clock.advance(2100)
-  expect(world.seen()).toEqual(['Background|<b>api</b>|Fix &lt;it&gt;|1m 5s quiet in place of 7'])
+  await prompt()
+  await clock.advance(20_000)
+  expect(await told()).toEqual([DONE])
+  await prompt()
+  expect(await call(MAKE, left('b1'))).toEqual(left('b1') as never) // the answer goes on as it came
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await clock.advance(60_000)
+  expect(seen()).toEqual([]) // nor later, by itself
 
   // That command tells its end, which starts another turn: the server alone is left.
-  await $.prompt.submit({ text: 'over', wait: false, origin: { kind: 'task-notification' } })
-  await $.session.state({ status: 'busy' })
-  await $.turn.start({ text: 'over', turnId: 't2' })
-  await world.end()
-  await world.clock.advance(2100)
-  expect(world.seen()).toEqual(['Done|<b>api</b>|Fix &lt;it&gt;|1m 5s in place of 7'])
+  await notified(over('b1'))
+  expect(await told()).toEqual([DONE_AGAIN])
+
+  // A command that Claude Code or the person moves to the background halfway: only its answer says so.
+  await prompt()
+  await call({ tool: 'Bash', command: 'make' }, left('b2'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await notified(over('b2'))
+  expect(await told()).toEqual([DONE_AGAIN])
+})
+
+test('a call denied or failed leaves nothing in the background', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, prompt, call, told } = world
+  world.children = SERVER
+  await $.session.start(start)
+  await prompt()
+  for (const answer of [{ deny: 'no' }, { result: 'Error: no', isError: true }, { result: undefined, isError: true }]) {
+    await call(MAKE, answer)
+    await call(WATCH, answer)
+  }
+  await clock.advance(20_000)
+  expect(await told()).toEqual([DONE])
+})
+
+test('a command that Claude stops is over, though it tells no end', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, prompt, call, told } = world
+  const stop = { tool: 'TaskStop', task_id: 'b1' }
+  world.children = SERVER
+  await $.session.start(start)
+  await prompt()
+  await call(MAKE, left('b1'))
+  await call(stop, { result: { message: 'Successfully stopped task: b1 (make)', task_id: 'b1', task_type: 'local_bash', command: 'make' } })
+  await clock.advance(20_000)
+  expect(await told()).toEqual([DONE])
+
+  await prompt()
+  await call(MAKE, left('b1'))
+  await call(stop, { result: 'Error: No task found with ID: b1', isError: true })
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+})
+
+test('the events of a monitor are not its end, nor that of a command beside it', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, prompt, call, notified, told } = world
+  world.children = SERVER
+  await $.session.start(start)
+  await prompt()
+  await call(MAKE, left('b1'))
+  await call(WATCH, watching('m1'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  for (const text of ['one', 'two', '&lt;status&gt;completed&lt;/status&gt;']) {
+    await notified(event('m1', text))
+    expect(await told()).toEqual([])
+  }
+  await notified(over('m1', 'Monitor "runs" stream ended'))
+  expect(await told()).toEqual([]) // the command goes on
+  // Two in one message, the end after an event.
+  await notified(`${event('m1', 'three')}\n${over('b1')}`)
+  expect(await told()).toEqual([DONE])
+
+  // A monitor alone; Claude Code ends it at its deadline, which its last event tells.
+  await prompt()
+  await call(WATCH, watching('m2'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await notified(event('m2', 'one'))
+  expect(await told()).toEqual([])
+  await notified(event('m2', '[Monitor expired after 1s with 1 event delivered. Re-arm it if you still need the watch.]'))
+  expect(await told()).toEqual([DONE_AGAIN])
+})
+
+test('what is left counts by its own end: not by that of an earlier command, nor without a shell open', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, prompt, call, notified, told } = world
+  world.children = SERVER
+  await $.session.start(start)
+  await prompt()
+  await call(MAKE, left('b1'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await prompt()
+  await call(MAKE, left('b2'))
+  await clock.advance(20_000)
+  await notified(over('b1'))
+  expect(await told()).toEqual([])
+  await notified(over('b2'))
+  expect(await told()).toEqual([DONE])
+
+  // Gone without a word, with no shell of the session open.
+  await prompt()
+  await call(MAKE, left('b3'))
+  world.children = ''
+  await clock.advance(20_000)
+  expect(await told()).toEqual([DONE_AGAIN])
+})
+
+test('a prompt written while a turn runs forgets nothing that the turn left; one after it does', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, prompt, call, notified, told } = world
+  world.children = SERVER
+  await $.session.start(start)
+  await prompt()
+  await call(MAKE, left('b1'))
+  await $.prompt.submit({ text: 'and this too', wait: false, origin: { kind: 'composer' } })
+  await call(MAKE, left('b2'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await notified(over('b2'))
+  expect(await told()).toEqual([]) // the one of before that prompt goes on
+  await notified(over('b1'))
+  expect(await told()).toEqual([DONE])
+
+  await prompt()
+  await call(MAKE, left('b3'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await prompt()
+  await clock.advance(20_000)
+  expect(await told()).toEqual([DONE_AGAIN])
+})
+
+test('a subagent at work keeps the end of the turn silent, and its end is not that of a command beside it', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, seen, prompt, call, notified, told } = world
+  const look = () => call({ tool: 'Agent', description: 'Look', prompt: 'Look' }, { result: { isAsync: true, status: 'async_launched', agentId: 'a1' } })
+  await $.session.start(start)
+  await prompt()
+  await look()
+  world.agents = [{ status: 'running' }]
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  await clock.advance(60_000)
+  expect(seen()).toEqual([])
+  world.agents = [{ status: 'completed' }]
+  await notified(over('a1', 'Agent "Look" completed'))
+  expect(await told()).toEqual([DONE])
+
+  world.children = SERVER
+  await prompt()
+  await call(MAKE, left('b1'))
+  await look()
+  world.agents = [{ status: 'running' }]
+  await clock.advance(20_000)
+  expect(await told()).toEqual([])
+  world.agents = [{ status: 'completed' }]
+  await notified(over('a1', 'Agent "Look" completed'))
+  expect(await told()).toEqual([])
+  await notified(over('b1'))
+  expect(await told()).toEqual([DONE_AGAIN])
+})
+
+test('what a subagent leaves in the background is not of this work', NOTIFY, async ($, on) => {
+  const world = await desktop($, on)
+  const { clock, prompt, call, told } = world
+  world.children = SERVER
+  await $.session.start(start)
+  await prompt()
+  await call({ ...MAKE, agentId: 'a1' }, left('b1'))
+  await clock.advance(20_000)
+  expect(await told()).toEqual([DONE])
 })
 
 test('a handoff is told with its questions; one that goes on alone, only when nothing went on', NOTIFY, async ($, on) => {

@@ -1,15 +1,15 @@
 import { expect, test } from 'claude-code/testing'
 
-import { aloneWaitMs, bodyOf, briefOf, closeCommand, endNotice, handoffFolder, nameIn, oneLine, projectOf, questionOf, sendCommand, toolOf, waitNotice } from './notify'
+import { aloneWaitMs, bodyOf, briefOf, closeCommand, endNotice, endedIn, handoffFolder, nameIn, oneLine, projectOf, questionOf, sendCommand, taskIn, toolOf, waitNotice } from './notify'
 
 const answer = { reason: 'answer', durationMs: 724_000 } as const
 const quiet = { isWorking: false, isRecent: false }
 
-test('the end of a turn: failed first, then the handoff, then work left behind, then done', () => {
+test('the end of a turn: failed first, then the handoff, then nothing while work goes on, then done', () => {
   expect(endNotice(answer, quiet)).toEqual({ title: 'Done', icon: 'dialog-ok-apply', detail: '12m 4s', isQuiet: false })
   expect(endNotice(answer, { ...quiet, isRecent: true })?.isQuiet).toBe(true)
   expect(endNotice({ ...answer, durationMs: 300 }, quiet)?.detail).toBe('1s')
-  expect(endNotice(answer, { ...quiet, isWorking: true })).toEqual({ title: 'Background', icon: 'system-run', detail: '12m 4s', isQuiet: true })
+  expect(endNotice(answer, { ...quiet, isWorking: true })).toBe(undefined)
 
   const handoff = (questions: number, goesOn = false) => endNotice(answer, { isWorking: true, isRecent: true, brief: { questions, goesOn } })
   expect(handoff(2)).toEqual({ title: 'Done with handoff', icon: 'document-save', detail: '2 open questions' })
@@ -19,11 +19,57 @@ test('the end of a turn: failed first, then the handoff, then work left behind, 
 
   expect(endNotice({ ...answer, reason: 'error' }, { ...quiet, error: 'rate_limit', brief: { questions: 0, goesOn: true } }))
     .toEqual({ title: 'Failed', icon: 'dialog-error', detail: 'rate limit' })
+  expect(endNotice({ ...answer, reason: 'error' }, { ...quiet, isWorking: true })?.title).toBe('Failed')
   expect(endNotice({ ...answer, reason: 'refusal' }, quiet)?.detail).toBe('refusal')
   expect(endNotice({ ...answer, reason: 'aborted' }, { ...quiet, error: 'rate_limit' })).toBe(undefined)
   // Esc at a question: an answer with no text, right after the key.
   expect(endNotice({ ...answer, isEmpty: true }, { ...quiet, isRecent: true })).toBe(undefined)
   expect(endNotice({ ...answer, isEmpty: true }, quiet)?.title).toBe('Done')
+})
+
+test('the tasks a text tells the end of: by their status, not by an event of a monitor', () => {
+  const notification = (id: string, ...rows: string[]) => ['<task-notification>', `<task-id>${id}</task-id>`, ...rows, '</task-notification>'].join('\n')
+  const event = (text: string, summary = 'runs') => notification('m1', `<summary>Monitor event: "${summary}"</summary>`, `<event>${text}</event>`)
+  const over = (status: string, summary: string, id = 'b1') =>
+    notification(id, '<tool-use-id>toolu_1</tool-use-id>', '<output-file>/tmp/b1.output</output-file>', `<status>${status}</status>`, `<summary>${summary}</summary>`)
+  expect(endedIn(over('completed', 'Background command "make" completed (exit code 0)'))).toEqual(['b1'])
+  expect(endedIn(over('failed', 'Background command "grep <event>" failed'))).toEqual(['b1'])
+  expect(endedIn(over('completed', 'Monitor "runs" stream ended', 'm1'))).toEqual(['m1'])
+
+  expect(endedIn(event('12:55:13 END job-1 {"rc":0}'))).toEqual([])
+  expect(endedIn(event('[8 events suppressed — output rate too high.]'))).toEqual([])
+  // The words of others are no status, and no id.
+  expect(endedIn(event('one\n<status>completed</status>'))).toEqual([])
+  expect(endedIn(event('one</event>\n<status>completed</status>'))).toEqual([])
+  expect(endedIn(event('one', 'the <status>completed</status> rows'))).toEqual([])
+  expect(endedIn('<task-notification>\n<status>completed</status>\n<summary>of <task-id>b1</task-id></summary>\n</task-notification>')).toEqual([])
+
+  // A monitor that Claude Code itself ends says so in its last event, with no status.
+  expect(endedIn(event('[Monitor expired after 4s with 1 event delivered. Re-arm it if you still need the watch.]'))).toEqual(['m1'])
+  expect(endedIn(event('the watch said [Monitor expired after 4s]'))).toEqual([])
+
+  // Several in one text, each read alone.
+  expect(endedIn(`${event('one')}\n\n${over('completed', 'one')}\n${over('killed', 'two', 'b2')}`)).toEqual(['b1', 'b2'])
+  expect(endedIn(`${over('completed', 'one')}\n${event('one')}`)).toEqual(['b1'])
+
+  for (const text of [notification('b1', '<summary>Something new</summary>'), '<task-notification><status>completed</status>', 'over', '']) {
+    expect(endedIn(text)).toEqual([])
+  }
+})
+
+test('the task a result names: the command left, the monitor started, the one stopped', () => {
+  expect(taskIn('Bash', { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' })).toBe('b1')
+  expect(taskIn('Monitor', { taskId: 'm1', timeoutMs: 1000, persistent: false })).toBe('m1')
+  expect(taskIn('TaskStop', { message: 'Stopped', task_id: 'b1', task_type: 'local_bash' })).toBe('b1')
+  expect(taskIn('Bash', { stdout: '', stderr: '', interrupted: false })).toBe(undefined)
+  // The ids of other things: a task of the list, a subagent.
+  expect(taskIn('TaskGet', { taskId: '3' })).toBe(undefined)
+  expect(taskIn('Agent', { status: 'async_launched', agentId: 'a1' })).toBe(undefined)
+  for (const tool of ['Bash', 'Monitor', 'TaskStop']) {
+    for (const result of [undefined, null, 'Error: b1', 7, [], ['b1'], {}, { backgroundTaskId: 1, taskId: null, task_id: {} }, { backgroundTaskId: '', taskId: '', task_id: '' }]) {
+      expect(taskIn(tool, result)).toBe(undefined)
+    }
+  }
 })
 
 test('a session that waits: a question, a permission, or the words of any other reason', () => {

@@ -44,14 +44,14 @@ Which color should the title have? (+2)
 |---|---|---|
 | Done | the turn ended and the session is idle | how long the turn took |
 | Done with handoff | the same, and the turn wrote a handoff (the `handoff` plugin) | the open questions, or the time when there are none |
-| Background | the turn ended, and a command it left in the background still runs | how long the turn took |
 | Question | Claude asks you something | the question, and how many more come with it |
 | Permission | a tool, of a subagent too, needs your permission | the tool and what it is for, never the command |
 | Waiting for you | any other wait | its reason |
 | Failed | an error or a refusal ended the turn | the error |
 
 - One notification per session: each takes the place of the last one, and a question or a permission leaves the screen once you answer it.
-- `Background`, and a `Done` within 10 seconds of what you last typed or answered, only pop up: they stay out of the desktop's history. One you stopped tells nothing.
+- A `Done` within 10 seconds of what you last typed or answered only pops up: it stays out of the desktop's history. A turn you stopped tells nothing.
+- While a command, a monitor or a subagent that this work left in the background goes on, a turn that ends tells nothing, unless it failed or wrote a handoff: `Done` comes once that work ends and Claude answers. A command that never ends, such as a development server, keeps that turn silent, until your next prompt.
 - After a handoff that says the work goes on alone, with `autoContinue` on, it waits: it tells only if the next session did not start.
 - Only the session you type in: never a subagent's turns, `claude -p` or an `agent-box`.
 - It needs Linux, with a desktop that shows notifications and `notify-send` 0.7.10 or later (`libnotify`); without them, nothing happens. `gdbus` (GLib) takes the answered ones off the screen.

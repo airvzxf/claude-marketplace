@@ -1,6 +1,6 @@
 {
   "name": "usage-line",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "The active account, model and effort, session status, context window and subscription usage (5-hour and weekly windows, and how old the reading is) in one line above the prompt; on Linux, optional desktop notifications when a session finishes or waits for you.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",

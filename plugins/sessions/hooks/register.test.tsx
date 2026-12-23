@@ -19,6 +19,41 @@ test('/sessions runs the bundled script and shows its output only to the person'
   expect(calls[0].columns).toBe('120') // no terminal measured in a test
 })
 
+test('/sessions leaves a blank line before a table', async ($, on) => {
+  const table = '| Session | handoff |\n| ------- | ------- |\n|         | 0.7.0   |\n| a · B   | 0.5.0 ⟳ |'
+  on('process.run', () => ({ value: { exitCode: 0, stdout: `${table}\n`, stderr: '' } }))
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const result = await $.command.run({ command: 'sessions', args: '-o' })
+  expect(result.text).toBe(`\n\n${table}`)
+})
+
+test('/sessions asks for the width that Claude Code draws: a table gets 9 columns less, the rest 6', async ($, on) => {
+  const asked: (string | undefined)[] = []
+  on('process.run', (_, e) => {
+    asked.push(e.init?.env?.COLUMNS)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const widths = async (args: string) => {
+    asked.length = 0
+    for (const columns of [62, 80, 140]) {
+      await $.command.run({ command: 'sessions', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns } })
+    }
+    await $.command.run({ command: 'sessions', args }) // no terminal measured
+    return [...asked]
+  }
+  for (const table of ['-p', '--plugins', '-o', '--outdated']) {
+    expect(await widths(`${table} --offline`)).toEqual(['60', '71', '131', '120'])
+  }
+  expect(await widths('-s --offline')).toEqual(['60', '74', '134', '120'])
+})
+
 test('/sessions names an unknown option instead of ignoring it, and runs nothing', async ($, on) => {
   let ran = false
   on('process.run', () => {

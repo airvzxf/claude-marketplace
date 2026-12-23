@@ -30,6 +30,6 @@ test('/sessions names an unknown option instead of ignoring it, and runs nothing
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   const result = await $.command.run({ command: 'sessions', args: '--ofline' })
-  expect(result.text).toBe('Unknown option --ofline. Use: -s | --short, -l | --long, --project, --offline')
+  expect(result.text).toBe('Unknown option --ofline. Use: -s | --short, -l | --long, -p | --plugins, -o | --outdated, --project, --offline')
   expect(ran).toBe(false)
 })

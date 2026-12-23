@@ -77,12 +77,16 @@ Claude sessions · 3 open · 1 waiting · 1 busy · 1 idle · account work · v2
 
 - `/sessions -s`: one line per session (status, project folder, name, age).
 - `/sessions -l`: a third line with the session's summary, or the last prompt (`»`).
+- `/sessions -p`: a table of the version of each plugin (columns) that each session loaded (rows), to see which ones need a restart after an update. The header has the installed version; a session that loaded another one shows it in yellow (`⟳` without color), the rest are dim. A project with an older install of its own stays yellow until you update that one. Columns that do not fit the terminal go in a second table below.
+- `/sessions -o`: the same table with only the sessions that have an outdated plugin.
 - `/sessions --project`: only the sessions in this folder or below.
 - `/sessions --offline`: never ask the release server; the header says `offline`.
 
 The project folder is the top of the git repository the session is in (the main one, for a linked worktree), or the session's own folder outside a repository; a repository that holds your whole home folder does not count. The name is the one you gave with `/rename`, else the title Claude Code wrote. Claude Code also derives an alias from the folder (`api-3f`), and `/rename` replaces it; the list shows it only for a session with neither a name nor a title.
 
-The output shows only to you: it costs the model no context. The work is done by `bin/claude-sessions` (Python 3, standard library only), which reads `~/.claude/sessions/`, the transcripts and the processes; nothing leaves the machine but the release check, at most every 6 hours, in the background. To use it in a terminal too, link it into your `PATH` from a clone of this repository (`--json` and `--watch N` are there as well):
+The plugin versions come from the mark that Claude Code leaves in the folder of each version a session loads. A `-` is a plugin without that mark: the session did not load it, it comes from a marketplace in a local folder, or the session runs in an [`agent-box`](#agent-box).
+
+The output shows only to you: it costs the model no context. The work is done by `bin/claude-sessions` (Python 3, standard library only), which reads `~/.claude/sessions/`, `~/.claude/plugins/`, the transcripts and the processes; nothing leaves the machine but the release check, at most every 6 hours, in the background. To use it in a terminal too, link it into your `PATH` from a clone of this repository (`--json` and `--watch N` are there as well):
 
 ```
 ln -s "$PWD/plugins/sessions/bin/claude-sessions" ~/.local/bin/claude-sessions

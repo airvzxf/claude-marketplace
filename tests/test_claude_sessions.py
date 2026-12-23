@@ -189,6 +189,129 @@ class Render(unittest.TestCase):
         self.assertEqual(cs.dwidth(line), 119)    # the ages stay in one column
 
 
+class PluginsTable(unittest.TestCase):
+    INSTALLED = {"agent-box@m": "0.3.0", "handoff@m": "0.7.0", "usage-line@m": "0.6.1"}
+
+    def setUp(self):
+        self.addCleanup(setattr, cs.C, "on", cs.C.on)
+        cs.C.on = False
+
+    def rows(self, *versions, installed=INSTALLED, width=120, **kw):
+        ss = [session(project=p, name=p.title(), plugins=dict(zip(installed, v)), **kw)
+              for p, v in zip(("ubithings", "ferrumland", "quiztractor"), versions)]
+        return cs.render_plugins({"sessions": ss, "plugins": installed}, width).splitlines()
+
+    def test_a_row_per_session_and_a_column_per_plugin(self):
+        self.assertEqual(self.rows(("0.3.0", "0.7.0", "0.6.1"), ("0.3.0", "0.5.0", "0.6.1"), ("0.2.1", "0.0.1")), [
+            "| Session                   | agent-box | handoff | usage-line |",
+            "|                           | 0.3.0     | 0.7.0   | 0.6.1      |",
+            "| ------------------------- | --------- | ------- | ---------- |",
+            "| ubithings · Ubithings     | 0.3.0     | 0.7.0   | 0.6.1      |",
+            "| ferrumland · Ferrumland   | 0.3.0     | 0.5.0 ⟳ | 0.6.1      |",
+            "| quiztractor · Quiztractor | 0.2.1 ⟳   | 0.0.1 ⟳ | -          |"])
+
+    def test_only_another_version_stands_out(self):
+        cs.C.on = True
+        head, versions, _, line = self.rows(("0.3.0", "0.5.0", "0.6.1"))
+        self.assertIn("\033[38;5;250mubithings\033[0m · \033[1mUbithings\033[0m", line)
+        for cell in ("\033[90m0.3.0\033[0m", "\033[1;33m0.5.0\033[0m", "\033[90m0.6.1\033[0m"):
+            self.assertIn(cell, line)
+        self.assertIn(" 0.7.0 ", versions)
+        self.assertEqual(len({cs.dwidth(x) for x in (head, versions, line)}), 1)
+
+    def test_a_narrow_terminal_cuts_names_but_no_version(self):
+        for width, title in ((68, "handoff"), (60, "handoff"), (52, "hando…")):
+            rows = self.rows(("0.3.0", "0.7.0", "0.6.1"), width=width)
+            self.assertEqual({cs.dwidth(x) for x in rows}, {cs.dwidth(rows[0])})
+            self.assertLessEqual(cs.dwidth(rows[0]), width)
+            self.assertIn(title, rows[0])
+            self.assertRegex(rows[3], r"0\.3\.0 .*0\.7\.0 .*0\.6\.1 ")
+
+    def test_columns_that_do_not_fit_go_below(self):
+        installed = {f"plugin-{i}@m": "10.0.0" for i in range(7)}
+        old = ("9.0.0",) * 7
+        for width in (40, 60, 74, 80, 98, 120):
+            with self.subTest(width):
+                out = self.rows(old, old, installed=installed, width=width)
+                self.assertLessEqual(max(map(cs.dwidth, out)), width)
+                self.assertEqual(sum(x.count("9.0.0 ⟳") for x in out), 14)
+                self.assertEqual(out.count(""), sum(x.startswith("| Session") for x in out) - 1)
+        self.assertNotIn("", out)              # 120: one table
+
+    def test_a_plugin_removed_since_and_two_of_one_name(self):
+        rows = cs.render_plugins({"plugins": {"a-b@x": "4.0.0", "a@x": "1.0.0", "a@y": "2.0.0"}, "sessions": [
+            session(plugins={"a@x": "1.0.0", "gone@x": "3.0.0"})]}, 120).splitlines()
+        self.assertEqual([re.split(r" +\| ?", x)[1:-1] for x in (rows[0], rows[1], rows[3])],
+                         [["a@x", "a@y", "a-b", "gone"], ["1.0.0", "2.0.0", "4.0.0", "-"], ["1.0.0", "-", "-", "3.0.0 ⟳"]])
+
+    def test_nothing_open_or_installed(self):
+        self.assertEqual(self.rows()[0], "| Session | agent-box | handoff | usage-line |")
+        self.assertEqual(self.rows(installed={})[0], "| Session |")
+
+
+class PluginVersions(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(setattr, cs, "PLUGINS_DIR", cs.PLUGINS_DIR)
+        cs.PLUGINS_DIR = Path(tmp.name)
+        self.table = {7: (1, "claude", "100"), 8: (1, "claude", "200")}
+
+    def mark(self, version, pid, start, at, plugin="handoff"):
+        d = cs.PLUGINS_DIR / "cache/m" / plugin / version / ".in_use"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / str(pid)).write_text(json.dumps({"pid": pid, "procStart": start}))
+        os.utime(d / str(pid), (at, at))
+
+    def test_the_newest_mark_of_a_live_session_tells(self):
+        self.mark("0.5.0", 7, "100", 10)
+        self.mark("0.10.0", 7, "100", 20)      # /reload-plugins left both
+        self.mark("0.5.0", 8, "200", 10)
+        self.mark("0.10.0", 8, "199", 20)      # another process had this pid
+        self.mark("0.5.0", 9, "300", 10)       # gone
+        self.mark("0.5.0", "x", "100", 10)
+        self.mark("1.0.0", 8, "200", 10, plugin="lsp")
+        self.assertEqual(cs.loaded_plugins(self.table),
+                         {7: {"handoff@m": "0.10.0"}, 8: {"handoff@m": "0.5.0", "lsp@m": "1.0.0"}})
+
+    def test_only_the_outdated_sessions(self):
+        home = cs.PLUGINS_DIR
+        cs.PLUGINS_DIR = home / ".claude/plugins"
+        (home / ".claude/sessions").mkdir(parents=True)
+        table = cs.proc_table()
+        for pid, name, version in ((os.getpid(), "Old one", "0.5.0"), (os.getppid(), "New one", "0.7.0")):
+            (home / f".claude/sessions/{pid}.json").write_text(json.dumps(
+                {"pid": pid, "sessionId": name, "cwd": "/x/api", "name": name, "nameSource": "user"}))
+            self.mark(version, pid, table[pid][2], 10)
+
+        def run(installed, *args):
+            (cs.PLUGINS_DIR / "installed_plugins.json").write_text(json.dumps({"plugins": {"handoff@m": [{"version": installed}]}}))
+            return subprocess.run(["python3", "-B", str(SCRIPT), "--offline", *args], capture_output=True, text=True, timeout=15,
+                                  env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+
+        both, old = run("0.7.0", "-p").stdout, run("0.7.0", "-o").stdout
+        self.assertEqual(["Old one" in both, "New one" in both, "Old one" in old, "New one" in old], [True, True, True, False])
+        self.assertIn("| api · Old one | 0.5.0 ⟳ |", old)
+        self.assertEqual(run("0.7.0", "-p", "-o").stdout, old)
+        self.assertEqual([x["name"] for x in json.loads(run("0.7.0", "-o", "--json").stdout)["sessions"]], ["Old one"])
+        (home / f".claude/sessions/{os.getpid()}.json").unlink()
+        self.assertEqual(run("0.7.0", "-o").stdout, "No session has an outdated plugin.\n")
+        self.assertEqual(run("0.7.0", "-o", "-s").returncode, 2)
+
+    def test_the_newest_installed_of_every_scope(self):
+        def installed(value):
+            (cs.PLUGINS_DIR / "installed_plugins.json").write_text(json.dumps(value))
+            return cs.installed_plugins()
+
+        self.assertEqual(cs.installed_plugins(), {})    # no file
+        self.assertEqual(installed({"plugins": {
+            "a@m": [{"version": "0.9.0", "lastUpdated": "2026-12-02"}, {"version": "0.10.0", "lastUpdated": "2026-12-01"}],
+            "b@m": [{"version": "fe12ab"}, {"version": "ab12fe", "lastUpdated": "2026-12-02"}],
+            "c@m": [{"version": 5}, 5], "d@m": 5}}), {"a@m": "0.10.0", "b@m": "ab12fe"})
+        for odd in ([], 5, {"plugins": []}):
+            self.assertEqual(installed(odd), {})
+
+
 class ProjectName(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

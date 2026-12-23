@@ -76,9 +76,12 @@ let account: Account | undefined
 // The account whose windows the line shows ('' with no login record), undefined before the first look.
 let shownId: string | undefined
 // The account the session's own last response came under: the windows the engine holds are that one's.
+// Undefined while no one knows whose they are: before any response this module saw (loaded again in a
+// session left idle, the engine may hold those of a login since replaced), or after a request that may
+// or may not have replaced them.
 let readingId: string | undefined
-// When the request of that response went out, undefined before any: it dates the windows the engine
-// holds, so a session left idle never passes its old ones for new.
+// When the request of that response went out, undefined with `readingId`: it dates the windows the
+// engine holds, so a session left idle never passes its old ones for new.
 let readingAt: number | undefined
 // The accounts of the requests out now: a response under another account than `readingId` may replace
 // what the engine holds at any moment, so until it is back, the engine's windows belong to no one sure.
@@ -298,7 +301,7 @@ function hear ($: EngineInterface, state: SessionState) {
   }
 }
 
-/** The account the engine's windows now belong to, or undefined while a request under another may be replacing them. */
+/** The account the engine's windows now belong to, or undefined when unknown or while a request under another may be replacing them. */
 const readingOwner = () => (readingId === undefined || pending.some(id => id !== readingId) ? undefined : readingId)
 
 /** Columns the footer leaves at its right end on the terminal, beside the mode label and the hint; elsewhere, no limit. */
@@ -348,7 +351,6 @@ async function follow ($: EngineInterface) {
   const name = accountName(active?.email ?? '', accountForm)
   if (id !== shownId) {
     shownId = id
-    readingId ??= id // before any response, what the engine holds came under this login
     await show($, { account: name, limits: [], readAt: undefined })
   } else {
     await show($, { account: name })
@@ -610,25 +612,33 @@ export const register: Register = (on, options) => {
     const id = idOf(await activeAccount($).catch(() => account))
     const startedAt = await $.clock.now()
     pending.push(id)
-    let result
+    // Null when no response came; undefined when `next` threw or the turn was cut, which end here too.
+    let stopReason: string | null | undefined
     try {
-      result = yield* next(e)
+      const result = yield* next(e)
+      stopReason = result.stopReason
+      return result
     } finally {
       pending.splice(pending.indexOf(id), 1)
+      const hasResponse = typeof stopReason === 'string'
+      if (hasResponse) {
+        readingAt = id === readingId ? Math.max(readingAt ?? 0, startedAt) : startedAt
+        readingId = id
+      } else if (stopReason === undefined || id !== readingId) {
+        // Its headers may or may not have replaced the windows the engine holds: no one's until a response.
+        readingId = undefined
+        readingAt = undefined
+      }
+      const at = readingAt
+      void (async () => {
+        const [usage, now] = await Promise.all([hasResponse ? $.session.usage() : undefined, $.clock.now()])
+        // The login on disk first, as the loop would: a response never waits for the loop to name its account.
+        await follow($).catch(() => {})
+        // With no response there is nothing new read, and the windows are as old as they were.
+        if (usage !== undefined) await remember($, id, windowsOf(usage.rateLimits, at), now)
+        revive($, now)
+      })().catch(() => {})
     }
-    if (id !== readingId) readingAt = undefined
-    // No stop reason, no response: the engine still holds the windows it had.
-    if (result.stopReason !== null) readingAt = Math.max(readingAt ?? 0, startedAt)
-    readingId = id
-    const at = readingAt
-    void (async () => {
-      const [usage, now] = await Promise.all([$.session.usage(), $.clock.now()])
-      // The login on disk first, as the loop would: a response never waits for the loop to name its account.
-      await follow($).catch(() => {})
-      await remember($, id, windowsOf(usage.rateLimits, at), now)
-      revive($, now)
-    })().catch(() => {})
-    return result
   })
 
   // `/effort max`: the line shows the new level as soon as it is set, saved or for this session only.

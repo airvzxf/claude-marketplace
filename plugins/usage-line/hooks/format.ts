@@ -5,8 +5,6 @@ import type { Account, Limit, Line } from '../types'
 export const WINDOWS = ['five_hour', 'seven_day']
 const LABELS: Record<string, string> = { five_hour: 'H', seven_day: 'W' }
 export const BETWEEN = ' | '
-// Two readings of one window may name its reset a little apart; further than this, they are two windows.
-const SAME_WINDOW_MS = 5 * 60_000
 // The widest a countdown gets ("59m 59s", "23h 59m"), so the line's width does not change by the second.
 const DETAIL_WIDTH = 7
 
@@ -152,16 +150,14 @@ export const windowsOf = (rateLimits: readonly SessionRateLimit[], readAt?: numb
 const resetOf = (limit: Limit) => (limit.resetsAt === undefined ? 0 : Date.parse(limit.resetsAt) || 0)
 
 /**
- * Of two readings of one window, the newer: a later reset is a new window, and within one window the
- * last read wins, since its usage can be set back to zero with the reset left where it was. Readings of
- * the same moment, or of none known, go by the higher usage.
+ * Of two readings of one window, the newer: the last read wins, whatever their resets, since both the
+ * usage and the reset can be set back (a change of plan); one with no date loses to any that has it.
+ * Readings of the same moment, or both with no date, go by the later reset, then by the higher usage:
+ * compared exactly, as a margin between resets would make three readings settle by their order.
  */
 function newer (a: Limit, b: Limit): Limit {
-  const gap = resetOf(b) - resetOf(a)
-  if (Math.abs(gap) > SAME_WINDOW_MS) return gap > 0 ? b : a
-  const age = (b.readAt ?? 0) - (a.readAt ?? 0)
-  if (age !== 0) return age > 0 ? b : a
-  return b.percentUsed >= a.percentUsed ? b : a
+  const gap = (b.readAt ?? 0) - (a.readAt ?? 0) || resetOf(b) - resetOf(a) || b.percentUsed - a.percentUsed
+  return gap >= 0 ? b : a
 }
 
 /**

@@ -103,6 +103,31 @@ test('usage set back before its reset wins over the higher one read earlier, in 
   expect(mergeLimits(after, undated)).toEqual(after)
 })
 
+test('the last read wins whatever its reset, and one with no date loses to any that has it, in either order', () => {
+  // The reset was moved earlier, or the other reading was of another account: either way it is past.
+  const last = [{ kind: 'seven_day', percentUsed: 84, resetsAt: at(35 * HOUR), readAt: NOW }]
+  const undated = [{ kind: 'seven_day', percentUsed: 26, resetsAt: at(129 * HOUR) }]
+  const older = [{ kind: 'seven_day', percentUsed: 26, resetsAt: at(129 * HOUR), readAt: NOW - HOUR }]
+  for (const wrong of [undated, older]) {
+    expect(mergeLimits(wrong, last)).toEqual(last)
+    expect(mergeLimits(last, wrong)).toEqual(last)
+  }
+  expect(mergeLimits(undated, older, last)).toEqual(last)
+  expect(mergeLimits(last, older, undated)).toEqual(last)
+})
+
+test('readings of the same moment, or with no date, settle on the same one in any order', () => {
+  // Resets a few minutes apart, the later the less used: a margin between them would go round in circles.
+  for (const readAt of [undefined, NOW]) {
+    const reading = (percentUsed: number, minutes: number): Limit[] =>
+      [{ kind: 'five_hour', percentUsed, resetsAt: at(HOUR + minutes * 60_000), ...(readAt === undefined ? {} : { readAt }) }]
+    const [a, b, c, d] = [reading(30, 0), reading(20, 4), reading(10, 8), reading(5, 8)]
+    for (const order of [[a, b, c, d], [a, c, d, b], [b, a, d, c], [b, d, c, a], [c, a, b, d], [d, c, b, a]]) {
+      expect(mergeLimits(...order)).toEqual(c)
+    }
+  }
+})
+
 test('a new window wins over the last one, however used that was', () => {
   const ending = [{ kind: 'five_hour', percentUsed: 95, resetsAt: at(-HOUR) }]
   const next = [{ kind: 'five_hour', percentUsed: 3, resetsAt: at(4 * HOUR) }]

@@ -4,7 +4,7 @@ import type { EngineInterface, Register, RenderNode, RenderViewport, SessionCont
 import type { Account, Limit, Line } from '../types'
 import { AGO, BETWEEN, MUTED, WHITE, ROSE, SHELLS, STATUSES, accountName, accountOf, colorFor, percentOf, effortName, effortOfCommand, isEmpty, mergeLimits, modelName, roomNeeded, statusOf, statusText, textOf, viewOf, widthOf, windowsOf } from './format'
 import type { View } from './format'
-import { aloneWaitMs, bodyOf, briefOf, closeCommand, endNotice, handoffFolder, nameIn, projectOf, questionOf, sendCommand, toolOf, waitNotice } from './notify'
+import { aloneWaitMs, bodyOf, briefOf, closeCommand, endNotice, endedIn, handoffFolder, nameIn, projectOf, questionOf, sendCommand, taskIn, toolOf, waitNotice } from './notify'
 import type { Ended, Notice } from './notify'
 
 const EMPTY: Line = { account: '', model: '', effort: '', status: '', context: null, limits: [] }
@@ -101,8 +101,9 @@ let turnAt = 0
 // When the turn ended, and when the person last sent a prompt or answered one.
 let endedAt = 0
 let inputAt: number | undefined
-// The commands left in the background since the person last wrote, less those that have told their end.
-let leftWork = 0
+// The ids of the commands and monitors left in the background since the person last wrote to an idle session, less those told
+// over or stopped.
+const leftWork = new Set<string>()
 let heard: SessionState | undefined
 // The notification to come, and the count of times one was called off: what a slow one found out by then is no longer so.
 let alarm: { cancel: () => void } | undefined
@@ -154,12 +155,13 @@ async function childrenOf ($: EngineInterface) {
 
 /**
  * Whether work goes on while the session is idle: one of its agents at work, or a shell of its own still
- * open, as a command left in the background keeps one (where processes cannot be read, agents alone).
+ * open, as a command left in the background keeps one (where processes cannot be read, or with `withShells`
+ * false, agents alone).
  */
-async function isWorking ($: EngineInterface, platform: string | undefined) {
+async function isWorking ($: EngineInterface, platform: string | undefined, withShells = true) {
   const agents = await $.agent.list().catch(() => [])
   if (agents.some(a => a.status === 'running' || a.status === 'pending' || a.status === 'waiting')) return true
-  if (platform === 'windows' || !canProbe) return false
+  if (!withShells || platform === 'windows' || !canProbe) return false
   probe ??= childrenOf($).finally(() => (probe = undefined))
   const children = await probe.catch(() => [])
   return children.some(name => SHELLS.has(name))
@@ -236,7 +238,8 @@ function closeAsk ($: EngineInterface) {
 }
 
 /**
- * Tells how the turn ended. After a handoff that says the work goes on alone, it waits for the handoff plugin
+ * Tells how the turn ended, or nothing while an agent, or a command or a monitor that this work left, goes on:
+ * the turn that follows its end tells it. After a handoff that says the work goes on alone, it waits for the handoff plugin
  * to start the next session, which calls this off; `isHeld` is that wait over, with nothing started.
  */
 async function tellEnd ($: EngineInterface, isHeld = false) {
@@ -254,7 +257,9 @@ async function tellEnd ($: EngineInterface, isHeld = false) {
     brief.goesOn = false // nothing here starts the next session
   }
   const platform = (await $.session.info().catch(() => undefined))?.platform
-  const working = leftWork > 0 && (await isWorking($, platform))
+  // A shell counts only while this work has something left: a server of days ago keeps its own open. And what is left counts
+  // only while a shell is open: a task may end without a word.
+  const working = await isWorking($, platform, leftWork.size > 0)
   const isRecent = inputAt !== undefined && endedAt - inputAt < RECENT_MS
   if (n !== calledOff) return
   facts = {}
@@ -500,7 +505,7 @@ export const register: Register = (on, options) => {
   turnAt = 0
   endedAt = 0
   inputAt = undefined
-  leftWork = 0
+  leftWork.clear()
   heard = undefined
   noticeId = undefined
   isAskShown = false
@@ -530,7 +535,7 @@ export const register: Register = (on, options) => {
     callOff()
     closeAsk($)
     facts = {}
-    leftWork = 0
+    leftWork.clear()
     heard = undefined
     // After `/clear` or `/resume` the process goes on with another conversation, and no `session.start`
     // comes for it: the loop goes on too, and the context shows again with that conversation's own.
@@ -550,8 +555,10 @@ export const register: Register = (on, options) => {
   if (isNotifying) {
     on('prompt.submit', ($, e, next) => {
       if (e.origin.kind === 'composer') noteInput($)
-      if (e.origin.kind === 'composer' || e.origin.kind === 'bridge' || e.origin.kind === 'channel') leftWork = 0
-      else if (e.origin.kind === 'task-notification') leftWork = Math.max(0, leftWork - 1)
+      if (e.origin.kind === 'task-notification') endedIn(e.text).forEach(id => leftWork.delete(id))
+      // A prompt to an idle session, which comes before its `busy`, starts other work; one written during a turn adds to it.
+      const isPerson = e.origin.kind === 'composer' || e.origin.kind === 'bridge' || e.origin.kind === 'channel'
+      if (isPerson && (heard === undefined || heard.status === 'idle')) leftWork.clear()
       return next(e)
     })
 
@@ -577,9 +584,13 @@ export const register: Register = (on, options) => {
       return next(e)
     })
 
-    on('tool.call', ($, e, next) => {
-      if ('run_in_background' in e && e.run_in_background === true) leftWork++
-      return next(e)
+    // Only the result names the task, and tells of a command moved to the background halfway. What a subagent leaves is its own.
+    on('tool.call', async ($, e, next) => {
+      const answer = await next(e)
+      const id = e.agentId === undefined ? taskIn(e.tool, answer.result) : undefined
+      if (id !== undefined && e.tool === 'TaskStop') leftWork.delete(id)
+      else if (id !== undefined) leftWork.add(id)
+      return answer
     })
 
     // A subagent's prompts count too: the person has to answer them. A question asks for permission like any tool.

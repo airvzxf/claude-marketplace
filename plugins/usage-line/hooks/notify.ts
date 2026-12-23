@@ -5,7 +5,7 @@ import { until, widthOf } from './format'
 /** How the last turn of the main loop ended, how long it took, and whether it said nothing. */
 export type Ended = { reason: 'answer' | 'aborted' | 'refusal' | 'error'; durationMs: number; isEmpty?: boolean }
 
-/** A notification: `isQuiet` ones pop up and stay out of the desktop's history. */
+/** A notification: an `isQuiet` one, for a person who was just here, pops up and stays out of the desktop's history. */
 export type Notice = { title: string; icon: string; detail: string; isQuiet?: boolean }
 
 /** The session's own handoff, as its file says: how many questions it leaves open, whether it says the work goes on alone. */
@@ -45,7 +45,7 @@ export const closeCommand = (id: string) => [
   '--method', 'org.freedesktop.Notifications.CloseNotification', id
 ]
 
-/** What the end of a turn tells, the first that applies; undefined when the person stopped it. */
+/** What the end of a turn tells, the first that applies; undefined when the person stopped it, or while its work goes on. */
 export function endNotice (ended: Ended, facts: { error?: string; brief?: Brief; isWorking: boolean; isRecent: boolean }): Notice | undefined {
   // Esc at a question or a permission ends the turn as an answer with no text, right after the person's key.
   if (ended.reason === 'aborted' || (ended.reason === 'answer' && ended.isEmpty && facts.isRecent && !facts.brief)) return undefined
@@ -58,8 +58,23 @@ export function endNotice (ended: Ended, facts: { error?: string; brief?: Brief;
     const detail = goesOn ? 'did not go on by itself' : questions > 0 ? `${questions} open question${questions === 1 ? '' : 's'}` : time
     return { title: 'Done with handoff', icon: 'document-save', detail }
   }
-  if (facts.isWorking) return { title: 'Background', icon: 'system-run', detail: time, isQuiet: true }
+  if (facts.isWorking) return undefined
   return { title: 'Done', icon: 'dialog-ok-apply', detail: time, isQuiet: facts.isRecent }
+}
+
+// The last event of a monitor that Claude Code itself ends, the only word of that end: no `<status>` comes with it or after it.
+const MONITOR_OVER = /<event>\[Monitor (?:expired|timed out|stopped)\b[^\n]*\]<\/event>/
+
+/**
+ * The ids of the tasks whose end the task notifications in a text tell, by a `<status>`, which a monitor's event lacks. The id and
+ * the status are looked for only before `<summary>` and `<event>`: the text in those is not the engine's.
+ */
+export function endedIn (text: string) {
+  return [...text.matchAll(/<task-notification>[^]*?<\/task-notification>/g)].flatMap(([notification]) => {
+    const [head = ''] = notification.split(/<(?:summary|event)>/, 1)
+    const id = /<task-id>([^<]+)<\/task-id>/.exec(head)?.[1]
+    return id !== undefined && (head.includes('<status>') || MONITOR_OVER.test(notification)) ? [id] : []
+  })
 }
 
 /** What a session that waits on the person tells: `question` and `tool` are what it asks, where known. */
@@ -80,6 +95,13 @@ const textIn = (value: unknown, key: string) => {
   const found = typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined
   return typeof found === 'string' ? found : ''
 }
+
+/**
+ * The id of the background task that the result of a call names: the command left there, even halfway, the monitor started, or
+ * the task that `TaskStop` stopped; undefined when it names none, as after a call denied or failed.
+ */
+export const taskIn = (tool: string, result: unknown): string | undefined =>
+  textIn(result, tool === 'Monitor' ? 'taskId' : tool === 'TaskStop' ? 'task_id' : 'backgroundTaskId') || undefined
 
 /** The first question asked, and how many more come with it: `Which color? (+2)`. */
 export function questionOf (input: unknown): string | undefined {

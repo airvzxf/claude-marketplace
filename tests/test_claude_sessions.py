@@ -136,11 +136,20 @@ class Render(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, cs.C, "on", cs.C.on)
 
-    def first_row(self, x, color=False, short=False, width=120):
+    # Each reason to restart: what the session has then, and the color of its icon.
+    OLD_CLAUDE = {"restart_needed": True}
+    OLD_PLUGIN = {"plugins": {"handoff@m": "0.5.0"}}
+    HELD_PLUGIN = {"plugins": {"handoff@m": "0.7.0"}, "plugins_held": {"handoff@m": ["0.5.0"]}}
+    RESTARTS = ((OLD_CLAUDE, "1;33"), (OLD_PLUGIN, "1;33"), (HELD_PLUGIN, "38;5;97"))
+
+    def lines(self, *sessions, color=False, short=False, width=120, long=False):
         cs.C.on = color
-        data = {"generated": 103.0, "sessions": [x], "active_account": None,
-                "newest_installed": None, "update_available": False}
-        return cs.render(data, long=False, width=width, short=short).splitlines()[1 if short else 2]
+        data = {"generated": 103.0, "sessions": sessions, "active_account": None,
+                "newest_installed": None, "update_available": False, "plugins": {"handoff@m": "0.7.0"}}
+        return cs.render(data, long=long, width=width, short=short).splitlines()
+
+    def first_row(self, x, short=False, **kw):
+        return self.lines(x, short=short, **kw)[1 if short else 2]
 
     def test_folder_then_name_then_status(self):
         line = self.first_row(session())
@@ -188,6 +197,54 @@ class Render(unittest.TestCase):
         self.assertIn("x… busy ", line)
         self.assertEqual(cs.dwidth(line), 119)    # the ages stay in one column
 
+    def test_a_short_row_to_restart_has_an_icon_after_the_dot(self):
+        for why, code in self.RESTARTS:
+            with self.subTest(why):
+                line = self.first_row(session(**why), short=True)
+                self.assertRegex(line, r"^  ● ⟳ minimax-m4 · MiniMax M4 +3s$")
+                self.assertEqual(cs.dwidth(line), 119)
+                self.assertIn(f"\033[1;32m●\033[0m \033[{code}m⟳\033[0m \033[38;5;250mminimax-m4\033[0m · ",
+                              self.first_row(session(**why), color=True, short=True))
+        # What is old wins over what is only reloaded.
+        self.assertIn("\033[1;33m⟳\033[0m ", self.first_row(session(**self.HELD_PLUGIN, restart_needed=True), color=True, short=True))
+        self.assertIn("\033[1;33m⟳\033[0m ", self.first_row(session(plugins={"handoff@m": "0.6.0"}, plugins_held={"handoff@m": ["0.5.0"]}),
+                                                            color=True, short=True))
+
+    def test_a_short_row_up_to_date_has_no_icon_nor_its_blank(self):
+        x = session(plugins={"handoff@m": "0.7.0"})
+        self.assertRegex(self.first_row(x, short=True), r"^  ● minimax-m4 · MiniMax M4 +3s$")
+        self.assertIn("\033[1;32m●\033[0m \033[38;5;250mminimax-m4\033[0m · ", self.first_row(x, color=True, short=True))
+
+    def test_the_icon_takes_its_room_from_the_names(self):
+        for project, name in (("minimax-m4", "x" * 200), ("p" * 200, "MiniMax M4"), ("p" * 200, "日本語" * 40)):
+            for why, _ in self.RESTARTS:
+                for width in range(30, 121):
+                    with self.subTest(project=project[:10], name=name[:10], why=why, width=width):
+                        line = self.first_row(session(project=project, name=name, **why), short=True, width=width)
+                        self.assertTrue(line.startswith("  ● ⟳ ") and line.endswith("  3s"), line)
+                        self.assertIn("…", line)
+                        self.assertEqual(cs.dwidth(line), width - 1)
+
+    def test_the_short_header_counts_the_icons(self):
+        now, claude, plugin, held = (session(**why) for why in ({}, self.OLD_CLAUDE, self.OLD_PLUGIN, self.HELD_PLUGIN))
+        for ss, count, code in (((now, claude, plugin, held), "3 need", "1;33"), ((held, plugin), "2 need", "1;33"),
+                                ((held, claude), "2 need", "1;33"), ((now, held, held), "2 need", "38;5;97"),
+                                ((now, plugin), "1 needs", "1;33"), ((now, held), "1 needs", "38;5;97")):
+            head, *rows = self.lines(*ss, color=True, short=True)
+            self.assertIn(f" · \033[{code}m⟳ {count} a restart\033[0m", head)
+            self.assertEqual(sum("⟳" in x for x in rows), int(count.split()[0]))
+        self.assertNotIn("⟳", "".join(self.lines(now, now, short=True)))
+
+    def test_the_other_forms_tell_only_of_claude_code(self):
+        claude, plugin, held = (session(**why) for why in (self.OLD_CLAUDE, self.OLD_PLUGIN, self.HELD_PLUGIN))
+        for long in (False, True):
+            self.assertNotIn("⟳", "".join(self.lines(plugin, held, long=long)))
+            self.assertIn(" · \033[1;33m⟳ 2 need a restart\033[0m", self.lines(claude, held, claude, color=True, long=long)[0])
+            head, *rows = self.lines(plugin, held, claude, color=True, long=long)
+            self.assertIn(" · \033[1;33m⟳ 1 needs a restart\033[0m", head)
+            self.assertEqual([x.count("⟳") for x in rows if "⟳" in x], [1])
+            self.assertIn("\033[1;33m2.1.346 ⟳ restart\033[0m", rows[-1])
+
 
 class PluginsTable(unittest.TestCase):
     INSTALLED = {"agent-box@m": "0.3.0", "handoff@m": "0.7.0", "usage-line@m": "0.6.1"}
@@ -214,11 +271,11 @@ class PluginsTable(unittest.TestCase):
 
     def test_a_star_and_a_legend_for_a_session_to_restart(self):
         self.assertEqual(self.rows(("0.3.0*", "0.7.0", "0.6.1"), ("0.3.0", "0.5.0*", "0.6.0")), [
-            "| Session                 | agent-box | handoff  | usage-line |",
-            "| ----------------------- | --------- | -------- | ---------- |",
-            "|                         | 0.3.0     | 0.7.0    | 0.6.1      |",
-            "| ubithings · Ubithings   | 0.3.0*    | 0.7.0    | 0.6.1      |",
-            "| ferrumland · Ferrumland | 0.3.0     | 0.5.0* ⟳ | 0.6.0 ⟳    |",
+            "| Session                 | agent-box | handoff   | usage-line |",
+            "| ----------------------- | --------- | --------- | ---------- |",
+            "|                         | 0.3.0     | 0.7.0     | 0.6.1      |",
+            "| ubithings · Ubithings   | 0.3.0 *   | 0.7.0     | 0.6.1      |",
+            "| ferrumland · Ferrumland | 0.3.0     | 0.5.0 * ⟳ | 0.6.0 ⟳    |",
             "",
             "(*) reloaded, not restarted: restart the session to drop the previous version"])
 
@@ -239,7 +296,7 @@ class PluginsTable(unittest.TestCase):
         # Two of one name: the one that is left still tells its marketplace.
         self.assertEqual(titles(("1.0.0", "1.0.0"), installed={"a@x": "1.0.0", "a@y": "2.0.0"}), ["a@y"])
 
-    def test_only_another_version_stands_out(self):
+    def test_yellow_for_another_version_and_violet_for_a_star_alone(self):
         cs.C.on = True
         head, _, versions, line = self.rows(("0.3.0", "0.5.0", "0.6.1"))
         self.assertIn("\033[38;5;250mubithings\033[0m · \033[1mUbithings\033[0m", line)
@@ -248,7 +305,7 @@ class PluginsTable(unittest.TestCase):
         self.assertIn(" 0.7.0 ", versions)
         self.assertEqual(len({cs.dwidth(x) for x in (head, versions, line)}), 1)
         *_, line, blank, legend = self.rows(("0.3.0*", "0.5.0*", "0.6.1"))
-        for cell in ("\033[1;33m0.3.0*\033[0m", "\033[1;33m0.5.0*\033[0m", "\033[90m0.6.1\033[0m"):
+        for cell in ("\033[38;5;97m0.3.0 *\033[0m", "\033[1;33m0.5.0 *\033[0m", "\033[90m0.6.1\033[0m"):
             self.assertIn(cell, line)
         self.assertEqual((blank, legend), ("", f"\033[90m{cs.HELD}\033[0m"))
 
@@ -280,7 +337,7 @@ class PluginsTable(unittest.TestCase):
                         out = self.rows(row, row, installed={f"plugin-{i}@m": "1.0.0" for i in range(6)},
                                         width=width, only_pending=only_pending)
                         self.assertLessEqual(max(map(cs.dwidth, out)), width)
-                        self.assertEqual(sum(x.count(f" {version}* ⟳ |") for x in out), 6)
+                        self.assertEqual(sum(x.count(f" {version} * ⟳ |") for x in out), 6)
                         *tables, legend = "\n".join(out).split("\n\n")
                         self.assertEqual(legend.replace("\n", " "), cs.HELD)    # once, below every table
                         self.assertEqual(sum(x.count("| plug") for x in tables), columns)
@@ -352,8 +409,12 @@ class PluginVersions(unittest.TestCase):
         self.mark("0.6.0", *parent, 5)         # up to date since /reload-plugins
         self.mark("0.9.0", *parent, 4, plugin="lsp")
         old = run("0.7.0", "-o").stdout
-        self.assertIn("| api · New one | 0.7.0*  | 1.0.0* |", old)
+        self.assertIn("| api · New one | 0.7.0 * | 1.0.0 * |", old)
         self.assertEqual(old.count(cs.HELD), 1)
+        head, *rows = run("0.7.0", "-s").stdout.splitlines()    # one outdated, one reloaded
+        self.assertIn(" · ⟳ 2 need a restart", head)
+        self.assertEqual(sorted(re.findall(r"[●○] (⟳ api · \w+ one) ", "\n".join(rows))), ["⟳ api · New one", "⟳ api · Old one"])
+        self.assertNotIn("⟳", run("0.7.0").stdout)
         self.assertEqual(run("0.7.0", "-p", "-o").stdout, old)
         data = json.loads(run("0.7.0", "-o", "--json").stdout)
         self.assertEqual(data["plugins"], {"handoff@m": "0.7.0", "lsp@m": "1.0.0"})

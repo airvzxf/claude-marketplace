@@ -52,7 +52,7 @@ unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # before git returns: left in the background, it would still write there after this command ends.
 g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; unlocked git --git-dir="$MIRROR" -c core.quotePath=false -c gc.autoDetach=false "$@" )
 # The part of Git LFS that needs more than a line, on the same mirror. What it prints when it fails is the reason.
-lfs() ( export GIT_DIR=$MIRROR GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; unlocked python3 -I "$D/lib/lfs.py" "$@" )
+lfs() { GIT_DIR=$MIRROR GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 unlocked python3 -I "$D/lib/lfs.py" "$@"; }
 # The entries of the settings file $1 of the srt box, in ENTRIES: no comments, no blank lines. FILE is the one that counts:
 # the project's, or else the one for all the projects. One that is there and cannot be read is an error: taken for
 # missing, the general one would open what the project's closes. A `#` inside a name is part of it: cut there, the entry

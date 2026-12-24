@@ -223,7 +223,7 @@ class Branch:
         paths = {path for _, path, _ in changed}
         known = pointers(blob for _, _, blob in changed if blob)
         # The box can change the rules, or skip them, so those of the default branch count too. A pointer that only a later
-        # commit gives to Git LFS needs its object as well.
+        # commit gives to Git LFS needs its object as well, and a file that is still whole in the last commit is an error.
         rules, last = of_lfs(default, paths), of_lfs(tip, paths)
         own, told = {}, set()
         for commit, path, _ in changed:
@@ -233,7 +233,7 @@ class Branch:
             if not blob:
                 continue
             pointer = known.get(blob)
-            if path in rules or path in own[commit] or (pointer and path in last):
+            if path in rules or path in own[commit] or (path in last and (pointer or self.after.get(path) == blob)):
                 if pointer:
                     self.files.setdefault((path, pointer), blob)
                 elif blob not in known:
@@ -246,8 +246,10 @@ class Branch:
         if any(path.rpartition("/")[2] == ".gitattributes" for path in paths):
             self.compare(base, tip, told)
 
-        # What the base has is out already. An object counts once, whatever the number of its paths.
-        out = set(self.before.values())
+        # What the base has in Git LFS is out already: a pointer that is only text there says nothing of its object. An object
+        # counts once, whatever the number of its paths.
+        listed = set(self.files.values())
+        out = {self.before[path] for path in of_lfs(base, [path for path, blob in self.before.items() if blob in listed])}
         self.needed = {}        # pointer -> a path that has it
         for (path, pointer), blob in self.files.items():
             if blob not in out:

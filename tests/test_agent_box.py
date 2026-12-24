@@ -1438,15 +1438,17 @@ class LfsOpen(LfsCase):
                 r = self.open(status=1)
                 self.assertIn("your clone lacks 1 Git LFS object(s) of main", r.stderr)
                 self.assertIn(said, r.stderr)
-                self.assertIn("git fetch origin && git lfs fetch origin origin/main\n", r.stderr)
+                self.assertIn("git fetch origin && git lfs fetch -I '' -X '' origin origin/main\n", r.stderr)
                 self.assertFalse(self.box.exists())
                 self.assertFalse(self.stored(self.mirror, b"a\0a").exists())
                 self.assertEqual(list((self.mirror / "lfs").glob("tmp/agent-box-*")), [])
         mine.unlink()
-        self.git(self.clone, "fetch", "-q", "origin")
-        self.git(self.clone, "lfs", "fetch", "origin", "origin/main")
-        self.open()
-        self.assertEqual((self.box / "img/a.bin").read_bytes(), b"a\0a")
+        with self.subTest("the command brings also what the settings of the owner leave out"):
+            self.git(self.clone, "config", "lfs.fetchexclude", "img")
+            command = self.open(status=1).stderr.strip().split("open the box again: ")[1]
+            subprocess.run(["bash", "-c", command], cwd=self.clone, env=self.env, capture_output=True, check=True)
+            self.open()
+            self.assertEqual((self.box / "img/a.bin").read_bytes(), b"a\0a")
 
     def test_a_list_of_files_that_fails_stops_before_the_clone(self):
         self.fake("git-lfs", f'[ "$1" != ls-files ] || exit 2\nexec {shutil.which("git-lfs")} "$@"')
@@ -1495,14 +1497,31 @@ class LfsOpen(LfsCase):
                 self.assertFalse((self.box / "ran").exists())
         with self.subTest("in a clone of an earlier version"):
             (self.box / ".git/lfs/agent-box").unlink()
-            for _ in range(2):
-                self.assertIn("stay as pointers", self.open("touch", "ran").stderr)
-                self.assertIsNone(self.mark())
-            (self.box / "ran").unlink()
-        self.assertEqual((self.box / "img/a.bin").read_bytes(), self.pointer(b"a\0a"))
+            r = self.open("touch", "ran")
+            self.assertIn("stay as pointers in the clone of the box: to try again from inside, git lfs pull\n", r.stderr)
+            self.assertTrue((self.box / "ran").exists())
+            self.assertEqual((self.box / "img/a.bin").read_bytes(), self.pointer(b"a\0a"))
+        broken.unlink()
+        with self.subTest("which is not tried again: it would bring back what the box deleted"):
+            (self.box / "img/b.bin").unlink()
+            self.assertEqual(self.open().stderr, "")
+            self.assertFalse((self.box / "img/b.bin").exists())
+        with self.subTest("but from inside"):
+            self.open("git", "lfs", "pull")
+            self.assertEqual((self.box / "img/a.bin").read_bytes(), b"a\0a")
+
+    def test_a_new_clone_whose_pull_failed_tries_again(self):
+        broken = self.broken_pull()
+        self.open(status=1)
         broken.unlink()
         self.open()
         self.assertEqual((self.mark(), (self.box / "img/a.bin").read_bytes()), ("done", b"a\0a"))
+
+    def test_git_reads_a_rule_up_to_a_nul(self):
+        self.commit(self.clone, ".gitattributes", "*.bin filter=lfs\0x\n", "rules")
+        self.git(self.clone, "push", "-q", "--no-verify", "origin", "main")
+        self.open()
+        self.assertEqual((self.box / "img/a.bin").read_bytes(), b"a\0a")
 
     def test_the_task_and_its_answer_do_not_mix_with_the_files(self):
         self.fake("git-lfs", f'[ "$1" != pull ] || {{ cat; echo "Downloading"; }}\nexec {shutil.which("git-lfs")} "$@"')
@@ -1617,6 +1636,33 @@ class LfsShow(LfsCase):
                 _, marked = self.lines()
                 path = "sub/x.raw" if "alone" in what else "img/a.bin"
                 self.assertRegex(marked[-1], rf"^!! Git LFS, and publish will refuse it: {path} is not a pointer in [0-9a-f]{{9}}: ")
+
+    def test_a_file_that_went_in_whole_before_its_rule(self):
+        self.work("pic.jpg", b"raw\0")
+        self.work("empty.jpg", b"")
+        tip = self.work(".gitattributes", (self.RULES + "*.jpg filter=lfs\n").encode())
+        _, marked = self.lines()
+        self.assertEqual(len(marked), 1)
+        self.assertRegex(marked[0], "^!! Git LFS, and publish will refuse it: pic.jpg is not a pointer in [0-9a-f]{9}: ")
+        self.assertEqual(self.publish(tip).returncode, 1)
+        with self.subTest("until a later commit makes it a pointer"):
+            self.inside("add", "--renormalize", "pic.jpg")
+            self.inside("-c", "commit.gpgsign=false", "commit", "-q", "-m", "pointer")
+            self.assertEqual(self.lines(), (["== Git LFS: 1 object(s) to send, 4 B", "new            4 B  pic.jpg"], []))
+
+    def test_a_pointer_that_is_text_in_main_is_not_out(self):
+        self.put(self.clone, "docs/pointer.txt", self.pointer(b"new\0"), "a fixture")
+        mine = self.stored(self.clone, b"new\0")      # only the owner has its object
+        mine.parent.mkdir(parents=True)
+        mine.write_bytes(b"new\0")
+        self.git(self.clone, "push", "-q", "--no-verify", "origin", "main")
+        self.open()
+        self.inside("fetch", "-q")
+        self.branch()
+        tip = self.work("img/c.bin", b"new\0")
+        self.assertEqual(self.lines(), (["== Git LFS: 1 object(s) to send, 4 B", "new            4 B  img/c.bin"], []))
+        self.assertEqual(self.publish(tip).returncode, 0)
+        self.assertEqual(self.stored(self.remote, b"new\0").read_bytes(), b"new\0")
 
     def test_an_object_that_cannot_be_taken(self):
         data = b"new\0"
@@ -1832,14 +1878,22 @@ class WithoutLfs(CommandCase):
         self.assertEqual(self.publish(tip, "--title", "Both").returncode, 0)
         self.assertEqual([p.read_text() for p in (self.remote / "lfs/objects").rglob("*") if p.is_file()], ["raw"])
 
-    def test_a_clone_that_is_not_whole_is_made_again_too(self):
+    def test_a_clone_is_made_again_only_without_its_git_folder(self):
         self.open_boxes()
-        (self.box / ".git").mkdir(parents=True)
-        (self.box / "notes").write_text("mine")
-        r = self.run_box("open", "srt", "--", "cat", "README.md")
-        self.assertEqual((r.returncode, r.stdout), (0, "hello\n"), r.stderr)
-        [old] = self.box.parent.glob("project.old.*")
-        self.assertEqual((old / "notes").read_text(), "mine")
+        self.assertEqual(self.run_box("open", "srt", "--", "true").returncode, 0)
+        with self.subTest("one that lost its index is left alone"):
+            self.git(self.box, "switch", "-q", "-c", "fix/it")
+            tip = self.commit(self.box, "a.txt", "a\n", "a")
+            (self.box / ".git/index").unlink()
+            r = self.run_box("open", "srt", "--", "git", "rev-parse", "fix/it")
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, f"{tip}\n", ""))
+            self.assertEqual(list(self.box.parent.glob("project.old.*")), [])
+        with self.subTest("one that lost its .git"):
+            shutil.rmtree(self.box / ".git")
+            r = self.run_box("open", "srt", "--", "cat", "README.md")
+            self.assertEqual((r.returncode, r.stdout), (0, "hello\n"), r.stderr)
+            [old] = self.box.parent.glob("project.old.*")
+            self.assertEqual((old / "a.txt").read_text(), "a\n")
 
 
 if __name__ == "__main__":

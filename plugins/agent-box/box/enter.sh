@@ -65,8 +65,8 @@ export PATH
 unset AGENT_BOX_LINKS
 
 # The host clones a project with Git LFS without its files, which come from the mirror the first time the box opens. Only
-# then, because it would also bring back a file that the box deleted. The mark says `new` until it goes well; there is none
-# in a clone of an earlier version, or of before the project used Git LFS.
+# then, because it would also bring back a file that the box deleted. The mark says `new` until it goes well. There is none
+# in a clone of an earlier version, or of before the project used Git LFS, and that one gets a single try.
 if [ -n "${AGENT_BOX_LFS:-}" ]; then
   if ! command -v git-lfs >/dev/null; then
     case $AGENT_BOX in
@@ -79,15 +79,15 @@ if [ -n "${AGENT_BOX_LFS:-}" ]; then
   state=$(cat "$mark" 2>/dev/null) || state=''
   if [ "$state" != "done" ]; then
     # The input is that of the task, and the output that of its answer. `-c` also wins over the settings of the clone.
-    if git -c "lfs.url=$AGENT_BOX_LFS" lfs pull < /dev/null >&2; then
-      mkdir -p .git/lfs
-      echo "done" > "$mark"
-    elif [ "$state" = new ]; then
-      echo "agent-box: the Git LFS files of the project did not come from the mirror: open the box again" >&2
-      exit 1
-    else   # the branch that it is on can be older than what the mirror has
-      echo "agent-box: some Git LFS files are not in the mirror, and stay as pointers in the clone of the box" >&2
+    if ! git -c "lfs.url=$AGENT_BOX_LFS" lfs pull < /dev/null >&2; then
+      if [ "$state" = new ]; then
+        echo "agent-box: the Git LFS files of the project did not come from the mirror: open the box again" >&2
+        exit 1
+      fi   # the branch that it is on can be older than what the mirror has
+      echo "agent-box: some Git LFS files did not come from the mirror, and stay as pointers in the clone of the box: to try again from inside, git lfs pull" >&2
     fi
+    mkdir -p .git/lfs
+    echo "done" > "$mark"
   fi
 fi
 exec "$@"

@@ -97,10 +97,11 @@ project() {
 }
 
 # Whether Git LFS keeps files of the project: some `.gitattributes` of these commits says so. Only then are git-lfs and a
-# git that reads the attributes of a commit needed.
+# git that reads the attributes of a commit needed. The value can also end at a NUL,
+# which is where git stops reading a line.
 uses_lfs() {
   local r=0
-  g grep -qE '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([[:space:]]|$)' "$@" -- ':(glob)**/.gitattributes' || r=$?
+  g grep -qE '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([^[:alnum:]_.-]|$)' "$@" -- ':(glob)**/.gitattributes' || r=$?
   [ "$r" -le 1 ] || die "cannot read the .gitattributes files of the project"
   [ "$r" -eq 0 ] || return 1
   need git-lfs python3
@@ -140,7 +141,7 @@ refresh_mirror() {
 }
 
 # The clone of the box, whole or not there: one that is cut stays in $REPO.new, where no box writes, and the next one
-# replaces it. What is in $REPO without an index is a clone that failed in an earlier version, or a box that lost its .git.
+# replaces it. What is in $REPO already is a clone that failed in an earlier version, or a box that lost its .git.
 make_clone() {
   local aside
   if [ -n "$(ls -A -- "$REPO")" ]; then
@@ -277,12 +278,13 @@ open_box() {
   if [ -n "$LACK" ]; then
     mapfile -t lack <<< "$LACK"
     visible <<< "agent-box: your clone lacks ${#lack[@]} Git LFS object(s) of $BASE, such as that of ${lack[0]}" >&2
-    die "bring them to it, and open the box again: git fetch origin && git lfs fetch origin $(printf %q "origin/$BASE")"
+    die "bring them to it, and open the box again: git fetch origin && git lfs fetch -I '' -X '' origin $(printf %q "origin/$BASE")"
   fi
   slug=$(printf %s "$REPO" | sed 's/[^A-Za-z0-9]/-/g')
   WRITE=("$HOME_IN" "$W/tmp" "$W/agy" "$REPO" "$HOME/.claude/projects/$slug" "$STATE/claude-handoffs/$slug")
   mkdir -p "${WRITE[@]}"
-  [ -e "$REPO/.git/index" ] || make_clone   # the last thing that git writes in a clone
+  # With Git LFS an earlier version could leave a clone half-made, without the index: the last thing that git writes in it.
+  if [ ! -d "$REPO/.git" ] || { [ -n "$LFS" ] && [ ! -e "$REPO/.git/index" ]; }; then make_clone; fi
   link ".claude/projects/$slug" "$HOME/.claude/projects/$slug"
   link ".local/state/claude-handoffs/$slug" "$STATE/claude-handoffs/$slug"
 

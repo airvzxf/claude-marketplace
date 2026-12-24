@@ -1445,10 +1445,19 @@ class LfsOpen(LfsCase):
         mine.unlink()
         with self.subTest("the command brings also what the settings of the owner leave out"):
             self.git(self.clone, "config", "lfs.fetchexclude", "img")
+            self.git(self.clone, "config", "lfs.fetchinclude", "docs")
             command = self.open(status=1).stderr.strip().split("open the box again: ")[1]
             subprocess.run(["bash", "-c", command], cwd=self.clone, env=self.env, capture_output=True, check=True)
             self.open()
             self.assertEqual((self.box / "img/a.bin").read_bytes(), b"a\0a")
+
+    def test_an_object_that_is_also_text_is_still_needed(self):
+        """The list has the path that is text first."""
+        self.put(self.clone, "docs/pointer.txt", self.pointer(b"b\0b"), "a fixture")
+        self.git(self.clone, "push", "-q", "--no-verify", "origin", "main")
+        self.stored(self.clone, b"b\0b").unlink()
+        self.assertIn("lacks 1 Git LFS object(s) of main, such as that of img/b.bin\n", self.open(status=1).stderr)
+        self.assertFalse(self.box.exists())
 
     def test_a_list_of_files_that_fails_stops_before_the_clone(self):
         self.fake("git-lfs", f'[ "$1" != ls-files ] || exit 2\nexec {shutil.which("git-lfs")} "$@"')
@@ -1522,6 +1531,16 @@ class LfsOpen(LfsCase):
         self.git(self.clone, "push", "-q", "--no-verify", "origin", "main")
         self.open()
         self.assertEqual((self.box / "img/a.bin").read_bytes(), b"a\0a")
+
+    def test_a_rule_can_have_any_byte(self):
+        """In a UTF-8 locale, as that of these tests, the line is not text for a pattern."""
+        self.assertEqual(self.env["LC_ALL"], "C.UTF-8")
+        self.put(self.clone, ".gitattributes", b"\xff*.bin filter=lfs\n", "rules")
+        self.put(self.clone, os.fsdecode(b"\xff.bin"), b"x\0x", "a name that is not UTF-8")
+        self.send()
+        self.open()
+        self.assertEqual(self.mark(), "done")
+        self.assertEqual((self.box / os.fsdecode(b"\xff.bin")).read_bytes(), b"x\0x")
 
     def test_the_task_and_its_answer_do_not_mix_with_the_files(self):
         self.fake("git-lfs", f'[ "$1" != pull ] || {{ cat; echo "Downloading"; }}\nexec {shutil.which("git-lfs")} "$@"')
@@ -1649,16 +1668,15 @@ class LfsShow(LfsCase):
             self.inside("add", "--renormalize", "pic.jpg")
             self.inside("-c", "commit.gpgsign=false", "commit", "-q", "-m", "pointer")
             self.assertEqual(self.lines(), (["== Git LFS: 1 object(s) to send, 4 B", "new            4 B  pic.jpg"], []))
+            self.assertEqual(self.publish(self.inside("rev-parse", "HEAD"), "--title", "Pictures").returncode, 0)
 
     def test_a_pointer_that_is_text_in_main_is_not_out(self):
         self.put(self.clone, "docs/pointer.txt", self.pointer(b"new\0"), "a fixture")
-        mine = self.stored(self.clone, b"new\0")      # only the owner has its object
-        mine.parent.mkdir(parents=True)
-        mine.write_bytes(b"new\0")
         self.git(self.clone, "push", "-q", "--no-verify", "origin", "main")
-        self.open()
+        self.assertEqual(self.open().stderr, "")      # and nobody has its object
         self.inside("fetch", "-q")
         self.branch()
+        self.assertEqual((self.box / "docs/pointer.txt").read_bytes(), self.pointer(b"new\0"))
         tip = self.work("img/c.bin", b"new\0")
         self.assertEqual(self.lines(), (["== Git LFS: 1 object(s) to send, 4 B", "new            4 B  img/c.bin"], []))
         self.assertEqual(self.publish(tip).returncode, 0)
@@ -1839,8 +1857,10 @@ class LfsPublish(LfsCase):
 
 class WithoutLfs(CommandCase):
     def test_nothing_changes(self):
-        """Nor is git-lfs needed, nor a git that knows more. A comment that names the filter is not a rule."""
-        self.commit(self.clone, ".gitattributes", "# *.bin filter=lfs\n  # *.raw filter=lfs\n*.txt text\n", "rules")
+        """Nor is git-lfs needed, nor a git that knows more. A comment that names the filter is not a rule, nor is a filter
+        whose name only starts like it."""
+        self.commit(self.clone, ".gitattributes", "# *.bin filter=lfs\n  # *.raw filter=lfs\n*.txt text\n"
+                    "*.a filter=lfs/\n*.b filter=lfs,foo\n*.c filter=lfs+\n", "rules")
         self.git(self.clone, "push", "-q", "origin", "main")
         self.open_boxes()
         self.fake("bwrap", 'until [ "$1" = git-upload-pack ]; do shift; done; exec "$@"')

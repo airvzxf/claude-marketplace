@@ -97,11 +97,11 @@ project() {
 }
 
 # Whether Git LFS keeps files of the project: some `.gitattributes` of these commits says so. Only then are git-lfs and a
-# git that reads the attributes of a commit needed. The value can also end at a NUL,
-# which is where git stops reading a line.
+# git that reads the attributes of a commit needed. The value can also end at a NUL, which is where git stops reading a
+# line. And a path can have any byte: in a UTF-8 locale, a line with one that is not UTF-8 would never match.
 uses_lfs() {
   local r=0
-  g grep -qE '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([^[:alnum:]_.-]|$)' "$@" -- ':(glob)**/.gitattributes' || r=$?
+  LC_ALL=C g grep -qE '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([^[:graph:]]|$)' "$@" -- ':(glob)**/.gitattributes' || r=$?
   [ "$r" -le 1 ] || die "cannot read the .gitattributes files of the project"
   [ "$r" -eq 0 ] || return 1
   need git-lfs python3
@@ -123,7 +123,7 @@ fill_mirror() {
   local files store
   files=$(g lfs ls-files -l "refs/heads/$BASE") || die "git lfs cannot list the files of $BASE"
   store=$(lfs_store)
-  LACK=$(lfs fill "$store" "$MIRROR" <<< "$files") || die "$LACK"
+  LACK=$(lfs fill "refs/heads/$BASE" "$store" "$MIRROR" <<< "$files") || die "$LACK"
 }
 
 # `origin` for the boxes: a mirror that only the host writes, and that never holds the project's URL (it may carry a token).

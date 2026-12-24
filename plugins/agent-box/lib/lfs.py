@@ -3,7 +3,7 @@
 
 Runs on the host, with GIT_DIR in the mirror. A store is a folder where git-lfs keeps objects (`.git/lfs/objects`).
 
-  fill <owner's store> <mirror>                                  stdin: `git lfs ls-files -l` of the default branch.
+  fill <default branch> <owner's store> <mirror>                 stdin: `git lfs ls-files -l` of the default branch.
         Give the mirror the objects that it lacks. Prints a path for each one that the owner's clone cannot give
   show <default branch> <base> <tip> <mirror> <box folder> <clone>
         List the Git LFS files of a box's branch, and copy their objects from the box's clone to the mirror
@@ -289,13 +289,17 @@ class Branch:
 
 # ---------------------------------------------------------------- commands
 
-def fill(owner: str, mirror: str) -> list:
+def fill(default: str, owner: str, mirror: str) -> list:
     store, seen, lacking = Path(mirror, "lfs/objects"), set(), []
-    for line in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\n"):
-        found = re.fullmatch(r"([0-9a-f]{64}) [*-] (.*)", line)      # the rest of a name with a line break is not an object
-        if not found or found[1] in seen:
+    lines = sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\n")
+    # The rest of a name with a line break is not an object. Its first part is not a file, and the object is needed.
+    listed = [found.groups() for found in (re.fullmatch(r"([0-9a-f]{64}) [*-] (.*)", line) for line in lines) if found]
+    # git-lfs also lists a pointer that no rule gives to it. That one is only text, and maybe nobody has its object.
+    files = {path for _, path in listed} & tree(default).keys()
+    text = files - of_lfs(default, files)
+    for oid, path in listed:
+        if path in text or oid in seen:
             continue
-        oid, path = found.groups()
         seen.add(oid)
         if place(store, oid).is_file():
             continue

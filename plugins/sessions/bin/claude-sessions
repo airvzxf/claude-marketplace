@@ -3,9 +3,10 @@
 
   claude-sessions              every live session, 2 lines each
   claude-sessions -l           add a third line: summary or last prompt
-  claude-sessions -p           a table: the version of each plugin per session
-  claude-sessions -o           that table, only the sessions and the plugins with
-                               something pending: an update or a restart
+  claude-sessions -p           a table: the version of Claude Code and of each
+                               plugin per session
+  claude-sessions -o           that table, only the sessions and the columns with
+                               a restart pending
   claude-sessions --json       machine-readable output (for scripts/plugins)
   claude-sessions --views list,short,outdated
                                several of these, one below the other
@@ -39,7 +40,7 @@ import tty
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -426,8 +427,8 @@ def pending(x: dict, key: str, installed: dict[str, str]) -> bool:
 
 
 def outdated(x: dict, installed: dict[str, str]) -> bool:
-    """Whether a session has any plugin with something pending."""
-    return any(pending(x, k, installed) for k in x["plugins"])
+    """Whether a session has a restart pending, for Claude Code or for a plugin."""
+    return x["restart_needed"] or any(pending(x, k, installed) for k in x["plugins"])
 
 
 def update_channel() -> str:
@@ -608,9 +609,10 @@ class C:
 
 STATUS_STYLE = {"waiting": ("1;33", "◆"), "busy": ("1;32", "●"),
                 "background": ("1;34", "●"), "idle": ("90", "○")}
-# Up to date, only a restart left: a dim violet, apart from the gray of the
-# rest, the yellow of what is old, and the green, blue and yellow dots.
-RELOADED = "38;5;97"
+# What a session has pending: a color for each cause, the same in every view.
+# A plugin is bright while its old version runs, and dim once a reload runs the
+# new one and only the restart is left.
+OLD_CLAUDE, OLD_PLUGIN, HELD_PLUGIN, OTHER_ACCOUNT = "1;33", "1;38;5;141", "38;5;97", "1;31"
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
@@ -666,11 +668,40 @@ def names(x: dict, room: int, folder_code: str, sep: str) -> str:
     return C.w(folder_code, folder) + sep + C.w("1", name)
 
 
-def restart_code(x: dict, installed: dict[str, str]) -> str | None:
-    """The color of a session's restart icon, None when it needs no restart."""
-    if x["restart_needed"] or any(stale(x, k, installed) for k in x["plugins"]):
-        return "1;33"
-    return RELOADED if outdated(x, installed) else None
+def plugin_code(x: dict, keys, installed: dict[str, str]) -> str | None:
+    """The color of what these plugins have pending in a session, None for nothing."""
+    if any(stale(x, k, installed) for k in keys):
+        return OLD_PLUGIN
+    return HELD_PLUGIN if any(k in x["plugins_held"] for k in keys) else None
+
+
+def signs(x: dict, installed: dict[str, str]) -> list[tuple[str, str] | None]:
+    """The sign and the color of each thing a session can have pending, None
+    for what it has not: a version restart, a plugin restart, a conversation
+    that started on another account, which no later request changes.
+    Without color, a letter tells the two restarts apart, and the * of the
+    tables a plugin that was only reloaded."""
+    plugin = plugin_code(x, x["plugins"], installed)
+    found = [("⟳" if C.on else "⟳v", OLD_CLAUDE if x["restart_needed"] else None),
+             ("⟳" if C.on else "⟳p*" if plugin == HELD_PLUGIN else "⟳p", plugin),
+             ("⚠", OTHER_ACCOUNT if x["owner_mismatch"] else None)]
+    return [(sign, code) if code else None for sign, code in found]
+
+
+def header(bits: list[str], notes: list[str], width: int) -> list[str]:
+    """The bits and the notes in one line, or each of them in lines of its own
+    when they do not fit the width."""
+    line = " · ".join(bits + notes)
+    if dwidth(line) <= width:
+        return [line]
+    lines = []
+    for group in (bits, notes):
+        for i, bit in enumerate(group):
+            if i and dwidth(lines[-1]) + 3 + dwidth(bit) <= width:
+                lines[-1] += " · " + bit
+            else:
+                lines.append(("  " if lines else "") + bit)
+    return lines
 
 
 def render(data: dict, long: bool, width: int, short: bool = False) -> str:
@@ -689,37 +720,39 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         head.append(C.w("90", "offline"))
     if data["update_available"]:
         head.append(C.w("1;33", f"↑ {data['released']} available · claude update"))
-    if short:
-        restarts = [restart_code(x, data["plugins"]) for x in ss]
-    else:    # these rows only tell of Claude Code's own version
-        restarts = ["1;33" if x["restart_needed"] else None for x in ss]
-    count = sum(map(bool, restarts))
-    if count:
-        head.append(C.w("1;33" if "1;33" in restarts else RELOADED,
-                        f"⟳ {count} need{'s' if count == 1 else ''} a restart"))
-    out = [" · ".join(head), ""]
+    marks, notes = [signs(x, data["plugins"]) for x in ss], []
+    for i, what in enumerate(("version restart", "plugin restart", "started on another account")):
+        found = [m[i] for m in marks if m[i]]
+        if found:
+            sign, code = max(found, key=lambda f: f[1] != HELD_PLUGIN)
+            plural = "s" if what.endswith("restart") and len(found) > 1 else ""
+            notes.append(C.w(code, f"{sign} {len(found)} {what}{plural}"))
+    out = header(head, notes, width)
 
-    if short:
-        out.pop()  # no blank line in the short form
-        for x, restart in zip(ss, restarts):
-            code, dot = STATUS_STYLE.get(x["status"], ("0", "?"))
-            mark = C.w("1;35", "▶") if x["current"] else " "
-            left = f"{mark} {C.w(code, dot)} " + (C.w(restart, "⟳") + " " if restart else "")
+    def start(x, mine):
+        """What every row begins with: the mark of this session, the status, what is pending."""
+        mark = C.w("1;35", "▶") if x["current"] else " "
+        return f"{mark} " + "".join(C.w(code, sign) + " " for sign, code in
+                                    [STATUS_STYLE.get(x["status"], ("0", "?"))[::-1], *filter(None, mine)])
+
+    if short:    # no blank line below the header
+        for x, mine in zip(ss, marks):
+            left = start(x, mine)
             right = f"{ago(x['status_since'], now):>3}"
             body = names(x, width - dwidth(left) - dwidth(right) - 2, "38;5;250", " · ")
             pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(right) - 1)
             out.append(left + body + " " * pad + C.w("90", right))
         return "\n".join(out)
 
-    for x in ss:
-        code, dot = STATUS_STYLE.get(x["status"], ("0", "?"))
-        mark = C.w("1;35", "▶") if x["current"] else " "
+    out.append("")
+    for x, mine in zip(ss, marks):
+        code = STATUS_STYLE.get(x["status"], ("0", "?"))[0]
         status = x["status"] + (f" ({x['waiting_for']})" if x["waiting_for"] else "")
         if x["raw_status"] not in STATUS_ORDER:
             status += f" ({x['raw_status']})"
         # The colored dot already tells the status: the word comes last,
         # after the folder and the name, in the dot's color.
-        left = f"{mark} {C.w(code, dot)} "
+        left = start(x, mine)
         tag = " " + C.w(code, status)
         ids = f"{x['pid']:>7} {x['session_id'][:8]}"
         right = f" {ids}  {ago(x['status_since'], now):>3}"
@@ -732,9 +765,12 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         if x["mode"] and x["mode"] != "default":
             bits.append(x["mode"])
         acc = x["account"] or x["email"] or "-"
-        bits.append(C.w("1;31", f"⚠ {acc}") if x["owner_mismatch"] else acc)
+        bits.append(C.w(OTHER_ACCOUNT, f"⚠ {acc}") if x["owner_mismatch"] else acc)
         ver = x["version"] or "-"
-        bits.append(C.w("1;33", f"{ver} ⟳ restart") if x["restart_needed"] else ver)
+        bits.append(C.w(OLD_CLAUDE, f"⟳ {ver}") if x["restart_needed"] else ver)
+        behind = [k for k in x["plugins"] if pending(x, k, data["plugins"])]
+        if behind:
+            bits.append(C.w(mine[1][1], f"⟳ {len(behind)} plugin{'s' if behind[1:] else ''}"))
         if (x["entrypoint"] or "").startswith("sdk"):
             bits.append(C.w("35", "headless"))
         elif x["kind"] and x["kind"] != "interactive":
@@ -765,11 +801,11 @@ HELD = "(*) reloaded, not restarted: restart the session to drop the previous ve
 
 
 def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
-    """A row per session, a column per plugin: the version the session runs,
-    yellow when it is not the installed one, which the first row shows, and
-    with a * when it still holds the previous one: violet if only that is
-    left. The rest is dim. Columns that do not fit the width go in another
-    table below."""
+    """A row per session, a column for Claude Code and one per plugin: the
+    version the session runs, in the color of the restart it needs when it is
+    not the installed one, which the first row shows. A * is a plugin that
+    still holds the previous version. The rest is dim. Columns that do not fit
+    the width go in another table below."""
     ss, installed = data["sessions"], data["plugins"]
     keys = sorted(set(installed).union(*(x["plugins"] for x in ss)), key=lambda k: k.split("@"))
     short = [k.split("@")[0] for k in keys]
@@ -778,20 +814,24 @@ def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
         keys = [k for k in keys if any(pending(x, k, installed) for x in ss)]
     titles = [titles[k] for k in keys]
 
-    def cell(x, k):
-        v = x["plugins"].get(k, "-") + (" *" if k in x["plugins_held"] else "")
-        if stale(x, k, installed):
-            return C.w("1;33", v if C.on else v + " ⟳")    # without color, only a sign tells it
-        return C.w(RELOADED if k in x["plugins_held"] else "90", v)
+    def cell(version, code, held=False):
+        old = code and code != HELD_PLUGIN and not C.on    # without color, only a sign tells it
+        return C.w(code or "90", version + (" *" if held else "") + (" ⟳" if old else ""))
 
-    cells = [[installed.get(k, "-") for k in keys]] + [[cell(x, k) for k in keys] for x in ss]
+    cells = [[installed.get(k, "-") for k in keys]] + [
+        [cell(x["plugins"].get(k, "-"), plugin_code(x, [k], installed), k in x["plugins_held"]) for k in keys] for x in ss]
+    if not only_pending or any(x["restart_needed"] for x in ss):
+        titles.insert(0, "claude")
+        for row, first in zip(cells, [data["newest_installed"] or "-"] + [
+                cell(x["version"] or "-", OLD_CLAUDE if x["restart_needed"] else None) for x in ss]):
+            row.insert(0, first)
     least = [max(map(dwidth, column)) for column in zip(*cells)]    # a version is never cut
     longest = max([7] + [dwidth(names(x, 1000, "0", " · ")) for x in ss])
     # Of the first column, before a plugin moves below: 24, or what the widest version leaves.
     shortest = min(longest, 24, max(19, width - 7 - max(least, default=0)))
 
     def table(a, b):
-        """The columns of the plugins a to b."""
+        """The columns a to b."""
         low = least[a:b]
         wide = [max(n, dwidth(t)) for n, t in zip(low, titles[a:b])]
         room = width - 3 * len(wide) - 4      # what the bars and spaces leave
@@ -811,10 +851,10 @@ def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
             *(line(names(x, first, "38;5;250", " · "), *row[a:b]) for x, row in zip(ss, cells[1:]))])
 
     starts = [0]
-    for i in range(1, len(keys)):
+    for i in range(1, len(titles)):
         if shortest + 4 + sum(n + 3 for n in least[starts[-1]:i + 1]) > width:
             starts.append(i)
-    out = [table(a, b) for a, b in zip(starts, [*starts[1:], len(keys)])]
+    out = [table(a, b) for a, b in zip(starts, [*starts[1:], len(titles)])]
     if any(x["plugins_held"] for x in ss):
         out.append("\n".join(C.w("90", t) for t in textwrap.wrap(HELD, width)))
     return "\n\n".join(out)
@@ -824,7 +864,7 @@ def draw(data: dict, view: str, width: int) -> str:
     if view == "outdated":
         data = {**data, "sessions": [x for x in data["sessions"] if outdated(x, data["plugins"])]}
         if not data["sessions"]:
-            return "No session has an outdated plugin or a restart pending."
+            return "No session has a version or plugin restart pending."
     if view in ("plugins", "outdated"):
         return render_plugins(data, width, view == "outdated")
     return render(data, view == "long", width, view == "short")
@@ -945,12 +985,12 @@ def main() -> None:
     form = ap.add_mutually_exclusive_group()
     form.add_argument("-l", "--long", action="store_true", help="add the summary / last prompt line")
     form.add_argument("-s", "--short", action="store_true",
-                      help="one line per session, with an icon on those that need a restart")
+                      help="one line per session")
     form.add_argument("-p", "--plugins", action="store_true",
-                      help="a table: the version of each plugin per session")
+                      help="a table: the version of Claude Code and of each plugin per session")
     ap.add_argument("-o", "--outdated", action="store_true",
-                    help="like -p, only the sessions and the plugins with something pending: "
-                         "outdated, or reloaded and not restarted (*)")
+                    help="like -p, only the sessions and the columns with a restart pending: an older "
+                         "version, or a plugin reloaded and not restarted (*)")
     ap.add_argument("--views", type=view_list, metavar="LIST",
                     help=f"several views, one below the other: a list, with commas, of {', '.join(VIEWS)}")
     ap.add_argument("--json", action="store_true", help="print JSON instead of text")

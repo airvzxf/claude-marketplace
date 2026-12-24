@@ -119,7 +119,9 @@ The output shows only to you: it costs the model no context. The work is done by
 ln -s "$PWD/plugins/sessions/bin/claude-sessions" ~/.local/bin/claude-sessions
 ```
 
-There it has three more forms, which `/sessions` does not take:
+There the list, `-l` and `-s` draw the folder, the name, the path and the plain details of a session in an [`agent-box`](#agent-box) box in brown, so the main ones stand out; its status, its signs and what is running keep their colors.
+
+It also has three more forms, which `/sessions` does not take:
 
 - `claude-sessions -a` (`--auto-refresh`) stays open and redraws when something changes, until Ctrl-C. Linux tells it when Claude Code writes the state of a session (inotify), so a new status, a name you give or a session that opens or closes shows at once, and so does a new reading of `usage-line` where the `usage` view is on screen. The rest shows within 5 seconds, when it looks on its own: running commands, background tasks and agents, the model, a title Claude Code writes, a pull request, the plugins a session loaded. It goes with the options above, except `--json`.
 - `claude-sessions --views list,usage,short,outdated` shows several views, one below the other, from one look at the sessions: `list` (the normal one), `long`, `short`, `plugins`, `outdated` and `usage`. With `-a` it is a panel to leave open: `claude-sessions -a --views list,usage,short,outdated`. With `-a`, what does not fit the height of the terminal is cut, and the last line says how much.

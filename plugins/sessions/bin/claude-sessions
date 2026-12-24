@@ -44,7 +44,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -292,6 +292,12 @@ def human_name(x: dict) -> str:
     else the alias it derives from the folder (claude-marketplace-14)."""
     alias = x["name_source"] in (None, "derived")    # None: a version that does not say
     return (None if alias else x["name"]) or word(x["title"]) or x["name"] or x["session_id"][:8]
+
+
+def in_box(x: dict) -> bool:
+    """Whether the session runs in a box of agent-box, which ends its name with
+    " (box srt-<pid>)" or " (box podman-<pid>)", also when the row shows the title."""
+    return bool(re.search(r" \(box [a-z]+-\d+\)$", x["name"] or ""))
 
 
 def transcript_info(path: Path) -> dict:
@@ -665,6 +671,9 @@ STATUS_STYLE = {"waiting": ("1;33", "◆"), "busy": ("1;32", "●"),
 # A plugin is bright while its old version runs, and dim once a reload runs the
 # new one and only the restart is left.
 OLD_CLAUDE, OLD_PLUGIN, HELD_PLUGIN, OTHER_ACCOUNT = "1;33", "1;38;5;141", "38;5;97", "1;31"
+# The session of a box is there to be seen, but does not call the eye as the
+# main ones do: brown and never bold, the folder darker than the name.
+BOX_FOLDER, BOX_NAME = "38;5;94", "38;5;137"
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
@@ -712,12 +721,12 @@ def one_line(s: str | None) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
-def names(x: dict, room: int, folder_code: str, sep: str) -> str:
+def names(x: dict, room: int, folder_code: str, sep: str, name_code: str = "1") -> str:
     """The project's folder, then the session's name, cut to fit the room."""
     name = human_name(x)
-    folder = clip(x["project"], max(8, room - len(sep) - min(dwidth(name), 12)))
-    name = clip(name, max(8, room - dwidth(folder) - len(sep)))
-    return C.w(folder_code, folder) + sep + C.w("1", name)
+    folder = clip(x["project"], max(8, room - dwidth(sep) - min(dwidth(name), 12)))
+    name = clip(name, max(8, room - dwidth(folder) - dwidth(sep)))
+    return C.w(folder_code, folder) + sep + C.w(name_code, name)
 
 
 def plugin_code(x: dict, keys, installed: dict[str, str]) -> str | None:
@@ -791,7 +800,8 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         for x, mine in zip(ss, marks):
             left = start(x, mine)
             right = f"{ago(x['status_since'], now):>3}"
-            body = names(x, width - dwidth(left) - dwidth(right) - 2, "38;5;250", " · ")
+            look = (BOX_FOLDER, C.w(BOX_FOLDER, " · "), BOX_NAME) if in_box(x) else ("38;5;250", " · ")
+            body = names(x, width - dwidth(left) - dwidth(right) - 2, *look)
             pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(right) - 1)
             out.append(left + body + " " * pad + C.w("90", right))
         return "\n".join(out)
@@ -808,7 +818,9 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         ids = f"{x['pid']:>7} {x['session_id'][:8]}"
         right = f" {ids}  {ago(x['status_since'], now):>3}"
         room = width - dwidth(left) - dwidth(tag) - dwidth(right) - 1
-        body = names(x, room, "36", " " if C.on else " · ")    # without color, only a sign tells them apart
+        box = in_box(x)
+        folder, name = (BOX_FOLDER, BOX_NAME) if box else ("36", "1")
+        body = names(x, room, folder, " " if C.on else " · ", name)    # without color, only a sign tells them apart
         pad = max(1, width - dwidth(left) - dwidth(body) - dwidth(tag) - dwidth(right))
         out.append(left + body + tag + " " * pad + C.w("90", right[1:]))
 
@@ -823,7 +835,7 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         if behind:
             bits.append(C.w(mine[1][1], f"⟳ {len(behind)} plugin{'s' if behind[1:] else ''}"))
         if (x["entrypoint"] or "").startswith("sdk"):
-            bits.append(C.w("35", "headless"))
+            bits.append("headless" if box else C.w("35", "headless"))    # agent-box run always is: there it tells nothing
         elif x["kind"] and x["kind"] != "interactive":
             bits.append(x["kind"])
         if x["foreground"]:
@@ -836,9 +848,13 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         if x["pr"]:
             bits.append(C.w("35", f"PR #{x['pr']}"))
         path = one_line(tilde(x["cwd"]))
-        tail = " · ".join(bits)
+        sep = " · "
+        if box:    # brown for all but what already has a color, which means something
+            bits = [bit if ANSI_RE.match(bit) else C.w(BOX_NAME, bit) for bit in bits]
+            sep = C.w(BOX_NAME, sep)
+        tail = sep.join(bits)
         cwd = clip_left(path, max(16, width - 4 - dwidth(tail) - 3))
-        out.append("    " + C.w("38;5;250", cwd) + " · " + tail)
+        out.append("    " + C.w(BOX_FOLDER if box else "38;5;250", cwd) + sep + tail)
 
         if long:
             text = one_line(x["summary"]) or one_line(x["last_prompt"])

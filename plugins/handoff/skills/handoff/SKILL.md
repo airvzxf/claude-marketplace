@@ -70,9 +70,18 @@ work:
    - the file given after `resume` (`unattended` and `--forced` are never the
      file), or the one a SessionStart note says the previous session in this
      terminal left;
-   - otherwise, if `ls "$d"/*.md` lists exactly one file, that one;
-   - otherwise list them (file, `# ` title, age) and ask the user which one.
-     If there is none, say so and stop.
+   - otherwise, if exactly one open handoff is less than 7 days old, that one:
+     `find "$d/" -maxdepth 1 -type f -name '????????-??????-????????.md' -mtime -7`
+     lists them (a file with another name is not a handoff, or was renamed by
+     hand);
+   - otherwise list every open one (`ls -l "$d"/*.md`: file, `# ` title, age)
+     and ask the user which one. If there is none, say so and stop.
+
+   Never resume one older than 7 days that the user did not pick, not even
+   when it is the only one: its work may be long done. When you resume a
+   recent one and there are older ones, begin your reply, the last message
+   of the turn, with one sentence that says so and gives the title of the
+   newest of them.
 2. Claim it, so no other session takes the same work:
    `mv "<file>" "$d/archive/$(basename "<file>" .md).claimed-$sid8.md"`.
    If `mv` fails, another session already claimed it: tell the user and

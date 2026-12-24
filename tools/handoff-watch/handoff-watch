@@ -17,10 +17,12 @@ What counts as a problem, for a session the plugin started and nobody wrote in:
   - it is busy with no news for 30 minutes, or waits on a background command
     with no news for 2 hours
 And for any session with `autoContinue` on: its handoff says the work can
-continue alone, and 2 minutes later nobody has resumed it. For any session of a
-box of the agent-box plugin, whoever started it: it has waited for your answer
-or permission for 2 minutes. And for any session at all: its transcript cannot
-be read, so nothing watches it.
+continue alone, and 2 minutes later nobody has resumed it (while the plugin waits
+for a usage limit: 5 minutes after the reset it named, or 12 hours after it said
+that it waits only for another account). For any session of a box of the agent-box
+plugin, whoever started it: it has waited for your answer or permission for 2
+minutes. And for any session at all: its transcript cannot be read, so nothing
+watches it.
 
 With --json each session is an object with session_id, cwd and raw_status, as in
 `claude-sessions --json` (raw_status is null once it closed), title, as in the
@@ -60,7 +62,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION="1.3.0"  # no spaces: the release workflow reads this line
+VERSION="1.4.0"  # no spaces: the release workflow reads this line
 
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -73,6 +75,8 @@ GRACE = 2 * 60                # the plugin itself needs 10 to 20 s to go on
 SILENT_BUSY = 30 * 60         # a foreground command ends within 10 min
 SILENT_SHELL = 2 * 3600       # a CI run watched in the background may take long
 LIMIT_RESETS = 6 * 3600       # a session that goes on when its 5-hour limit resets
+HOLD_GRACE = 5 * 60           # after the reset that the plugin waits for: it looks once a minute
+HOLD_MOST = 12 * 3600         # how long it waits for another account, when the reset is too far
 RECENT = 7 * 86400            # how far back to look for sessions that closed
 HEAD_BYTES = 256 << 10        # where a session started by the plugin says so
 MAX_TRANSCRIPT = 512 << 20    # real ones reach some tens of MB
@@ -87,6 +91,7 @@ SAFE_MODES = ("acceptEdits", "auto", "dontAsk")   # worth repeating in a command
 # The rule the plugin gives each session at its start when `autoContinue` is on.
 ALONE_RULE = "the plugin clears the session and resumes it by itself"
 WAITS_FOR_YOU = "handoff: Handoff ready, waiting for you: "
+WAITS_FOR_USAGE = "handoff: Handoff ready. "
 MENU = "dialog open"          # what a session waits for while its person has a menu open, such as /model
 
 # Both names end up in a command, and a box can choose them: nothing in them may read as something else.
@@ -95,6 +100,7 @@ HANDOFF_NAME = re.compile(r"[\w.-]+?-([0-9a-f]{8})(?:\.claimed-([0-9a-f]{8}))?\.
 RESUMED = re.compile(r"<command-args>resume (/.+)/[^/]+\.md unattended</command-args>")
 BOX_PID = re.compile(r" \(box [a-z]+-(\d+)\)$")   # how agent-box ends the name of a session: the pid of its agent-box
 CONTINUE_ALONE = re.compile(r"^- Continue alone:(.*)$", re.M)
+RESET = re.compile(r"when it resets, [^()]*\(([0-9T:.+Z-]+)\)")
 
 
 class TooSlow(BaseException):
@@ -138,6 +144,7 @@ class Session:
     enabled: bool = False      # it had `autoContinue` on
     replaced: bool = False     # a /clear moved its terminal on to another session
     notice: str = ""           # why the plugin did not go on
+    held_until: float = 0      # when it should have, while it waits for a usage limit
     error: str = ""            # the API error its last turn ended with
     folder: Path | None = None # where the plugin found the handoff it started this session on
     resumes: bool = False      # it waits for a usage limit to reset, then goes on
@@ -278,6 +285,12 @@ def read_entry(x: dict, s: Session) -> None:
         if said.startswith(WAITS_FOR_YOU):
             said = said.removeprefix(WAITS_FOR_YOU)
             s.notice = said.rpartition(". /")[0] or said   # the handoff's path closes the line
+            s.held_until = 0
+        elif said.startswith(WAITS_FOR_USAGE):
+            s.notice = said.removeprefix(WAITS_FOR_USAGE).partition(":")[0]
+            most, reset = seconds(x.get("timestamp")) + HOLD_MOST, RESET.search(said)
+            # The plugin waits for no later reset than that, but a box could name any.
+            s.held_until = min(seconds(reset[1]), most) + HOLD_GRACE if reset else most
         elif said.startswith("Usage limit reached"):
             s.resumes = "continue automatically" in said
         elif said.startswith("Usage limit reset"):
@@ -286,7 +299,7 @@ def read_entry(x: dict, s: Session) -> None:
         origin = x.get("origin") if isinstance(x.get("origin"), dict) else {}
         said = text_of(x.get("message"))
         if origin.get("kind") in ("plugin", "human", "bridge", "channel"):
-            s.notice, s.resumes = "", False     # of an earlier turn
+            s.notice, s.held_until, s.resumes = "", 0, False     # of an earlier turn
         if origin.get("kind") == "plugin" and origin.get("name") == "handoff":
             resumed = RESUMED.search(said)
             s.alone = resumed is not None
@@ -424,6 +437,8 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
     if h and h.is_open and h.alone and (s.enabled or s.alone) and s.status not in ("busy", "waiting"):
         # A background command wakes the session when it ends, so it may still go on.
         if now - since < (SILENT_BUSY if s.status == "shell" else GRACE):
+            return None
+        if s.live and now < s.held_until:             # one that closed waits for nothing
             return None
         why = s.notice or ("its session closed first" if not s.live else "no reason was given")
         how = [(apart, resume_handoff(s, h.path))]

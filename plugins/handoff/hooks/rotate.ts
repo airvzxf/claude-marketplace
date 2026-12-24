@@ -2,6 +2,7 @@
 // so it can be tested alone. Every doubt ends in "stop": the person then goes on by hand, as without this.
 
 import { section } from './guard'
+import { type Quota, usedOf } from './quota'
 
 export type Facts = {
   /** The session's own open handoff, when there is one. */
@@ -19,11 +20,14 @@ export type Facts = {
   maxRotations: number
   /** The "Next step" of the handoff the last rotation resumed. */
   previousStep?: string
+  /** How close the account is to a usage limit; undefined when it is not known. */
+  quota?: Quota
 }
 
 export type Decision =
   | { action: 'none' }
   | { action: 'stop'; path: string; reason: string }
+  | { action: 'hold'; path: string; quota: Quota }
   | { action: 'rotate'; path: string; step: string }
 
 /** The header line `- Continue alone: yes | no (<why>)`; undefined when missing. */
@@ -63,9 +67,14 @@ export function decide (f: Facts): Decision {
   if (WAITS.test(step)) return stop('the next step depends on an open question')
   if (f.lastEditAt !== undefined && f.lastEditAt > handoff.mtimeMs) return stop('files changed after the handoff was written')
   if (f.background > 0) return stop(`${f.background} background task(s) still running`)
-  if (step === f.previousStep) return stop('the next step is the same as in the previous handoff')
+  const isSpent = f.quota?.level === 2
+  // A session that had to close for the usage may have done nothing of its step: that is no loop.
+  if (step === f.previousStep && !isSpent) return stop('the next step is the same as in the previous handoff')
   if (f.rotations >= f.maxRotations) return stop(`${f.rotations} session(s) in a row without you`)
   if (f.draft.trim()) return stop('there is text in the prompt box')
+  if (f.quota && isSpent) {
+    return f.quota.window.resetsAt === undefined ? stop(`the ${usedOf(f.quota)}`) : { action: 'hold', path: handoff.path, quota: f.quota }
+  }
   return { action: 'rotate', path: handoff.path, step }
 }
 

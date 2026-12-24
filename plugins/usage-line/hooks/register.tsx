@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderNode, RenderViewport, SessionContextUsage, SessionState } from 'claude-code'
 
-import type { Account, Limit, Line } from '../types'
-import { AGO, BETWEEN, MUTED, WHITE, ROSE, SHELLS, STATUSES, accountName, accountOf, colorFor, percentOf, effortName, effortOfCommand, isEmpty, mergeLimits, modelName, roomNeeded, statusOf, statusText, textOf, viewOf, widthOf, windowsOf } from './format'
+import type { Account, Line, Usage } from '../types'
+import { AGO, BETWEEN, MUTED, WHITE, ROSE, SHELLS, STATUSES, accountName, accountOf, colorFor, percentOf, effortName, effortOfCommand, isEmpty, mergeUsage, modelName, roomNeeded, statusOf, statusText, textOf, usageBefore, usageIn, viewOf, widthOf, windowsOf } from './format'
 import type { View } from './format'
 import { aloneWaitMs, bodyOf, briefOf, closeCommand, endNotice, endedIn, handoffFolder, nameIn, projectOf, questionOf, sendCommand, taskIn, toolOf, waitNotice } from './notify'
 import type { Ended, Notice } from './notify'
@@ -11,8 +11,15 @@ const EMPTY: Line = { account: '', model: '', effort: '', status: '', context: n
 const line = atom({ plugin: 'usage-line', key: 'line' } as const, EMPTY)
 const tick = atom({ plugin: 'usage-line', key: 'tick' } as const, 0) // redraws the countdowns
 
+// How often the loop reads everything: while nothing says that the engine's file watch works, and once it does.
 const SYNC_MS = 2000
+const WATCHED_MS = 30_000
 const TICK_MS = 1000
+// The wait before a session writes the signal itself, to see its own watch work: the engine sets the watch meanwhile.
+const PROOF_MS = 2000
+// How many times a write to the store is tried at one look, and how many readings wait for a store that takes none.
+const TRIES = 5
+const KEPT = 100
 // A beat this late means the loop has stopped: the host ends an interval at a period it refuses (the
 // machine asleep, a worker that was busy or started again), and nothing else would start it again.
 const STALE_MS = 5 * TICK_MS
@@ -60,12 +67,27 @@ let lastText = ''
 let hintWidth = 0
 let isBelow = false
 let timers: { cancel: () => void }[] = []
-// Whether a person is at the prompt (the loop runs for them alone), the loop's last beat, and when the
-// line's figures were last read; one read at a time, so a slow one never piles up behind the next.
+// Whether a person is at the prompt (the loop runs for them alone), the loop's last beat, and when all the
+// line's figures, and the status, were last read.
 let isInteractive = false
 let beatAt: number | undefined
 let syncedAt: number | undefined
-let isSyncing = false
+let statusAt: number | undefined
+// The looks go one at a time, whoever asks for them, so a slow one never piles up behind the next, nor puts an
+// older read on the line after a newer one: the end of the last one asked for, whether one is going on, and the
+// one that waits for it, which every other asked for meanwhile joins. `heard` is the count of signals when asked.
+type Piece = 'account' | 'head' | 'usage' | 'status'
+type Look = { pieces: Set<Piece>; isLoop: boolean; heard: number; end: Promise<void> }
+const ALL: readonly Piece[] = ['account', 'head', 'usage', 'status']
+let lastLook: Promise<void> = Promise.resolve()
+let isLooking = false
+let nextLook: Look | undefined
+// The signal: a file that each session writes after it changes what the store holds, and that the engine watches
+// for all of them. `isWatched` is whether an event for it came, and none was missed since; `signals` counts them.
+let signalPath: string | undefined
+let isWatched = false
+let signals = 0
+let proof: { cancel: () => void } | undefined
 // How the line names the account: `full`, `short` or `none` (the `account` option).
 let accountForm = 'short'
 // The login record, the account it held at its last change, and that change's time: the record is read
@@ -73,8 +95,16 @@ let accountForm = 'short'
 let configPath: string | undefined
 let configMtime: number | undefined
 let account: Account | undefined
-// The account whose windows the line shows ('' with no login record), undefined before the first look.
+// The account whose windows the line shows ('' with no login record), undefined before the first look, and its
+// record as the store held it at the last one: that is what the line shows.
 let shownId: string | undefined
+let known: Usage | undefined
+// This session's own readings that the store has not taken yet, each with its account. Each goes in once: sessions
+// that merged again and again what each of them holds could take turns for ever.
+let untaken: { id: string; usage: Usage }[] = []
+// The readings already made: the engine's windows, and the date of the login record's for each account.
+let engineRead = ''
+const loginRead = new Map<string, number>()
 // The account the session's own last response came under: the windows the engine holds are that one's.
 // Undefined while no one knows whose they are: before any response this module saw (loaded again in a
 // session left idle, the engine may hold those of a login since replaced), after a request that may or
@@ -121,8 +151,11 @@ let isAskShown = false
 let canSend = true
 
 const idOf = (a: Account | undefined) => a?.id ?? ''
-// Each account keeps its windows under its own keys; with no login record, the keys of no account.
-const keyOf = (id: string, key: 'limits' | 'readAt') => (id ? `${key}:${id}` : key)
+// Each account has its own record in the store; with no login record, the record of no account. The windows and
+// their age are written together, so new figures never go with an old age. `limits` and `readAt` are the keys of
+// versions up to 0.6.2, whose sessions go on writing them by a rule of their own: only read here, for an account's
+// first record.
+const keyOf = (id: string, key: 'usage' | 'limits' | 'readAt' = 'usage') => (id ? `${key}:${id}` : key)
 
 /** Where the login record is: `~/.claude.json`, or beside the settings when they are moved. */
 async function pathOfConfig ($: EngineInterface) {
@@ -145,6 +178,46 @@ async function activeAccount ($: EngineInterface) {
   account = accountOf(JSON.parse(await $.fs.read(configPath)))
   configMtime = mtimeMs
   return account
+}
+
+/** The signal's path, in the data folder that the plugin has for all sessions; undefined where there is none. */
+async function pathOfSignal ($: EngineInterface) {
+  const dir = signalPath === undefined ? (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA : undefined
+  if (dir) signalPath = `${dir}/changed`
+  return signalPath
+}
+
+/** Tells every session, this one too, that the store changed. */
+async function signal ($: EngineInterface) {
+  const path = await pathOfSignal($)
+  if (path !== undefined) await $.fs.write(path, String(await $.clock.now()))
+}
+
+/** Writes the signal for this session to hear, unless its watch is known to work, or it has no loop to slow down. */
+async function prove ($: EngineInterface) {
+  if (isInteractive && !isWatched) await signal($)
+}
+
+/** The files whose changes the line follows: the signal, and the login record. */
+async function pathsToWatch ($: EngineInterface) {
+  configPath ??= await pathOfConfig($).catch(() => undefined)
+  return [await pathOfSignal($).catch(() => undefined), configPath].filter(path => path !== undefined)
+}
+
+/** Whether two paths are of one file: the engine may name it with other slashes than it was asked with. */
+const isSameFile = (a: string, b: string | undefined) => a.replace(/[\\/]+/g, '/') === b?.replace(/[\\/]+/g, '/')
+
+/** Follows a change of a file: of any other than those two, nothing. Only the signal says that the watch works. */
+async function hearFile ($: EngineInterface, path: string) {
+  await pathsToWatch($)
+  const isSignal = isSameFile(path, signalPath)
+  if (!isSignal && !isSameFile(path, configPath)) return
+  if (isSignal) {
+    isWatched = true
+    signals++
+  }
+  revive($, await $.clock.now())
+  await ask($, ['account'])
 }
 
 /**
@@ -177,7 +250,7 @@ async function isWorking ($: EngineInterface, platform: string | undefined, with
  * The session's status, from the engine's own record of it (the one given, or what it says now), and the
  * work an idle one still has going; none when the engine says none, never the one shown before.
  */
-async function look ($: EngineInterface, state?: SessionState['status']) {
+async function lookAtStatus ($: EngineInterface, state?: SessionState['status']) {
   const n = ++looks
   const info = await $.session.info().catch(() => undefined)
   const status = state ?? info?.state?.status ?? ''
@@ -326,35 +399,67 @@ async function show ($: EngineInterface, patch: Partial<Line>) {
   await update($, line, () => next)
 }
 
-/**
- * Merges a reading into what this session and the shared store hold, each window at its newest, and
- * stores the result when it adds to the store. Every session settles on the same windows this way: a
- * stale reading never overwrites a newer one, and one that lacks a window keeps the known one.
- */
-async function remember ($: EngineInterface, id: string, reading: Limit[], readAt?: number) {
-  const [saved, savedAt] = await Promise.all([$.store.get(keyOf(id, 'limits')), $.store.get(keyOf(id, 'readAt'))])
-  const stored = Array.isArray(saved) ? (saved as Limit[]) : []
-  // Only the account shown has its windows on the line: another's are kept for when it is back.
-  const isShown = id === shownId
-  const limits = mergeLimits(stored, isShown ? current.limits : [], reading)
-  // When any session last had a response, and so the windows a reading: the latest of them all.
-  const storedAt = typeof savedAt === 'number' ? savedAt : undefined
-  const times = [storedAt, isShown ? current.readAt : undefined, readAt].filter((t): t is number => t !== undefined)
-  const latest = times.length > 0 ? Math.max(...times) : undefined
-  if (isShown) await show($, latest === undefined ? { limits } : { limits, readAt: latest })
-  if (JSON.stringify(limits) !== JSON.stringify(stored)) await $.store.set(keyOf(id, 'limits'), limits)
-  if (latest !== undefined && latest !== storedAt) await $.store.set(keyOf(id, 'readAt'), latest)
+/** Keeps a reading of an account's windows until the store takes it; one with no windows says nothing. */
+function hold (id: string, usage: Usage) {
+  if (usage.limits.length > 0) untaken = [...untaken, { id, usage }].slice(-KEPT)
 }
 
 /**
- * Looks at the login on disk: another account there than the one shown puts that one's windows on the
- * line at once (what this or another session read for it, or what its login record keeps), never the
- * windows of the account before.
+ * Puts into the account's record this session's readings that it lacks. A write lands only on the record it was
+ * worked out from: when another session's came first, or the store gave no lock, it is worked out again; past
+ * `TRIES`, the readings wait for the next look. A reading that changes nothing there is taken too. Gives the
+ * record as first read (`found`) and as it stands now (`held`), each undefined when it could not be read, and
+ * what to show: the record with the readings in it, whether or not the store took them.
  */
-async function follow ($: EngineInterface) {
+async function share ($: EngineInterface, id: string): Promise<{ found?: Usage; held?: Usage; usage: Usage }> {
+  const mine = untaken.filter(reading => reading.id === id)
+  const readings = mine.map(({ usage }) => usage)
+  const key = keyOf(id)
+  let found: Usage | undefined
+  let held: Usage | undefined
+  let usage: Usage | undefined
+  for (let tries = 0; tries < TRIES; tries++) {
+    try {
+      const { value, version } = mine.length > 0
+        ? await $.store.get(key, { isVersioned: true })
+        : { value: await $.store.get(key), version: 0 } // written below only while unset
+      held = mergeUsage(usageIn(value))
+      found ??= held
+      const before = value === undefined
+        ? usageBefore(...await Promise.all([$.store.get(keyOf(id, 'limits')), $.store.get(keyOf(id, 'readAt'))]))
+        : held
+      usage = mergeUsage(before, ...readings)
+      const isChange = JSON.stringify(usage) !== JSON.stringify(held)
+      if (!isChange || (await $.store.set(key, usage, { ifVersion: version })).isSet) {
+        untaken = untaken.filter(reading => !mine.includes(reading))
+        if (isChange) void signal($).catch(() => {})
+        return { found, held: usage, usage }
+      }
+    } catch { /* no lock in time: tried again */ }
+  }
+  return { found, held, usage: usage ?? mergeUsage((id === shownId ? known : undefined) ?? { limits: [] }, ...readings) }
+}
+
+/**
+ * Shares this session's readings, and shows what the store then holds for the account on the line. News there that
+ * a look of the loop finds, and that no event told of, mean that the watch does not work.
+ */
+async function settle ($: EngineInterface, look: Look) {
+  const ids = [...(shownId === undefined ? [] : [shownId]), ...untaken.map(reading => reading.id)]
+  for (const id of new Set(ids)) {
+    const { found, held, usage } = await share($, id)
+    if (id !== shownId) continue // another account's: kept for when it is back
+    const isNews = found !== undefined && known !== undefined && JSON.stringify(found) !== JSON.stringify(known)
+    if (isNews && look.isLoop && look.heard === signals) isWatched = false
+    known = held ?? known
+    await show($, { limits: usage.limits, readAt: usage.readAt })
+  }
+}
+
+/** The login on disk now: under another than before, whose the engine's windows are is no longer sure. */
+async function signedIn ($: EngineInterface) {
   const active = await activeAccount($).catch(() => account)
   const id = idOf(active)
-  const name = accountName(active?.email ?? '', accountForm)
   // At every look, not only when the line changes account: a request may start under a login that is put
   // on disk and replaced between two looks.
   mix(id)
@@ -362,13 +467,30 @@ async function follow ($: EngineInterface) {
     readingId = undefined
     readingAt = undefined
   }
+  return active
+}
+
+/**
+ * Looks at the login on disk: another account there than the one shown puts that one's windows on the
+ * line at once (what this or another session read for it, or what its login record keeps), never the
+ * windows of the account before.
+ */
+async function follow ($: EngineInterface, look: Look) {
+  const active = await signedIn($)
+  const id = idOf(active)
+  const name = accountName(active?.email ?? '', accountForm)
+  if (active?.usage !== undefined && loginRead.get(id) !== active.usage.readAt) {
+    loginRead.set(id, active.usage.readAt)
+    hold(id, active.usage)
+  }
   if (id !== shownId) {
     shownId = id
+    known = undefined
     await show($, { account: name, limits: [], readAt: undefined })
   } else {
     await show($, { account: name })
   }
-  await remember($, id, active?.usage?.limits ?? [], active?.usage?.readAt)
+  await settle($, look)
 }
 
 /** The effort the settings give the model: its own (`modelSettings`), else the one for all; '' when they name none. */
@@ -400,31 +522,56 @@ async function head ($: EngineInterface) {
  * The context, and the windows the engine holds while they surely belong to one account: the one they had
  * when asked for, if it is still theirs once told, whatever response ends or request goes out meanwhile.
  */
-async function measure ($: EngineInterface) {
+async function measure ($: EngineInterface, look: Look) {
   const owner = readingOwner()
   const at = readingAt
   const usage = await $.session.usage()
   const context = contextOf(usage.context)
   if (context) await show($, { context })
-  if (owner !== undefined && owner === readingOwner()) await remember($, owner, windowsOf(usage.rateLimits, at))
+  if (owner === undefined || owner !== readingOwner()) return
+  const limits = windowsOf(usage.rateLimits, at)
+  const reading = JSON.stringify([owner, limits])
+  if (reading === engineRead) return
+  engineRead = reading
+  hold(owner, { limits })
+  await settle($, look)
 }
 
 /**
- * Brings the whole line up to date. Each part is read on its own: one that fails (the usage not
+ * Reads one look's pieces of the line. Each is read on its own: one that fails (the usage not
  * ready yet) never keeps the account from following the login, nor the others from their own reads.
  */
-async function sync ($: EngineInterface) {
-  if (isSyncing) return
-  isSyncing = true
-  try {
-    syncedAt = await $.clock.now()
-    await follow($).catch(() => {})
-    await head($).catch(() => {})
-    await measure($).catch(() => {})
-    await look($).catch(() => {})
-  } finally {
-    isSyncing = false
+async function bring ($: EngineInterface, look: Look) {
+  const now = await $.clock.now()
+  const { pieces } = look
+  if (ALL.every(piece => pieces.has(piece))) syncedAt = now
+  if (pieces.has('status')) statusAt = now
+  if (pieces.has('account')) await follow($, look).catch(() => {})
+  if (pieces.has('head')) await head($).catch(() => {})
+  if (pieces.has('usage')) await measure($, look).catch(() => {})
+  if (pieces.has('status')) await lookAtStatus($).catch(() => {})
+}
+
+/**
+ * Asks for a look at some pieces of the line, after the one going on, if any; every other asked for while it waits
+ * is the same one. Resolves once it is over, and never rejects.
+ */
+function ask ($: EngineInterface, pieces: readonly Piece[], isLoop = false): Promise<void> {
+  if (nextLook !== undefined) {
+    pieces.forEach(piece => nextLook?.pieces.add(piece))
+    nextLook.isLoop &&= isLoop
+    return nextLook.end
   }
+  const look: Look = { pieces: new Set(pieces), isLoop, heard: signals, end: lastLook }
+  look.end = lastLook.then(async () => {
+    nextLook = undefined
+    isLooking = true
+    await bring($, look).catch(() => {})
+    isLooking = false
+  })
+  nextLook = look
+  lastLook = look.end
+  return look.end
 }
 
 /** Redraws when the countdown's text changes: every second when it shows seconds, every minute when minutes. */
@@ -435,12 +582,20 @@ async function countdown ($: EngineInterface, now: number) {
   await update($, tick, n => n + 1)
 }
 
-/** One beat of the loop: the countdown each second, the line's figures every two. */
+/**
+ * One beat of the loop: the countdown each second, and all the figures every two until the engine's watch is known
+ * to tell of their changes, then every thirty. No event tells that the work of an idle session is over, so while
+ * it goes on the status alone is read every two.
+ */
 async function beat ($: EngineInterface) {
   const now = await $.clock.now()
   beatAt = now
   await countdown($, now).catch(() => {})
-  if (syncedAt === undefined || now - syncedAt >= SYNC_MS) await sync($)
+  if (isLooking || nextLook !== undefined) return
+  // A reading that the store did not take is tried again as soon as with no watch.
+  const everyMs = isWatched && untaken.length === 0 ? WATCHED_MS : SYNC_MS
+  if (syncedAt === undefined || now - syncedAt >= everyMs) await ask($, ALL, true)
+  else if (current.status === 'runs' && (statusAt === undefined || now - statusAt >= SYNC_MS)) await ask($, ['status'], true)
 }
 
 /** Starts the loop, in place of any before it. */
@@ -499,6 +654,10 @@ export const register: Register = (on, options) => {
   configMtime = undefined
   account = undefined
   shownId = undefined
+  known = undefined
+  untaken = []
+  engineRead = ''
+  loginRead.clear()
   readingId = undefined
   readingAt = undefined
   pending = []
@@ -516,7 +675,15 @@ export const register: Register = (on, options) => {
   isInteractive = false
   beatAt = undefined
   syncedAt = undefined
-  isSyncing = false
+  statusAt = undefined
+  lastLook = Promise.resolve()
+  isLooking = false
+  nextLook = undefined
+  signalPath = undefined
+  isWatched = false
+  signals = 0
+  proof?.cancel()
+  proof = undefined
   callOff()
   isNotifying = options.notifications === true
   isTelling = false
@@ -535,10 +702,40 @@ export const register: Register = (on, options) => {
     timers = []
     // A box shares the settings, and its host tells of it already.
     isTelling = isNotifying && e.isInteractive && !(await $.env.get('AGENT_BOX_LINKS').catch(() => undefined))
-    await sync($).catch(() => {}) // a failed read keeps the line on screen, and the loop still starts
+    await ask($, ALL) // a failed read keeps the line on screen, and the loop still starts
     isInteractive = e.isInteractive
     if (isInteractive) arm($, await $.clock.now())
     return next(e)
+  })
+
+  // The engine watches the files that tell of a change here for as long as the session lives. The hooks beneath go
+  // first, and wait for no look. A conversation resumed, cleared or compacted has another context, maybe another model.
+  on('classic.SessionStart', async ($, e, next) => {
+    const result = await next(e)
+    if (e.source !== 'startup') void ask($, ALL)
+    const paths = await pathsToWatch($)
+    if (paths.length === 0) return result
+    proof?.cancel()
+    proof = $.clock.after(PROOF_MS, () => void prove($).catch(() => {}))
+    return { ...result, watchPaths: [...new Set([...(result.watchPaths ?? []), ...paths])] }
+  })
+
+  on('classic.FileChanged', ($, e, next) => {
+    void hearFile($, e.file_path).catch(() => {})
+    return next(e)
+  })
+
+  // The model and the effort that the settings give it, once the hooks beneath are done with the change.
+  on('classic.ConfigChange', async ($, e, next) => {
+    const result = await next(e)
+    void ask($, ['head'])
+    return result
+  })
+
+  on('classic.PostModelSwitch', async ($, e, next) => {
+    const result = await next(e)
+    void ask($, ['head'])
+    return result
   })
 
   // The status as it changes (a prompt sent, a turn over), drawn at once rather than at the next look.
@@ -546,7 +743,7 @@ export const register: Register = (on, options) => {
   on('session.state', async ($, e, next) => {
     if (isTelling) hear($, e)
     const result = await next(e)
-    await look($, e.status).catch(() => {})
+    await lookAtStatus($, e.status).catch(() => {})
     return result
   })
 
@@ -564,6 +761,7 @@ export const register: Register = (on, options) => {
     }
     isTelling = false
     isInteractive = false
+    proof?.cancel()
     looks++ // a look still going writes nothing after the end
     timers.forEach(t => t.cancel())
     timers = []
@@ -651,12 +849,21 @@ export const register: Register = (on, options) => {
       }
       const at = readingAt
       void (async () => {
-        const [usage, now] = await Promise.all([isReading ? $.session.usage() : undefined, $.clock.now()])
+        const isAnswered = typeof stopReason === 'string'
+        const [usage, now] = await Promise.all([isAnswered ? $.session.usage().catch(() => undefined) : undefined, $.clock.now()])
+        // The context moves with each request of a long turn; `session.measure` comes only after it.
+        const context = usage !== undefined && e.agentId === undefined ? contextOf(usage.context) : null
+        if (context) await show($, { context }).catch(() => {})
         // The login on disk first, as the loop would: a response never waits for the loop to name its account.
-        await follow($).catch(() => {})
+        await signedIn($)
         // With no response there is nothing new read, and the windows are as old as they were. Nor is there when
         // the login changed just before the end, which only this look at it finds.
-        if (usage !== undefined && readingOwner() === id) await remember($, id, windowsOf(usage.rateLimits, at), now)
+        if (usage !== undefined && isReading && readingOwner() === id) {
+          const limits = windowsOf(usage.rateLimits, at)
+          engineRead = JSON.stringify([id, limits])
+          hold(id, { limits, readAt: now })
+        }
+        await ask($, ['account'])
         revive($, now)
       })().catch(() => {})
     }

@@ -14,16 +14,26 @@ Everything you need to keep an eye on, in one line at the bottom right, beside t
 someone.lo*@example* | Opus 5.5 Xhigh | ● busy | C 3% (29k/1m) | H 92% (3h 7m) | W 66% (5d 19h) | 1h 35m ago
 ```
 
-- **Account**: the login Claude Code holds on disk (`~/.claude.json`), read again whenever that file changes. Claude Code sends each request under the login on disk at the time, so when another login takes its place, even with sessions open, the line names the new account within two seconds and shows that account's windows, never the previous one's. The `account` option picks how it reads: `short` (the default) keeps the start of the name and of the domain, `full` the whole address, `none` leaves it out.
+- **Account**: the login Claude Code holds on disk (`~/.claude.json`), read again whenever that file changes. Claude Code sends each request under the login on disk at the time, so when another login takes its place, even with sessions open, the line names the new account within a second or two and shows that account's windows, never the previous one's. The `account` option picks how it reads: `short` (the default) keeps the start of the name and of the domain, `full` the whole address, `none` leaves it out.
 - **Model and effort**: the effort the session is at now. `/effort max` shows `Max` at once, saved or for the session only; each request then shows the effort it went out at.
-- **Status**: what the session is doing, with the words of `claude-sessions`' list: `● busy` (green) while a turn or a background subagent runs, `● runs` (blue, `background` in that list) while it is idle but a command left in the background still runs, `○ idle` (gray) otherwise. Those commands are found with `pgrep`, so on Windows, or where `pgrep` is missing, an idle session reads as `idle`. It comes from Claude Code's own record of the session, at each change and every two seconds, so it never shows an earlier status. A question or a permission prompt covers the line while it waits for you, so that time reads as `busy`.
+- **Status**: what the session is doing, with the words of `claude-sessions`' list: `● busy` (green) while a turn or a background subagent runs, `● runs` (blue, `background` in that list) while it is idle but a command left in the background still runs, `○ idle` (gray) otherwise. Those commands are found with `pgrep`, so on Windows, or where `pgrep` is missing, an idle session reads as `idle`. It comes from Claude Code's own record of the session, at each change, and every two seconds while it reads `runs`, so it never shows an earlier status. A question or a permission prompt covers the line while it waits for you, so that time reads as `busy`.
 - **C, context**: percentage used, then tokens used / window size.
 - **H and W, the 5-hour and weekly windows**: percentage used, then the time until they reset: `5d 19h`, `8h 59m`, then `20m 5s` and `59s` counting down by the second in the last hour. `N/A` when the window is not open: it closed at its reset, and the next request opens a new one.
 - **Age**: how long ago a response last reported the account's windows, in this session or any other: `5s`, `35m 3s`, `1h 35m`, `2d 4h`. The percentages only change with a response, so a session left alone shows them as they were, and this says how old they are.
 
 Each account keeps its own windows: a response counts toward the account it was sent under, and sessions share what they read for each account. Right after a change of login, the line shows what was last read for that account (or what its login record kept) until its first response. A request still running when the login changes, or at the same time as another account's in the same session, counts toward no account: the line keeps what was last read until a later response that does count.
 
-Every open session redraws its line from what they share, every two seconds. When that timer stops (Claude Code ends a timer when the machine sleeps or its plugin worker restarts), the next redraw of the prompt or the next response starts it again, and each response names the login on disk at once. A failed read of one figure never stops the others.
+Every open session shows the same windows, with the same age: what they share for the account. When a session adds to that, it writes a small file that Claude Code watches for all of them, and their lines change together, in under a second. A session also looks on its own every 30 seconds, and every two until it has seen that watch work: after a `/reload-plugins` from a version before 0.7.0 there is none until the next `/clear` or restart. Sessions still on such a version keep their own figures apart.
+
+Which reading wins, for each window:
+
+- **The highest.** Usage only grows until the window resets, so a lower figure is one read earlier or rounded down.
+- **A lower one only when it is more than ten minutes newer**, and by more than one point: then the usage was set back, as a change of plan does.
+- **A window that reset starts from its own figure**, however high the last one was.
+
+The age is that of the last response in any session, even when an earlier reading is the one that shows.
+
+When the timer of a session stops (Claude Code ends a timer when the machine sleeps or its plugin worker restarts), the next redraw of the prompt, the next response or the next change of those files starts it again, and each response names the login on disk at once. A failed read of one figure never stops the others.
 
 The numbers are white: the age, and each percentage until it turns yellow from 50%, orange from 75% and red from 90%. The account, `H`, `W` and `ago`, what belongs to the account and is shared across sessions, are a dim rose, so they read as one group. The status takes its own color, dot and word alike. The separators, the effort, `C` and the details in parentheses stay in a light gray so the numbers stand out.
 

@@ -24,6 +24,8 @@ export const BOX_PLACEHOLDER = '@HANDOFF_BOX@'
 
 /** The end of the point that says where the work stands: with boxes on, the session says there who does the step. */
 export const WHO_PLACEHOLDER = '@HANDOFF_BOX_WHO@'
+/** Before the first step of a resume: what the usage left allows, or nothing. */
+export const QUOTA_PLACEHOLDER = '@HANDOFF_QUOTA@'
 
 /** Said before the work starts: a small model that only reads the rule forgets it by the time it does the step. */
 const WHO_RULE = `
@@ -51,14 +53,21 @@ const BOX_RULE = `
    red), the handoff names the box, the branch and the id of its session.`
 
 /**
- * The skill's text with the session's folder, quoted for single quotes in a shell, its mode, and the rule of the boxes
- * when they are on; without a folder, its placeholder stays.
+ * The skill's text with the session's folder, quoted for single quotes in a shell, its mode, the rule of the boxes
+ * when they are on, and the one of the usage left; without a folder, its placeholder stays.
  */
-export const fillSkill = (text: string, folder: string | undefined, alone: boolean, boxes = false) =>
+export const fillSkill = (text: string, folder: string | undefined, alone: boolean, boxes = false, quota = '') =>
   text.replaceAll(FOLDER_PLACEHOLDER, () => folder?.replaceAll("'", "'\\''") ?? FOLDER_PLACEHOLDER)
     .replaceAll(ALONE_PLACEHOLDER, alone ? 'on' : 'off')
     .replaceAll(WHO_PLACEHOLDER, boxes ? WHO_RULE : '')
     .replaceAll(BOX_PLACEHOLDER, () => boxes ? BOX_RULE : '')
+    .replaceAll(QUOTA_PLACEHOLDER, () => quota)
+
+/** The words after `resume` in the skill's `Arguments:` line; none when it was not asked to resume. */
+export function resumeWords (text: string): string[] {
+  const [mode, ...words] = (/^Arguments: `(.*?)`?$/m.exec(text)?.[1] ?? '').trim().split(/\s+/)
+  return mode === 'resume' ? words : []
+}
 
 /** The root of every project's handoffs: `$XDG_STATE_HOME/claude-handoffs`, else `~/.local/state/claude-handoffs`. */
 export const handoffRoot = (xdgStateHome: string | undefined, home: string) =>

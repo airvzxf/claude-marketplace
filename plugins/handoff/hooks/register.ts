@@ -1,10 +1,14 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 import { carriedNote, carry } from './facts'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
-  type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug, titleOf
+  type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug, resumeWords, titleOf
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
+import {
+  type Account, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS, paceOf,
+  type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesReset, waitsForReset, windowsOf
+} from './quota'
 import { type Decision, decide, isPerson } from './rotate'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
@@ -18,6 +22,10 @@ import { type Decision, decide, isPerson } from './rotate'
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
 // the session and resumes the handoff in the new one; `rotate.ts` holds the rules. With `useAgentBox` on, the skill's
 // text also says when the resumed step goes to a box of the `agent-box` plugin.
+//
+// The usage guard, at the same moments: it reads what is used of the account's 5-hour and weekly limits, tells the model and
+// the person when this session has to close, and holds the next one until the window resets or the login on disk is another
+// account's; `quota.ts` holds the rules. A reading says neither whose it is nor when it was taken: `look` works that out.
 
 type Levels = { model: Level; person: Level }
 type Guard = {
@@ -28,6 +36,34 @@ type Guard = {
   dropped: Set<string>
 }
 type Measure = { level: Level; tokens: number; seen: Levels }
+type QuotaGuard = {
+  /** Points of the 5-hour limit that closing a session takes; 0 or less turns the guard off. */
+  points: number
+  /** The account of the login on disk, empty while it is not known, and the version of the record that said so. */
+  login: { id: string; mtimeMs?: number }
+  accounts: Map<string, Account>
+  /** The last reading recorded, as text, and the account it was recorded for. */
+  last?: string
+  owner: string
+  /** The looks so far, and the latest one that recorded: one that took longer must not put an older reading back. */
+  looks: number
+  recorded: number
+  open?: { at: number; count: number }
+  marks: Mark[]
+  /** The sessions told to go on whatever the usage. */
+  forced: Set<string>
+}
+/** A handoff that waits for usage. */
+type Hold = {
+  path: string
+  /** `Alone.moves` when it started. */
+  moves: number
+  account: string
+  /** The reset it waits for; undefined when that is too far. */
+  resetsAt?: number
+  until: number
+  timer?: { cancel: () => void }
+}
 /** What the module knows about going on alone; it outlives a /clear, not a reload. */
 export type Alone = {
   enabled: boolean
@@ -42,6 +78,7 @@ export type Alone = {
   previousStep?: string
   /** The handoff a rotation or a notice was already made for in this turn. */
   handled?: string
+  hold?: Hold
 }
 
 /** The skill's name as a slash command. */
@@ -73,6 +110,16 @@ export const register: Register = (on, options) => {
     background: 0,
     rotations: 0
   }
+  const quota: QuotaGuard = {
+    points: limit(options?.sessionPoints, DEFAULT_POINTS),
+    login: { id: '' },
+    accounts: new Map(),
+    owner: '',
+    looks: 0,
+    recorded: 0,
+    marks: [],
+    forced: new Set()
+  }
   const useBoxes = options?.useAgentBox === true
   // The session this Claude Code process ran last: after a /clear, the one whose handoff to point at.
   let lastSession: string | undefined
@@ -85,24 +132,30 @@ export const register: Register = (on, options) => {
       ? await carryOver($, guard, e.session_id).catch(err => [
         `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed.`])
       : []
-    const notes = [...carried, await noteForModel($, guard, e)].filter(note => note !== undefined)
+    const notes = [...carried, ...await notesForModel($, guard, quota, e, true)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     const result = await next(e)
-    const note = await noteForModel($, guard, e)
-    return note ? { ...result, additionalContext: [...(result.additionalContext ?? []), note] } : result
+    const notes = await notesForModel($, guard, quota, e, false)
+    return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
   on('classic.Stop', async ($, e, next) => {
     const result = await next(e)
     if (e.agent_id) return result
     alone.background = e.background_tasks?.length ?? 0
-    const m = await measure($, guard, e.session_id)
+    const usage = await $.session.usage()
+    const m = measure(guard, e.session_id, usage.context.tokens)
     if (m && m.level > 0 && m.seen.person < m.level) {
       m.seen.person = m.level
       await $.ui.log(personNote(m.level, m.tokens, guard.limits), { to: 'transcript' })
+    }
+    const seen = await look($, quota, e.session_id, usage.rateLimits, true).catch(() => undefined)
+    if (seen?.level === 2 && !seen.mark.person && !quota.forced.has(e.session_id)) {
+      seen.mark.person = true
+      await $.ui.log(quotaPersonNote(seen, Boolean(await $.env.get('AGENT_BOX'))), { to: 'transcript' })
     }
     return result
   })
@@ -111,6 +164,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     const previous = lastSession !== e.session_id ? lastSession : undefined
     lastSession = e.session_id
+    if (previous && !e.agent_id) endHold(alone) // another session took this terminal
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [boundaryRule(alone.enabled)]
     if (e.source === 'startup' || e.source === 'clear') {
@@ -124,7 +178,7 @@ export const register: Register = (on, options) => {
 
   on('session.state', async ($, e, next) => {
     const result = await next(e)
-    if (alone.enabled && e.status === 'idle') await consider($, alone)
+    if (alone.enabled && e.status === 'idle') await consider($, alone, quota)
     return result
   })
 
@@ -157,7 +211,8 @@ export const register: Register = (on, options) => {
     if (!result.text.includes(FOLDER_PLACEHOLDER)) return result
     // Inside a box the step is done there: a box opens no other.
     const boxes = useBoxes && !(await $.env.get('AGENT_BOX'))
-    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes) }
+    const usage = await usageRule($, quota, resumeWords(result.text))
+    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage) }
   })
 }
 
@@ -173,9 +228,8 @@ async function sessionFolder ($: EngineInterface, fallback?: string): Promise<st
   return `${handoffRoot(await $.env.get('XDG_STATE_HOME'), home)}/${projectSlug(real)}`
 }
 
-/** The session's context size and its level, with the levels already told; undefined before any response. */
-async function measure ($: EngineInterface, guard: Guard, sessionId: string): Promise<Measure | undefined> {
-  const tokens = (await $.session.usage()).context.tokens
+/** The level of a context size, with the levels already told; undefined before any response. */
+function measure (guard: Guard, sessionId: string, tokens: number | undefined): Measure | undefined {
   if (tokens === undefined) return undefined
   const level = levelOf(tokens, guard.limits)
   const seen = guard.told.get(sessionId) ?? { model: 0, person: 0 }
@@ -186,13 +240,148 @@ async function measure ($: EngineInterface, guard: Guard, sessionId: string): Pr
   return { level, tokens, seen }
 }
 
-/** The note for the model when the main session's context reaches a level it was not told yet. */
-async function noteForModel ($: EngineInterface, guard: Guard, e: { session_id: string; agent_id?: string }) {
-  if (e.agent_id) return undefined // a subagent's context is not the session's
-  const m = await measure($, guard, e.session_id)
-  if (!m || m.level === 0 || m.seen.model >= m.level) return undefined
-  m.seen.model = m.level
-  return modelNote(m.level, m.tokens, guard.limits)
+/** The notes for the model when the main session's context, or its account's usage, reaches a level it was not told yet. */
+async function notesForModel (
+  $: EngineInterface, guard: Guard, quota: QuotaGuard, e: { session_id: string; agent_id?: string }, isAfterResponse: boolean
+): Promise<string[]> {
+  if (e.agent_id) return [] // a subagent's context is not the session's
+  const usage = await $.session.usage()
+  const notes: string[] = []
+  const m = measure(guard, e.session_id, usage.context.tokens)
+  if (m && m.level > 0 && m.seen.model < m.level) {
+    m.seen.model = m.level
+    notes.push(modelNote(m.level, m.tokens, guard.limits))
+  }
+  const seen = await look($, quota, e.session_id, usage.rateLimits, isAfterResponse).catch(() => undefined)
+  if (seen && seen.level > seen.mark.model && !quota.forced.has(e.session_id)) {
+    seen.mark.model = seen.level
+    notes.push(quotaNote(seen, Boolean(await $.env.get('AGENT_BOX'))))
+  }
+  return notes
+}
+
+/**
+ * How close the account of the login on disk is to a limit, for this session; undefined while nothing is known of it.
+ * `limits` is what this session's last response reported, maybe before a change of login. `isAfterResponse` is false when no
+ * response came right before, such as at a prompt: the login may have changed since, and the time says nothing about the pace.
+ */
+async function look (
+  $: EngineInterface, quota: QuotaGuard, sessionId: string, limits: readonly SessionRateLimit[], isAfterResponse: boolean
+): Promise<(Quota & { mark: Mark }) | undefined> {
+  const windows = windowsOf(limits)
+  if (quota.points <= 0 || !windows.length) return undefined
+  const turn = ++quota.looks
+  const now = await $.clock.now()
+  const reading = JSON.stringify(windows)
+  const isNew = reading !== quota.last
+  if (isNew || !isAfterResponse) await readLogin($, quota)
+  const id = quota.login.id
+  if (turn > quota.recorded && (isNew || isAfterResponse)) {
+    const before = quota.accounts.get(quota.owner)
+    // With the login changed, a reading that shares a reset with the account before is a late response of that one.
+    if (isNew && !(before && sharesReset(before.windows, windows))) quota.owner = id
+    const account = quota.accounts.get(quota.owner)
+    const at = isAfterResponse ? now : account?.samples.at(-1)?.at ?? now
+    quota.accounts.set(quota.owner, record(account, windows, at))
+    quota.last = reading
+    quota.recorded = turn
+  }
+  const account = quota.accounts.get(id)
+  if (!account) return undefined
+  const sessions = await countSessions($, quota, sessionId, now)
+  return highest(judge(account.windows, paceOf(account.samples, sessions), sessions, quota.points, now)
+    .map(one => kept(one, markOf(quota.marks, sessionId, id, one.window))))
+}
+
+/** The same, right before something starts; a failure means that nothing is known. */
+async function lookNow ($: EngineInterface, quota: QuotaGuard) {
+  if (quota.points <= 0) return undefined
+  try {
+    return await look($, quota, await $.session.id(), (await $.session.usage()).rateLimits, false)
+  } catch {
+    return undefined
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
+
+/** Where Claude Code keeps its files: the folder of its sessions, and the login record, which is beside it unless it was moved. */
+async function configPaths ($: EngineInterface) {
+  const moved = await $.env.get('CLAUDE_CONFIG_DIR')
+  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
+  return { sessions: `${moved || `${home}/.claude`}/sessions`, login: `${moved || home}/.claude.json` }
+}
+
+/** Brings the login on disk up to date, and answers its account; a record that says none keeps the last one. */
+async function readLogin ($: EngineInterface, quota: QuotaGuard): Promise<string> {
+  const { login, accounts } = quota
+  try {
+    const path = (await configPaths($)).login
+    const { mtimeMs } = await $.fs.stat(path)
+    if (mtimeMs === login.mtimeMs) return login.id
+    const found: unknown = JSON.parse(await $.fs.read(path)) // caught half written, it fails and is read again
+    login.mtimeMs = mtimeMs
+    const id = isRecord(found) && isRecord(found.oauthAccount) ? found.oauthAccount.accountUuid : undefined
+    if (typeof id !== 'string' || !id) return login.id
+    const unnamed = login.id ? undefined : accounts.get('')
+    if (unnamed) { // it was this account all along
+      accounts.delete('')
+      accounts.set(id, unnamed)
+      quota.owner = id
+    }
+    login.id = id
+  } catch { /* unknown: the last one stays */ }
+  return login.id
+}
+
+/** The sessions open here that may still spend, this one included; counted at most once a minute. */
+async function countSessions ($: EngineInterface, quota: QuotaGuard, sessionId: string, now: number): Promise<number> {
+  if (quota.open && now - quota.open.at < MINUTE_MS) return quota.open.count
+  const folder = (await configPaths($)).sessions
+  const names = (await $.fs.list(folder).catch(() => []))
+    .filter(entry => entry.kind === 'file' && /^\d+\.json$/.test(entry.name)).map(entry => entry.name) // the other files are secrets
+  const found = await Promise.all(names.map(async name => {
+    const text = await $.fs.read(`${folder}/${name}`).catch(() => '')
+    return { pid: name.slice(0, -'.json'.length), session: parsed(text) }
+  }))
+  const own = found.find(({ session }) => session?.sessionId === sessionId)?.session
+  const hasProc = await $.fs.exists('/proc/self').catch(() => false)
+  const areOpen = await Promise.all(found.map(async ({ pid, session }) => {
+    if (!session) return false
+    if (session === own) return true
+    const age = now - Number(session.updatedAt ?? 0)
+    if (session.status === 'idle' && age > 5 * MINUTE_MS) return false
+    // A pid means nothing in another pid namespace, such as the one of a container that shares this folder.
+    const isElsewhere = own?.pidDomain !== undefined && session.pidDomain !== undefined && session.pidDomain !== own.pidDomain
+    return hasProc && !isElsewhere ? await isRunning($, pid, session.procStart) : age <= 60 * MINUTE_MS
+  }))
+  quota.open = { at: now, count: Math.max(1, areOpen.filter(Boolean).length) }
+  return quota.open.count
+}
+
+/** A JSON object; undefined when the text is not one. */
+function parsed (text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text)
+    return isRecord(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether the process lives and is the one of the record, not a later one with its pid. */
+async function isRunning ($: EngineInterface, pid: string, startedAt: unknown): Promise<boolean> {
+  const stat = await $.fs.read(`/proc/${pid}/stat`).catch(() => '')
+  const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
+  return started !== undefined && (startedAt === undefined || String(startedAt) === started)
+}
+
+/** What the skill says about the usage left before it resumes a handoff; `words` are its arguments after `resume`. */
+async function usageRule ($: EngineInterface, quota: QuotaGuard, words: readonly string[]): Promise<string> {
+  if (quota.points <= 0) return ''
+  const id = await $.session.id().catch(() => '')
+  if (words.includes('--forced')) quota.forced.add(id)
+  return quota.forced.has(id) ? FORCED_RULE : resumeRule(await lookNow($, quota), words.includes('unattended'))
 }
 
 /**
@@ -254,7 +443,7 @@ async function carryOver ($: EngineInterface, guard: Guard, sessionId: string | 
 }
 
 /** What to do with this session's handoff, as things stand now. */
-async function decision ($: EngineInterface, alone: Alone): Promise<Decision> {
+async function decision ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<Decision> {
   const folder = await sessionFolder($)
   if (!folder) return { action: 'none' }
   const id = (await $.session.id()).slice(0, 8)
@@ -271,35 +460,77 @@ async function decision ($: EngineInterface, alone: Alone): Promise<Decision> {
     draft: (await $.prompt.read()).text,
     rotations: alone.rotations,
     maxRotations: alone.max,
-    previousStep: alone.previousStep
+    previousStep: alone.previousStep,
+    quota: await lookNow($, quota)
   })
 }
 
 /** When the session goes idle: say why it stops, or announce the rotation and make it after a pause. */
-async function consider ($: EngineInterface, alone: Alone): Promise<void> {
+async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<void> {
   const moves = alone.moves
-  const first = await decision($, alone)
+  const first = await decision($, alone, quota)
   if (first.action === 'none' || alone.handled === first.path || alone.moves !== moves) return
   alone.handled = first.path
   if (first.action === 'stop') return tell($, alone, first)
+  if (first.action === 'hold') return hold($, alone, quota, moves, first)
   const seconds = Math.round(alone.delayMs / 1000)
   $.ui.toast(`Handoff ready: going on in a new session in ${seconds} s. Type anything to stay here.`, { timeoutMs: alone.delayMs })
   $.clock.after(alone.delayMs, () => {
-    void rotate($, alone, moves).catch(err => tell($, alone, { path: first.path, reason: String(err) }))
+    void rotate($, alone, quota, moves).catch(err => tell($, alone, { path: first.path, reason: String(err) }))
   })
 }
 
 /** Clears the session and resumes its handoff in the new one, when it still should. */
-async function rotate ($: EngineInterface, alone: Alone, moves: number): Promise<void> {
-  const now = await decision($, alone)
+async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, moves: number): Promise<void> {
+  const now = await decision($, alone, quota)
   if (now.action === 'none' || alone.moves !== moves) return // a prompt or a turn came in between
   if (now.action === 'stop') return tell($, alone, now)
+  if (now.action === 'hold') return hold($, alone, quota, moves, now)
   const loaded = await $.session.load({ messages: [] })
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
   alone.rotations++
   alone.previousStep = now.step
   alone.lastEditAt = undefined
   await resume($, alone, now.path)
+}
+
+/**
+ * Says that the next session waits for usage, and looks once a minute whether it still has to. Not at the level: with the
+ * sessions stopped the pace falls and the closing point goes up, so all of them would start again right away.
+ */
+async function hold (
+  $: EngineInterface, alone: Alone, quota: QuotaGuard, moves: number, what: { path: string; quota: Quota }
+): Promise<void> {
+  endHold(alone)
+  const { at, window: { resetsAt } } = what.quota
+  const held: Hold = {
+    path: what.path, moves, account: quota.login.id, until: at + HOLD_MS, ...(waitsForReset(what.quota) ? { resetsAt } : {})
+  }
+  alone.hold = held
+  held.timer = $.clock.every(MINUTE_MS, () => {
+    void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path: held.path, reason: String(err) }))
+  })
+  await $.ui.log(holdNote(what.quota, what.path), { to: 'transcript' })
+}
+
+function endHold (alone: Alone): void {
+  alone.hold?.timer?.cancel()
+  alone.hold = undefined
+}
+
+/** Ends a hold when it is time to go on, which is decided anew, or to give up; a prompt or a turn drops it. */
+async function lookAtHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, held: Hold): Promise<void> {
+  const now = await $.clock.now()
+  const account = await readLogin($, quota)
+  if (alone.hold !== held) return
+  if (alone.moves !== held.moves) return endHold(alone)
+  held.account ||= account // it could not be read before
+  const isOver = now >= held.until // first: a machine that slept past it has nobody waiting for this
+  if (!isOver && account === held.account && !(held.resetsAt !== undefined && now >= held.resetsAt + MINUTE_MS)) return
+  endHold(alone)
+  if (isOver) return tell($, alone, { path: held.path, reason: `it waited ${HOLD_MS / 3_600_000} h for the usage limit` })
+  alone.handled = undefined
+  await consider($, alone, quota)
 }
 
 /** Starts the new session on the handoff; if it will not take the command, leaves it in the box, when empty, and says so. */

@@ -7,6 +7,10 @@
   claude-sessions -o           that table, only the sessions and the plugins with
                                something pending: an update or a restart
   claude-sessions --json       machine-readable output (for scripts/plugins)
+  claude-sessions --views list,short,outdated
+                               several of these, one below the other
+  claude-sessions -a           stay open and redraw when something changes, with
+                               any of the views above (Ctrl-C to stop)
   claude-sessions --watch N    redraw every N seconds (Ctrl-C to stop)
   claude-sessions --project [PATH]
                                only sessions whose cwd is PATH (default: .) or below
@@ -18,17 +22,24 @@ field is read defensively and shown as '-' when missing.
 from __future__ import annotations
 
 import argparse
+import functools
+import itertools
 import json
 import os
 import re
+import select
 import shutil
+import signal
+import struct
 import sys
+import termios
 import textwrap
 import time
+import tty
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -43,6 +54,7 @@ CHECK_EVERY = 6 * 3600        # ask the release server at most every 6 h
 CHECK_TIMEOUT = 2
 TAIL_BYTES = 8 << 20          # read at most the last 8 MB of a transcript
 SHELLS = {"zsh", "bash", "sh", "fish", "dash"}
+VIEWS = ("list", "long", "short", "plugins", "outdated")
 STATUS_ORDER = {"waiting": 0, "busy": 1, "background": 2, "idle": 3}
 
 
@@ -313,6 +325,21 @@ def transcript_info(path: Path) -> dict:
     }
 
 
+@functools.lru_cache(maxsize=64)
+def transcript_read(path: Path, *_version) -> dict:
+    return transcript_info(path)
+
+
+def transcript(path: Path) -> dict:
+    """transcript_info, but a file that did not change is not read again: it is
+    most of the work of a redraw."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return {}
+    return transcript_read(path, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def agents_info(cwd: str, sid: str) -> list[dict]:
     """Subagents of a session with the background task ids each started.
     "finished" only means the agent ended its turn: one that left a
@@ -434,14 +461,21 @@ def refresh_release(channel: str) -> None:
     tmp.replace(CACHE_DIR / "release.json")
 
 
+release_asked = float("-inf")
+
+
 def released_version(offline: bool) -> str | None:
     """Cached newest release. A stale cache is refreshed in a detached child,
-    so this never waits for the network; the new value shows next run."""
+    so this never waits for the network; the new value shows next run. A
+    process that stays open asks once a minute at most, until it is there."""
+    global release_asked
     channel = update_channel()
     cache = read_json(CACHE_DIR / "release.json") or {}
     fresh = cache.get("channel") == channel and time.time() - cache.get("checked", 0) < CHECK_EVERY
-    if not offline and not fresh:
+    if not offline and not fresh and time.monotonic() - release_asked > 60:
+        release_asked = time.monotonic()
         try:
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)    # nobody waits for the child
             if os.fork() == 0:            # child: detach, refresh, exit
                 os.setsid()
                 fd = os.open(os.devnull, os.O_RDWR)
@@ -509,7 +543,7 @@ def collect(project: str | None, offline: bool = False) -> dict:
         if project and not (cwd == project or cwd.startswith(project.rstrip("/") + "/")):
             continue
         sid = s["sessionId"]
-        t = transcript_info(project_dir(cwd) / f"{sid}.jsonl")
+        t = transcript(project_dir(cwd) / f"{sid}.jsonl")
         owner = t.get("owner") or active_uuid
         acc = accs.get(owner, {})
         ver = word(s.get("version"))
@@ -786,7 +820,122 @@ def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
     return "\n\n".join(out)
 
 
+def draw(data: dict, view: str, width: int) -> str:
+    if view == "outdated":
+        data = {**data, "sessions": [x for x in data["sessions"] if outdated(x, data["plugins"])]}
+        if not data["sessions"]:
+            return "No session has an outdated plugin or a restart pending."
+    if view in ("plugins", "outdated"):
+        return render_plugins(data, width, view == "outdated")
+    return render(data, view == "long", width, view == "short")
+
+
+def draw_all(data: dict, views: list[str], width: int) -> str:
+    rule = "\n" + C.w("90", "─" * width) + "\n"
+    return rule.join(draw(data, v, width) for v in views)
+
+
+# ---------------------------------------------------------------- auto-refresh
+
+SWEEP = 5          # seconds between two looks at what no file tells: the processes, the transcripts
+BLIND_SWEEP = 1    # the same, without inotify
+GAP = 0.3          # at least this between two looks, however many files change
+IN_CLOSE_WRITE, IN_MOVED_TO, IN_DELETE, IN_Q_OVERFLOW = 0x8, 0x80, 0x200, 0x4000
+
+
+def watch_files(*dirs: Path) -> int | None:
+    """An inotify descriptor that tells of the files written in some folders,
+    None when it cannot watch the first. Not IN_MODIFY: Claude Code writes some
+    files in place, and that one comes when they are half written."""
+    try:
+        import ctypes    # only here: it would delay every other form
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return None
+        added = [libc.inotify_add_watch(fd, os.fsencode(d), IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE) for d in dirs]
+    except (ImportError, OSError, AttributeError):
+        return None
+    if added[0] < 0:
+        os.close(fd)
+        return None
+    return fd
+
+
+def news(fd: int) -> bool:
+    """Whether what inotify has to tell is of a .json, or was too much to keep."""
+    try:
+        buf = os.read(fd, 1 << 16)
+    except BlockingIOError:
+        return False
+    found, i = False, 0
+    while i < len(buf):
+        _, mask, _, size = struct.unpack_from("iIII", buf, i)
+        i += 16 + size
+        found |= bool(mask & IN_Q_OVERFLOW) or buf[i - size:i].rstrip(b"\0").endswith(b".json")
+    return found
+
+
+def repaint(text: str, shown: list[str], rows: int) -> tuple[str, list[str]]:
+    """What to write over the lines on screen to show the text, and its lines.
+    Each line is cleared before it is written: clearing what follows it would
+    take the last character of one that fills the width."""
+    lines = text.split("\n")
+    if len(lines) > rows:
+        lines[rows - 1:] = [C.w("90", f"… {len(lines) - rows + 1} more lines")]
+    return "".join(f"\033[{n};1H\033[2K{new}" for n, (new, old)
+                   in enumerate(itertools.zip_longest(lines, shown, fillvalue=""), 1) if new != old), lines
+
+
+def auto_refresh(views: list[str], project: str | None, offline: bool) -> None:
+    """Redraw when a state file changes, and every SWEEP seconds for the rest.
+    The ages move on every second, with what was read before."""
+    fd = watch_files(CLAUDE_DIR / "sessions", PLUGINS_DIR)
+    sweep = BLIND_SWEEP if fd is None else SWEEP
+    out, keys = sys.stdout, sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
+    before = termios.tcgetattr(keys) if keys is not None else None
+    for s in (signal.SIGTERM, signal.SIGQUIT, signal.SIGHUP):
+        signal.signal(s, lambda n, _: sys.exit(128 + n))
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)    # a stop would leave the shell on this screen
+    data, looked, changed, shown, size = {}, float("-inf"), False, [], None
+    try:
+        if keys is not None:
+            tty.setcbreak(keys)                      # what is typed would break the picture
+        out.write("\033[?1049h\033[?25l\033[?7l")    # another screen, no cursor, no wrapping
+        while True:
+            if time.monotonic() >= looked + (GAP if changed else sweep):
+                data = collect(project, offline)
+                looked, changed = time.monotonic(), False
+            data["generated"] = time.time()
+            now = os.get_terminal_size(out.fileno())
+            if now != size:
+                out.write("\033[2J")
+                shown, size = [], now
+            new, shown = repaint(draw_all(data, views, size.columns or 120), shown, size.lines or 40)
+            out.write(new)
+            out.flush()
+            wait = min(1, max(0, looked + (GAP if changed else sweep) - time.monotonic()))
+            if fd is None:
+                time.sleep(wait)
+            elif select.select([fd], [], [], wait)[0]:
+                changed |= news(fd)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if before is not None:
+            termios.tcsetattr(keys, termios.TCSAFLUSH, before)
+        out.write("\033[?7h\033[?25h\033[?1049l")
+        out.flush()
+
+
 # ---------------------------------------------------------------- main
+
+def view_list(value: str) -> list[str]:
+    views = [v.strip() for v in value.split(",")]
+    if not set(views) <= set(VIEWS):
+        raise argparse.ArgumentTypeError(f"{value!r}: a list, with commas, of {', '.join(VIEWS)}")
+    return views
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(
@@ -802,7 +951,11 @@ def main() -> None:
     ap.add_argument("-o", "--outdated", action="store_true",
                     help="like -p, only the sessions and the plugins with something pending: "
                          "outdated, or reloaded and not restarted (*)")
+    ap.add_argument("--views", type=view_list, metavar="LIST",
+                    help=f"several views, one below the other: a list, with commas, of {', '.join(VIEWS)}")
     ap.add_argument("--json", action="store_true", help="print JSON instead of text")
+    ap.add_argument("-a", "--auto-refresh", action="store_true",
+                    help="stay open and redraw when something changes")
     ap.add_argument("--watch", type=float, metavar="N", help="redraw every N seconds")
     ap.add_argument("--project", nargs="?", const=".", metavar="PATH",
                     help="only sessions in PATH (default: current directory) or below")
@@ -813,6 +966,12 @@ def main() -> None:
     a = ap.parse_args()
     if a.outdated and (a.short or a.long):
         ap.error("argument -o/--outdated: not allowed with -s/--short or -l/--long")
+    if a.views and (a.long or a.short or a.plugins or a.outdated or a.json):
+        ap.error("argument --views: not allowed with -l, -s, -p, -o or --json")
+    if a.auto_refresh and (a.json or a.watch is not None):
+        ap.error("argument -a/--auto-refresh: not allowed with --json or --watch")
+    views = a.views or ["outdated" if a.outdated else "plugins" if a.plugins else
+                        "short" if a.short else "long" if a.long else "list"]
 
     if not (CLAUDE_DIR / "sessions").is_dir():
         die(f"no session directory at {CLAUDE_DIR / 'sessions'}")
@@ -820,18 +979,18 @@ def main() -> None:
     C.on = a.color == "always" or (a.color == "auto" and sys.stdout.isatty()
                                    and not os.environ.get("NO_COLOR"))
 
+    if a.auto_refresh:
+        if not sys.stdout.isatty():
+            die("--auto-refresh needs a terminal")
+        return auto_refresh(views, project, a.offline)
+
     def once():
         data = collect(project, a.offline)
-        if a.outdated:
-            data["sessions"] = [x for x in data["sessions"] if outdated(x, data["plugins"])]
         if a.json:
+            if a.outdated:
+                data["sessions"] = [x for x in data["sessions"] if outdated(x, data["plugins"])]
             return json.dumps(data, ensure_ascii=False, indent=2)
-        if a.outdated and not data["sessions"]:
-            return "No session has an outdated plugin or a restart pending."
-        width = shutil.get_terminal_size((120, 40)).columns
-        if a.plugins or a.outdated:
-            return render_plugins(data, width, a.outdated)
-        return render(data, a.long, width, a.short)
+        return draw_all(data, views, shutil.get_terminal_size((120, 40)).columns)
 
     if not a.watch:
         print(once())

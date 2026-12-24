@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import {
   type Account, highest, holdNote, judge, kept, type Mark, markOf, paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule,
-  type Sample, sharesReset, type Window, windowsOf
+  type Sample, sharesResets, type Window, windowsOf
 } from './quota'
 
 const MIN = 60_000
@@ -69,6 +69,12 @@ test('no more samples are kept than the pace needs', () => {
   expect(record(after(looks), [week(50)], NOW).samples).toEqual([])
 })
 
+test('a reading whose time is not known changes the figures, not the pace', () => {
+  const before = after([[0, 40], [10, 50]])
+  expect(record(before, [five(70)])).toEqual({ windows: [five(70)], samples: before.samples })
+  expect(record(before, [five(3)])).toEqual({ windows: [five(3)], samples: [] })
+})
+
 test('the highest level counts, then the later reset; a window past its reset does not, nor other kinds', () => {
   const top = (...windows: Window[]) => highest(judge(windows, 1.5, 5, 3, NOW))
   expect(top(five(83), week(96))?.window.kind).toBe('five_hour')
@@ -112,11 +118,13 @@ test('level 2 stays for the session and the window, with the closing point of th
   expect(bare(3)).not.toBe(bare(50))
 })
 
-test('two readings are of one account when a window of the same kind has the same reset', () => {
-  expect(sharesReset([five(10), week(20)], [five(3, RESET + 300 * MIN), week(20)])).toBe(true)
-  expect(sharesReset([five(10)], [five(10, RESET + 61_000)])).toBe(false)
-  expect(sharesReset([five(10)], [week(10, RESET)])).toBe(false)
-  expect(sharesReset([{ kind: 'five_hour', percent: 1 }], [{ kind: 'five_hour', percent: 1 }])).toBe(false)
+test('two readings can be of one account when no window that both have resets at another time', () => {
+  expect(sharesResets([five(10), week(20)], [five(3), week(20)])).toBe(true)
+  expect(sharesResets([five(10), week(20)], [five(3)])).toBe(true)
+  expect(sharesResets([five(10), week(20)], [five(10), week(20, RESET)])).toBe(false)
+  expect(sharesResets([five(10)], [five(10, RESET + 61_000)])).toBe(false)
+  expect(sharesResets([five(10)], [week(10, RESET)])).toBe(false)
+  expect(sharesResets([{ kind: 'five_hour', percent: 1 }], [{ kind: 'five_hour', percent: 1 }])).toBe(false)
 })
 
 const spent: Quota = { window: five(86.9), level: 2, closeAt: 85, pace: 1.4, sessions: 5, at: NOW }
@@ -152,6 +160,9 @@ test('the line of a hold names the reset it waits for, or says that it is too fa
   const far = holdNote({ ...spent, window: week(98) }, '/h/1.md')
   expect(far).toContain('only if you change account in the next 12 h: the reset is further away.')
   expect(far).not.toContain('2026')
+  // The hold looks once a minute, and a minute after the reset: one it could miss by its own end is too far.
+  expect(holdNote({ ...spent, window: five(86, NOW + 718 * MIN) }, '/h/1.md')).toContain('only if you change account')
+  expect(holdNote({ ...spent, window: five(86, NOW + 717 * MIN) }, '/h/1.md')).toContain('when it resets')
 })
 
 test('what a resume says at each level', () => {
@@ -159,6 +170,7 @@ test('what a resume says at each level', () => {
   expect(resumeRule({ ...near, level: 0 }, false)).toBe('')
   expect(resumeRule(near, false)).toContain('the 5-hour limit is 72% used. At 85% (in ~9 min) this session has to close, so take from the next step only what fits')
   expect(resumeRule(spent, false)).toContain('Do not claim the handoff nor start its work.')
+  expect(resumeRule(spent, false)).toContain('to write a handoff (Mode 2) is still right.')
   // The plugin looked right before it started that one, and nobody is there to read a refusal.
   expect(resumeRule(spent, true)).toContain('take from the next step only what fits')
 })

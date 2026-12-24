@@ -49,18 +49,24 @@ const isSameReset = (a: Window, b: Window) =>
 const isSameWindow = (before: Window, now: Window) => before.kind === now.kind &&
   (before.resetsAt === undefined || now.resetsAt === undefined ? now.percent >= before.percent : isSameReset(before, now))
 
-/** Whether two readings have a window with the same reset, so they are of one account. */
-export const sharesReset = (a: readonly Window[], b: readonly Window[]) =>
-  a.some(before => b.some(now => before.kind === now.kind && isSameReset(before, now)))
+/** Whether two readings can be of one account: the windows that both have reset at the same time. One is not enough: two accounts can agree there. */
+export function sharesResets (a: readonly Window[], b: readonly Window[]): boolean {
+  const pairs = a.flatMap(before => b.filter(now => now.kind === before.kind).map(now => isSameReset(before, now)))
+  return pairs.length > 0 && pairs.every(Boolean)
+}
 
-/** The account after a reading at `at`. The first sample it keeps is the one `paceOf` measures from. */
-export function record (before: Account | undefined, windows: Window[], at: number): Account {
+/**
+ * The account after a reading at `at`, or one whose time is not known, which says nothing of the pace. The first sample it
+ * keeps is the one `paceOf` measures from.
+ */
+export function record (before: Account | undefined, windows: Window[], at?: number): Account {
   const [was, is] = [before?.windows, windows].map(all => all?.find(window => window.kind !== WEEK))
   if (!is) return { windows, samples: [] }
   const last = before?.samples.at(-1)
   const goesOn = was && last && is.percent >= last.percent && isSameWindow(was, is)
-  const samples = [...(goesOn && before ? before.samples : []), { at, percent: is.percent }]
-    .filter(sample => at - sample.at <= 20 * MINUTE_MS)
+  const known = goesOn && before ? before.samples : []
+  if (at === undefined) return { windows, samples: known }
+  const samples = [...known, { at, percent: is.percent }].filter(sample => at - sample.at <= 20 * MINUTE_MS)
   return { windows, samples: samples.slice(Math.max(0, samples.findLastIndex(sample => at - sample.at >= 10 * MINUTE_MS))) }
 }
 
@@ -171,7 +177,7 @@ export function resumeRule (quota: Quota | undefined, isUnattended: boolean): st
     return `Usage: the ${usedOf(quota)}. ${quota.level === 1 ? closingOf(quota) : 'Soon'} this session has to close, so take ` +
       'from the next step only what fits before that, and leave the rest for the next handoff.\n\n'
   }
-  return `**Do not resume now.** ${spentOf(quota)} Do not claim the handoff nor start its work. Tell the user these ` +
+  return `**Do not resume now**; to write a handoff (Mode 2) is still right. ${spentOf(quota)} Do not claim the handoff nor start its work. Tell the user these ` +
     'figures and the ways out, and stop: wait for the reset, change to another account, or run ' +
     '`/handoff resume --forced` to go on anyway, at their own risk.\n\n'
 }
@@ -180,8 +186,8 @@ export function resumeRule (quota: Quota | undefined, isUnattended: boolean): st
 export const FORCED_RULE = 'Usage: the user chose to go on whatever the usage (`--forced`), so do the work as usual. Commit each ' +
   'finished step at once, when the user allows commits: the limit may cut this session at any moment.\n\n'
 
-/** Whether a hold can wait for the reset of the window, or it is too far. */
-const waitsForReset = ({ window: { resetsAt }, at }: Quota) => resetsAt !== undefined && resetsAt + MINUTE_MS <= at + HOLD_MS
+/** Whether a hold can wait for the reset of the window, or it is too far: a look a minute after it still has to come in time. */
+const waitsForReset = ({ window: { resetsAt }, at }: Quota) => resetsAt !== undefined && resetsAt + 2 * MINUTE_MS < at + HOLD_MS
 
 /** The line that says that the next session waits; `handoff-watch` reads its start, and the time of the reset. */
 export const holdNote = (quota: Quota, path: string) =>

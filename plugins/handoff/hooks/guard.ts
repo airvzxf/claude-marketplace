@@ -63,10 +63,16 @@ export const fillSkill = (text: string, folder: string | undefined, alone: boole
     .replaceAll(BOX_PLACEHOLDER, () => boxes ? BOX_RULE : '')
     .replaceAll(QUOTA_PLACEHOLDER, () => quota)
 
-/** The words after `resume` in the skill's `Arguments:` line; none when it was not asked to resume. */
-export function resumeWords (text: string): string[] {
+/** The words after `resume` in the skill's `Arguments:` line, none when it is empty; undefined when it asks for something else. */
+export function resumeWords (text: string): string[] | undefined {
   const [mode, ...words] = (/^Arguments: `(.*?)`?$/m.exec(text)?.[1] ?? '').trim().split(/\s+/)
-  return mode === 'resume' ? words : []
+  return !mode || mode === 'resume' ? words : undefined
+}
+
+/** Whether a prompt runs this skill as `resume … --forced`, its arguments read as `resumeWords` does. */
+export function isForcedResume (prompt: string): boolean {
+  const [, args] = /^\s*\/(?:handoff:)?handoff[^\S\n]+(.*)/.exec(prompt) ?? []
+  return Boolean(args && resumeWords(`Arguments: \`${args}\``)?.includes('--forced'))
 }
 
 /** The root of every project's handoffs: `$XDG_STATE_HOME/claude-handoffs`, else `~/.local/state/claude-handoffs`. */

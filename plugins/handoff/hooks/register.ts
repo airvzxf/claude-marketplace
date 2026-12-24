@@ -2,12 +2,13 @@ import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 import { carriedNote, carry } from './facts'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
-  type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug, resumeWords, titleOf
+  isForcedResume, type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
+  resumeWords, titleOf
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
 import {
   type Account, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS, paceOf,
-  type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesReset, windowsOf
+  type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
 } from './quota'
 import { type Decision, decide, isPerson } from './rotate'
 
@@ -138,6 +139,8 @@ export const register: Register = (on, options) => {
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     const result = await next(e)
+    // The engine asks for the skill's text, where the word is read too, only after this: no note may say to close by then.
+    if (isForcedResume(e.prompt)) quota.forced.add(e.session_id)
     const notes = await notesForModel($, guard, quota, e, false)
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
@@ -278,11 +281,9 @@ async function look (
   const id = quota.login.id
   if (turn > quota.recorded && (isNew || isAfterResponse)) {
     const before = quota.accounts.get(quota.owner)
-    // With the login changed, a reading that shares a reset with the account before is a late response of that one.
-    if (isNew && !(before && sharesReset(before.windows, windows))) quota.owner = id
-    const account = quota.accounts.get(quota.owner)
-    const at = isAfterResponse ? now : account?.samples.at(-1)?.at ?? now
-    quota.accounts.set(quota.owner, record(account, windows, at))
+    // With the login changed, a reading with the resets of the account before is a late response of that one.
+    if (isNew && !(before && sharesResets(before.windows, windows))) quota.owner = id
+    quota.accounts.set(quota.owner, record(quota.accounts.get(quota.owner), windows, isAfterResponse ? now : undefined))
     quota.last = reading
     quota.recorded = turn
   }
@@ -376,9 +377,9 @@ async function isRunning ($: EngineInterface, pid: string, startedAt: unknown): 
   return started !== undefined && (startedAt === undefined || String(startedAt) === started)
 }
 
-/** What the skill says about the usage left before it resumes a handoff; `words` are its arguments after `resume`. */
-async function usageRule ($: EngineInterface, quota: QuotaGuard, words: readonly string[]): Promise<string> {
-  if (quota.points <= 0) return ''
+/** What the skill says about the usage left before it resumes a handoff; `words` are its arguments after `resume`, if it may be that. */
+async function usageRule ($: EngineInterface, quota: QuotaGuard, words: readonly string[] | undefined): Promise<string> {
+  if (quota.points <= 0 || !words) return ''
   const id = await $.session.id().catch(() => '')
   if (words.includes('--forced')) quota.forced.add(id)
   return quota.forced.has(id) ? FORCED_RULE : resumeRule(await lookNow($, quota), words.includes('unattended'))
@@ -502,6 +503,7 @@ async function hold (
   $: EngineInterface, alone: Alone, quota: QuotaGuard, moves: number, what: { path: string; quota: Quota }
 ): Promise<void> {
   endHold(alone)
+  alone.previousStep = undefined // the session closed for the usage: the same step again is no loop
   const { at, window: { resetsAt } } = what.quota
   const held: Hold = { path: what.path, moves, account: quota.login.id, resetsAt, until: at + HOLD_MS }
   alone.hold = held

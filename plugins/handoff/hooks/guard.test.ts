@@ -1,5 +1,8 @@
 import { expect, test } from 'claude-code/testing'
-import { DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, resumeWords, section, titleOf } from './guard'
+import {
+  DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, isForcedResume, levelOf, modelNote, personNote, projectSlug, resumeWords,
+  section, titleOf
+} from './guard'
 
 test('the folder of a working directory replaces every character but letters and digits', async () => {
   expect(projectSlug('/home/me/my_proj.v2')).toBe('-home-me-my-proj-v2')
@@ -33,8 +36,18 @@ test('the words after `resume` come from the line of the arguments alone', async
   expect(resumeWords('d=1\n\nArguments: `resume /h/a b.md --forced`\n\n## Language\nresume --other')).toEqual(['/h/a', 'b.md', '--forced'])
   expect(resumeWords('Arguments: `resume`\n`x --forced`')).toEqual([])
   expect(resumeWords('Arguments: `resume --forced\nmore`')).toEqual(['--forced'])
-  expect(resumeWords('Arguments: `resumed --forced`')).toEqual([])
+  expect(resumeWords('Arguments: `resumed --forced`')).toBe(undefined)
   expect(resumeWords('Arguments: ``')).toEqual([])
+})
+
+test('a prompt that forces a resume is told from any other', async () => {
+  for (const prompt of ['/handoff resume --forced', '/handoff:handoff resume /h/a b.md --forced', '/handoff resume --forced /h/1.md']) {
+    expect(isForcedResume(prompt)).toBe(true)
+  }
+  for (const prompt of ['/handoff resume', '/handoff resume /h/--forced.md', '/handoff --forced', '/handoff resume\n--forced',
+    '/handoff resume /h/1.md\n--forced', 'run /handoff resume --forced', '/other resume --forced']) {
+    expect(isForcedResume(prompt)).toBe(false)
+  }
 })
 
 test('handoffs live under XDG_STATE_HOME, else ~/.local/state', async () => {

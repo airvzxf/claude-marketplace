@@ -531,6 +531,15 @@ test('usage: after a change of login the figures are of the account before, unti
   expect((await ask($, 's2'))[0]).toContain('97% used')
 })
 
+test('usage: an account whose 5-hour limit resets with that of the one before is still another', async ($, on) => {
+  const w = usageWorld(on, 97)
+  w.context.rateLimits = [...used(97), ...weekly(50)]
+  await call($)
+  w.files[LOGIN] = login('b-2')
+  w.context.rateLimits = [...used(96), { ...weekly(20)[0]!, resetsAt: inMinutes(9000) }]
+  expect((await call($, 's2'))[0]).toContain('96% used')
+})
+
 test('usage: a login record that is half written, or has no account, changes nothing', async ($, on) => {
   const w = usageWorld(on, 95)
   await call($)
@@ -643,9 +652,9 @@ test('usage: the pace is measured up to the last response, not to the time of a 
   expect((await call($))[0]).toContain('82% used and grows ~1.2 points a minute')
   await w.clock.advance(60 * MIN)
   expect((await ask($, 's2'))[0]).toContain('grows ~1.2 points a minute')
-  // A response that nothing followed is first seen now, and says nothing of the time since.
-  w.context.rateLimits = used(83)
-  expect((await ask($, 's3'))[0]).toContain('grows ~1.3 points a minute')
+  // A response that nothing followed is first seen now: when it came is not known, so it says nothing of the pace.
+  w.context.rateLimits = used(84)
+  expect((await ask($, 's3'))[0]).toContain('84% used and grows ~1.2 points a minute')
 })
 
 test('usage: level 2 stays for the session, even when the others close', async ($, on) => {
@@ -682,8 +691,19 @@ test('usage: what the skill says before it resumes, at each level', async ($, on
   expect(await said(' /h/--forced.md')).toContain('Do not claim')
   expect(await said(' /h/1.md unattended')).toContain('take from the next step only what fits')
   expect(await said(' /h/1.md --forced')).toBe(`${FORCED_RULE}Pick it.`)
+  // Asked to write one, it says nothing of resuming.
+  expect((await $.skill.prompt({ skill: 'handoff', text: "d='@HANDOFF_FOLDER@'\nArguments: `note`\n@HANDOFF_QUOTA@Pick it.", pluginName: 'handoff' } as never)).text)
+    .toContain('\nPick it.')
   // The model may run the skill again in that session, without the word.
   expect(await said()).toBe(`${FORCED_RULE}Pick it.`)
+})
+
+test('usage: a prompt that forces the resume brings no note, though it comes before the text of the skill', async ($, on) => {
+  usageWorld(on, 97)
+  const enter = (prompt: string, session_id: string) => notesOf($.classic.UserPromptSubmit({ prompt, session_id }))
+  expect((await enter('/handoff resume /h/1.md', 's1'))[0]).toContain('97% used')
+  expect(await enter('/handoff resume /h/1.md --forced', 's2')).toEqual([])
+  expect(await call($, 's2')).toEqual([])
 })
 
 test('usage: `--forced` silences its session, and not the next', async ($, on) => {

@@ -28,7 +28,9 @@ watches it.
 The sessions in Claude Code's temporary folder are left out, except those of a
 box: they are throwaway tests, of a plugin for example, that nobody will resume.
 That folder is claude-<uid>, in CLAUDE_CODE_TMPDIR when it is set, and otherwise
-in TMPDIR and in /tmp.
+in TMPDIR and in /tmp. The timer does not see the variables of your shell: if you
+set one of these for Claude Code, give it to the service too, as an Environment=
+line in `systemctl --user edit handoff-watch.service`.
 
 With --json each session is an object with session_id, cwd and raw_status, as in
 `claude-sessions --json` (raw_status is null once it closed), title, as in the
@@ -169,11 +171,11 @@ class Session:
     @property
     def is_temporary(self) -> bool:
         """It works in Claude Code's temporary folder, so nobody will resume it. In doubt, it does not."""
-        if self.box or not self.cwd:   # a box is real work, wherever its state lives
+        if self.box or not os.path.isabs(self.cwd):   # a box is real work, wherever its state lives
             return False
         try:
             folder = Path(os.path.realpath(self.cwd))
-        except ValueError:             # not a path, such as one with a NUL
+        except ValueError:                            # not a path, such as one with a NUL
             return False
         return any(folder.is_relative_to(temp) for temp in TEMPS)
 
@@ -616,7 +618,7 @@ def show(now: float, everything: bool) -> None:
     if not sessions:
         print("No session works alone, and none needs you.")
     if left_out:
-        print(f"{left_out} more in Claude Code's temporary folder, left out: handoff-watch --all")
+        print(f"Left out, in Claude Code's temporary folder: {left_out} (to see them: handoff-watch --all)")
     if not is_timer_on():
         print("The timer is off, so nothing will notify you: systemctl --user enable --now handoff-watch.timer")
 

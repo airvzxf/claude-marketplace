@@ -86,12 +86,12 @@ class Case(unittest.TestCase):
         os.utime(path, (self.now - ago, self.now - ago))
         return path
 
-    def run_it(self, *args, code=0, **more):
+    def run_it(self, *args, code=0, cwd=None, **more):
         """A variable that is None is not set. This HOME may be in the real temporary folder, so the script gets another."""
         env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8",
                "CLAUDE_CODE_TMPDIR": str(self.home / "tmp"), **more}
         r = subprocess.run(["python3", "-B", str(SCRIPT), *args], env={k: v for k, v in env.items() if v is not None},
-                           capture_output=True, text=True, timeout=30)
+                           cwd=cwd, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, code, r.stderr)
         self.stderr = r.stderr
         return r.stdout
@@ -440,14 +440,6 @@ class Temporary(Case):
         self.assertEqual(self.ids(**env), [] if is_out else [SID])
         self.assertEqual(self.ids("--all", **env), [SID])
 
-    def everywhere(self, cwd):
-        """Makes the whole disk the temporary folder, for a session that works in cwd."""
-        if not self.temp.is_symlink():
-            self.temp.rename(self.home / "before")
-            self.temp.symlink_to("/")
-        self.cwd = cwd
-        self.start = [{**e, "cwd": str(cwd)} for e in self.start]
-
     def test_left_out_of_the_three_forms_unless_all(self):
         path = self.handoff("yes", 6 * MIN)
         for name, live, told in (("closed", None, "its session closed first"), ("live", "idle", "no reason was given"),
@@ -466,9 +458,9 @@ class Temporary(Case):
                 (self.home / "sent").unlink(missing_ok=True)
 
     def test_the_text_says_how_many_it_left_out(self):
-        line = "{} more in Claude Code's temporary folder, left out: handoff-watch --all\n"
+        line = "Left out, in Claude Code's temporary folder: {} (to see them: handoff-watch --all)\n"
         self.assertEqual(self.run_it(), "No session works alone, and none needs you.\n" + line.format(1))
-        self.assertNotIn("left out", self.run_it("--all"))
+        self.assertNotIn("Left out", self.run_it("--all"))
         person, done, fine, real = (f"{n}0000000-0000-4000-8000-000000000006" for n in "1234")
         self.transcript(self.person(20 * MIN), sid=person)           # the list would show neither this one nor the next
         self.transcript(*self.start, sid=done)
@@ -486,7 +478,7 @@ class Temporary(Case):
             if path.stem != real:
                 path.unlink()
         (self.home / f".claude/sessions/{os.getpid()}.json").unlink()
-        self.assertNotIn("left out", self.run_it())
+        self.assertNotIn("Left out", self.run_it())
 
     def test_where_that_folder_is(self):
         """The session is live, so its folder does not have to exist."""
@@ -513,26 +505,24 @@ class Temporary(Case):
         self.assertLeftOut(True)
         self.assertLeftOut(True, CLAUDE_CODE_TMPDIR=str(self.home / "base"))
 
-    def test_one_with_no_folder_is_told(self):
-        for is_out, cwd in ((True, "/a"), (False, ""), (False, "/a\0b")):
+    def test_one_whose_folder_is_not_known_is_told(self):
+        for is_out, cwd in ((True, str(self.cwd)), (False, ""), (False, "s/1/scratchpad/lab"), (False, "/a\0b")):
             with self.subTest(cwd):
-                self.everywhere(cwd)
-                self.transcript(*self.start)
-                self.live("waiting", 5 * MIN)
-                self.assertLeftOut(is_out)
+                self.transcript(*({**e, "cwd": cwd} for e in self.start))
+                self.live("waiting", 5 * MIN, cwd=cwd)
+                self.assertLeftOut(is_out, cwd=self.temp)      # where handoff-watch runs says nothing of the session
 
     def test_one_of_a_box_is_told(self):
-        project = self.home / ".local/state/agent-box/github.com/me/demo"
-        clone = project / "srt/demo"
-        for d in (project / "mirror.git", clone):
+        state = {"XDG_STATE_HOME": str(self.temp / "state")}
+        project = self.temp / "state/agent-box/github.com/me/demo"
+        self.cwd = project / "srt/demo"
+        for d in (project / "mirror.git", self.cwd):
             d.mkdir(parents=True)
-        self.everywhere(clone)
-        self.transcript(*self.start)
-        self.assertLeftOut(True)                 # the same folder, but its transcript is not where the box writes
-        boxed = self.projects.parent / re.sub(r"[^A-Za-z0-9]", "-", str(clone))
-        self.projects.rename(boxed)
-        self.assertLeftOut(False)
-        self.run_it("--notify")
+        self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN))
+        self.assertLeftOut(True, **state)        # the same folder, but its transcript is not where the box writes
+        self.projects.rename(self.projects.parent / re.sub(r"[^A-Za-z0-9]", "-", str(self.cwd)))
+        self.assertLeftOut(False, **state)
+        self.run_it("--notify", **state)
         self.assertEqual(len(self.sent()), 1)
 
 
@@ -561,6 +551,7 @@ class Traps(Case):
                         trap.unlink()
         self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), sid=self.box)
         folder.symlink_to("/")
+        self.addCleanup(folder.unlink)           # before this HOME is deleted
         self.assertFault(SID[:8], self.box[:8])
 
     def alone(self, *entries, **kw):

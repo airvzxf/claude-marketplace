@@ -8,6 +8,7 @@ command that picks the work up again.
   handoff-watch            the sessions that work alone, and what needs you now
   handoff-watch --json     the same list as JSON, for other programs
   handoff-watch --notify   service mode: one desktop notification per new problem
+  handoff-watch --all      with any of these, also the sessions of the temporary folder
   handoff-watch --version
 
 What counts as a problem, for a session the plugin started and nobody wrote in:
@@ -23,6 +24,11 @@ that it waits only for another account). For any session of a box of the agent-b
 plugin, whoever started it: it has waited for your answer or permission for 2
 minutes. And for any session at all: its transcript cannot be read, so nothing
 watches it.
+
+The sessions in Claude Code's temporary folder are left out, except those of a
+box: they are throwaway tests, of a plugin for example, that nobody will resume.
+That folder is claude-<uid>, in CLAUDE_CODE_TMPDIR when it is set, and otherwise
+in TMPDIR and in /tmp.
 
 With --json each session is an object with session_id, cwd and raw_status, as in
 `claude-sessions --json` (raw_status is null once it closed), title, as in the
@@ -62,7 +68,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION="1.4.0"  # no spaces: the release workflow reads this line
+VERSION="1.5.0"  # no spaces: the release workflow reads this line
 
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -70,6 +76,10 @@ STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")
 HANDOFFS = STATE_HOME / "claude-handoffs"
 BOXES = Path(os.path.realpath(STATE_HOME / "agent-box"))
 TOLD = STATE_HOME / "handoff-watch/told.json"
+# Claude Code's temporary folder. /tmp counts even with a TMPDIR: the session may come from a terminal without it.
+TMP = os.environ.get("CLAUDE_CODE_TMPDIR")
+TEMPS = [os.path.realpath(f"{base}/claude-{os.getuid()}")
+         for base in ([TMP] if TMP else [os.environ.get("TMPDIR") or "/tmp", "/tmp"])]
 
 GRACE = 2 * 60                # the plugin itself needs 10 to 20 s to go on
 SILENT_BUSY = 30 * 60         # a foreground command ends within 10 min
@@ -155,6 +165,17 @@ class Session:
         """The last handoff it wrote for the work it is doing."""
         mine = [h for h in self.handoffs if h.written >= self.alone_since]
         return max(mine, key=lambda h: h.written, default=None)
+
+    @property
+    def is_temporary(self) -> bool:
+        """It works in Claude Code's temporary folder, so nobody will resume it. In doubt, it does not."""
+        if self.box or not self.cwd:   # a box is real work, wherever its state lives
+            return False
+        try:
+            folder = Path(os.path.realpath(self.cwd))
+        except ValueError:             # not a path, such as one with a NUL
+            return False
+        return any(folder.is_relative_to(temp) for temp in TEMPS)
 
 
 @dataclass
@@ -516,7 +537,7 @@ def tell_new(problems: list[tuple[str, str, str]], state: dict, is_complete: boo
         fresh.replace(TOLD)
 
 
-def find_faults(now: float, awake: float) -> list[tuple[str, str, str]]:
+def find_faults(now: float, awake: float, everything: bool) -> list[tuple[str, str, str]]:
     """The (key, title, body) of each fault, those of the boxes last. It gives up after TIME_LIMIT."""
     def give_up(*_):
         raise TooSlow(f"it took more than {TIME_LIMIT} s")
@@ -527,7 +548,7 @@ def find_faults(now: float, awake: float) -> list[tuple[str, str, str]]:
     try:
         for s in sorted(collect(now), key=lambda s: s.box is not None):
             p = check(s, now, awake)
-            if p and p.is_fault:
+            if p and p.is_fault and (everything or not s.is_temporary):
                 how = "\n".join(f"{where[0].upper()}{where[1:]}:\n{what}" for where, what in p.how)
                 faults.append((p.key, title_of(s), f"The session {p.what}.\n{how}"))
     finally:
@@ -535,7 +556,7 @@ def find_faults(now: float, awake: float) -> list[tuple[str, str, str]]:
     return faults
 
 
-def watch(now: float) -> None:
+def watch(now: float, everything: bool = False) -> None:
     state = read_json(TOLD)
     state = state if isinstance(state, dict) else {}
     # It runs every minute: a longer gap means that the machine slept, and the sessions with it.
@@ -543,7 +564,7 @@ def watch(now: float) -> None:
         state["awake"] = now
     state["ran"] = now
     try:
-        problems = find_faults(now, state.get("awake", 0))
+        problems = find_faults(now, state.get("awake", 0), everything)
     except (Exception, TooSlow) as err:      # a watcher that breaks must not go quiet
         tell_new([(f"broken:{err!r}", "handoff-watch is broken",
                    f"Nobody watches the sessions that work alone: {err!r}\nRun: handoff-watch")], state, False)
@@ -559,14 +580,15 @@ def is_timer_on() -> bool:
         return False
 
 
-def listed(now: float) -> list[tuple[Session, Problem | None]]:
-    """The sessions to show, in order: the ones with a problem, then the ones that work alone and are fine."""
-    checked = [(s, check(s, now)) for s in collect(now)]
-    found = sorted(((s, p) for s, p in checked if p), key=lambda x: (not x[1].is_fault, -x[1].since))
-    return found + [(s, None) for s, p in checked if not p and s.live and s.alone]
+def listed(now: float, everything: bool) -> tuple[list[tuple[Session, Problem | None]], int]:
+    """The sessions to show (the ones with a problem, then the ones that work alone and are fine), and how many it left out."""
+    checked = [(s, p) for s in collect(now) if (p := check(s, now)) or (s.live and s.alone)]
+    kept = [(s, p) for s, p in checked if everything or not s.is_temporary]
+    found = sorted(((s, p) for s, p in kept if p), key=lambda x: (not x[1].is_fault, -x[1].since))
+    return found + [(s, None) for s, p in kept if not p], len(checked) - len(kept)
 
 
-def show_json(now: float) -> None:
+def show_json(now: float, everything: bool) -> None:
     """In ASCII, which is UTF-8 in any locale; what a box can write goes through shown, as in the text."""
     print(json.dumps([{
         "session_id": s.sid,
@@ -578,11 +600,11 @@ def show_json(now: float) -> None:
         "since": (p.since if p else s.since) or None,
         "reason": p.what if p else None,
         "how": [{"where": where, "what": what} for where, what in p.how] if p else [],
-    } for s, p in listed(now)], indent=2, allow_nan=False))
+    } for s, p in listed(now, everything)[0]], indent=2, allow_nan=False))
 
 
-def show(now: float) -> None:
-    sessions = listed(now)
+def show(now: float, everything: bool) -> None:
+    sessions, left_out = listed(now, everything)
     for s, p in sessions:
         if not p:
             print(f"● {title_of(s)}\n  works alone: {shown(s.status, 80)} ({ago(s.since, now)})\n")
@@ -593,6 +615,8 @@ def show(now: float) -> None:
         print()
     if not sessions:
         print("No session works alone, and none needs you.")
+    if left_out:
+        print(f"{left_out} more in Claude Code's temporary folder, left out: handoff-watch --all")
     if not is_timer_on():
         print("The timer is off, so nothing will notify you: systemctl --user enable --now handoff-watch.timer")
 
@@ -603,9 +627,10 @@ def main() -> None:
     form = ap.add_mutually_exclusive_group()
     form.add_argument("--notify", action="store_true", help="notify each new problem once (for the systemd timer)")
     form.add_argument("--json", action="store_true", help="print the list as JSON, and nothing else")
+    ap.add_argument("--all", action="store_true", help="also the sessions in Claude Code's temporary folder")
     ap.add_argument("--version", action="version", version=f"handoff-watch {VERSION}")
     args = ap.parse_args()
-    (watch if args.notify else show_json if args.json else show)(time.time())
+    (watch if args.notify else show_json if args.json else show)(time.time(), args.all)
 
 
 if __name__ == "__main__":

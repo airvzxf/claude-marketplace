@@ -107,7 +107,7 @@ jobs:
   tools:
     name: 'Tools · shellcheck and Python'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,6 +134,12 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: git and git-lfs, for the agent-box tests
+        # Both ship with the runner image.
+        run: |
+          git version
+          git lfs version
 
       - name: Unit tests (sessions script and command-line tools)
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v

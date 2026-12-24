@@ -183,6 +183,41 @@ class NotResumed(Case):
         self.live("shell", 31 * MIN)
         self.assertFault("left its next task ready, but did not go on")
 
+    def held(self, ago, reset=None):
+        """The line of the plugin when the next session waits for usage; `reset` in minutes from now."""
+        when = "only if you change account in the next 12 h: the reset is further away. "
+        if reset is not None:
+            stamp = datetime.fromtimestamp(self.now + reset * MIN, timezone.utc).isoformat(timespec="milliseconds")
+            when = f"when it resets, in 1 h 5 min ({stamp.replace('+00:00', 'Z')}), or when you change account. "
+        return self.said(ago * MIN, f"handoff: Handoff ready. The 5-hour limit is 86% used: the next session starts by itself {when}"
+                                    "Type anything to stay here, or /handoff resume --forced to go on now. /x/y.md")
+
+    def test_one_that_waits_for_usage_gets_until_after_the_reset(self):
+        self.handoff("yes", 800 * MIN)
+        self.live("idle", 799 * MIN)
+        start = [self.rule(900 * MIN), self.person(900 * MIN)]
+        late = "left its next task ready, but did not go on: The 5-hour limit is 86% used"
+        for name, line, is_late in (("to come", self.held(100, reset=60), False), ("just past", self.held(100, reset=-4), False),
+                                    ("past", self.held(100, reset=-6), True), ("too far", self.held(719), False),
+                                    ("too far, 12 h later", self.held(721), True), ("made up", self.held(799, reset=99999), True)):
+            with self.subTest(name):
+                self.transcript(*start, line)
+                self.assertFault(late) if is_late else self.assertQuiet()
+
+    def test_what_comes_after_a_wait_for_usage_ends_it(self):
+        self.handoff("yes", 60 * MIN)
+        self.live("idle", 59 * MIN)
+        for name, entry, why in (("given up", self.said(9 * MIN, "handoff: Handoff ready, waiting for you: a dialog is open. /x/y.md"),
+                                  "a dialog is open"), ("prompt", self.person(9 * MIN), "no reason was given")):
+            with self.subTest(name):
+                self.transcript(self.rule(90 * MIN), self.person(90 * MIN), self.held(50, reset=60), entry)
+                self.assertFault(f"did not go on: {why}")
+
+    def test_one_that_closed_while_it_waited_for_usage_is_told(self):
+        self.transcript(self.rule(90 * MIN), self.person(90 * MIN), self.held(50, reset=60))
+        self.handoff("yes", 60 * MIN)
+        self.assertFault("left its next task ready, but did not go on", "in a new terminal")
+
     def test_a_reason_of_an_earlier_turn_is_not_repeated(self):
         self.transcript(self.rule(20 * MIN), self.said(15 * MIN, "handoff: Handoff ready, waiting for you: old. /x/y.md"),
                         self.person(10 * MIN))
@@ -575,6 +610,11 @@ class Contract(unittest.TestCase):
         self.assertIn(rule, RULE)
         self.assertIn("Handoff ready, waiting for you: ${why.reason}. ${why.path}", register)
         self.assertIn("args: `resume ${path} unattended`", register)
+        quota = (ROOT / "plugins/handoff/hooks/quota.ts").read_text()
+        self.assertIn("`Handoff ready. The ${usedOf(quota)}: the next session starts by itself ` +", quota)
+        self.assertIn("`when it resets, ${resetOf(quota)}, or when you change account. `", quota)
+        self.assertIn("`in ${spell(resetsAt - at)} (${new Date(resetsAt).toISOString()})`", quota)
+        self.assertEqual(re.search(r"^HOLD_MOST = (\d+) \* 3600", script, re.M)[1], re.search(r"HOLD_MS = (\d+) \* 60", quota)[1])
 
     def test_with_agent_box(self):
         script = (ROOT / "plugins/agent-box/bin/agent-box").read_text()

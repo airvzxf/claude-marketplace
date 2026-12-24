@@ -6,12 +6,19 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pty
 import re
+import select
+import signal
+import struct
 import subprocess
 import tempfile
+import termios
+import time
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "plugins/sessions/bin/claude-sessions"
@@ -597,6 +604,213 @@ class Traps(unittest.TestCase):
             self.assertEqual([c for c in out if c != "\n" and unicodedata.category(c) in ("Cc", "Cf", "Cs")], [])
             self.assertNotIn("\nc", out)
         self.assertEqual(self.listed()["name"], clean)
+
+
+class Views(unittest.TestCase):
+    def test_in_order_with_a_rule_between_and_every_session_in_each(self):
+        self.addCleanup(setattr, cs.C, "on", cs.C.on)
+        cs.C.on = False
+        x, y = session(name="One", plugins={"a@m": "1"}), session(name="Two", plugins={"a@m": "2"})
+        data = {"generated": 103.0, "sessions": [x, y], "active_account": None, "newest_installed": None,
+                "update_available": False, "plugins": {"a@m": "2"}}
+        old, short, table = cs.draw_all(data, ["outdated", "short", "plugins"], 60).split("\n" + "─" * 60 + "\n")
+        self.assertEqual([[n in part for n in ("One", "Two")] for part in (old, short, table)],
+                         [[True, False], [True, True], [True, True]])
+        self.assertEqual(short, cs.draw(data, "short", 60))
+        self.assertEqual(cs.draw({**data, "sessions": [y]}, "outdated", 60),
+                         "No session has an outdated plugin or a restart pending.")
+
+    def test_only_known_names(self):
+        self.assertEqual(cs.view_list("short, list"), ["short", "list"])
+        for wrong in ("", "short,", "json"):
+            with self.assertRaises(cs.argparse.ArgumentTypeError):
+                cs.view_list(wrong)
+
+
+class Repaint(unittest.TestCase):
+    def test_only_the_lines_that_changed(self):
+        out, shown = cs.repaint("a\nb\nc", [], 10)
+        self.assertEqual(re.findall(r"\033\[(\d);1H\033\[2K(\w)", out), [("1", "a"), ("2", "b"), ("3", "c")])
+        self.assertEqual(cs.repaint("a\nb\nc", shown, 10), ("", shown))
+        self.assertEqual(cs.repaint("a\nX", shown, 10), ("\033[2;1H\033[2KX\033[3;1H\033[2K", ["a", "X"]))
+
+    def test_what_does_not_fit_is_counted(self):
+        for rows, lines in ((4, ["1", "2", "3", "4"]), (3, ["1", "2", "… 2 more lines"]), (1, ["… 4 more lines"])):
+            self.assertEqual(cs.repaint("1\n2\n3\n4", [], rows)[1], lines)
+
+
+class Notices(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def test_the_files_that_tell(self):
+        fd = cs.watch_files(self.dir, self.dir / "missing")
+        self.addCleanup(os.close, fd)
+        self.assertFalse(cs.news(fd))
+        f = self.dir / "1.json"
+        half = open(f, "w")
+        half.write("{")
+        half.flush()
+        self.assertFalse(cs.news(fd))              # still being written
+        half.close()
+        self.assertTrue(cs.news(fd))
+        (self.dir / "1.key").write_text("x")
+        (self.dir / "2.tmp").write_text("x")
+        self.assertFalse(cs.news(fd))
+        (self.dir / "2.tmp").replace(f)
+        self.assertTrue(cs.news(fd))
+        f.unlink()
+        self.assertTrue(cs.news(fd))
+
+    def test_a_full_queue_tells_too(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        os.write(w, struct.pack("iIII", -1, cs.IN_Q_OVERFLOW, 0, 0))
+        os.close(w)
+        self.assertTrue(cs.news(r))
+
+    def test_no_folder_or_no_inotify(self):
+        self.assertIsNone(cs.watch_files(self.dir / "missing"))
+        with mock.patch("ctypes.CDLL", return_value=None):    # as where the C library has no inotify
+            self.assertIsNone(cs.watch_files(self.dir))
+
+
+class AutoRefresh(unittest.TestCase):
+    """The program in a terminal of its own, with two sessions that are sleeping processes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.sessions = self.home / ".claude/sessions"
+        self.sessions.mkdir(parents=True)
+        self.pids = []
+        for name in ("One", "Two"):
+            p = subprocess.Popen(["sleep", "60"])
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            self.pids.append(p.pid)
+            self.write(p.pid, name, "idle")
+
+    def write(self, pid, name, status, in_place=False, ago=7200):
+        f = self.sessions / f"{pid}.json"
+        new = f if in_place else f.with_suffix(".tmp")
+        new.write_text(json.dumps({"pid": pid, "sessionId": name, "cwd": "/x/api", "name": name, "nameSource": "user",
+                                   "status": status, "statusUpdatedAt": (time.time() - ago) * 1000}))
+        new.replace(f)
+
+    def start(self, *args, setup="", rows=20, cols=80):
+        """setup: what to change in the script, as `cs`, before it runs."""
+        self.tty, side = pty.openpty()
+        self.addCleanup(os.close, self.tty)
+        self.addCleanup(os.close, side)
+        self.side, self.raw = side, b""
+        termios.tcsetwinsize(side, (rows, cols))
+        self.modes = termios.tcgetattr(side)
+        code = ("import importlib.machinery, importlib.util, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('cs', sys.argv[1])\n"
+                "cs = importlib.util.module_from_spec(importlib.util.spec_from_loader('cs', loader))\n"
+                f"loader.exec_module(cs)\n{setup}\nsys.argv[:2] = ['claude-sessions']\ncs.main()\n")
+        self.proc = subprocess.Popen(["python3", "-B", "-c", code, str(SCRIPT), "--offline", "--color", "never", *args],
+                                     stdin=side, stdout=side, stderr=side, start_new_session=True,
+                                     env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+        self.addCleanup(self.proc.wait)
+        self.addCleanup(self.proc.kill)
+
+    def read(self, wait):
+        if select.select([self.tty], [], [], wait)[0]:
+            self.raw += os.read(self.tty, 1 << 16)
+
+    def screen(self):
+        lines = {}
+        for clear, n, line in re.findall(r"(\033\[2J)|\033\[(\d+);1H\033\[2K([^\033]*)", self.raw.decode(errors="replace")):
+            if clear:
+                lines = {}
+            else:
+                lines[int(n)] = line
+        return "\n".join(lines.get(n, "") for n in range(1, max(lines, default=0) + 1))
+
+    def until(self, pattern, limit=10):
+        end = time.monotonic() + limit
+        while not re.search(pattern, self.screen()):
+            if time.monotonic() > end:
+                self.fail(f"no {pattern!r} in:\n{self.screen()}\n{self.raw[-500:]!r}")
+            self.read(0.1)
+
+    def test_a_change_shows_with_no_sweep(self):
+        self.start("-a", "--views", "short,list", setup="cs.SWEEP = 1000")
+        self.until("○ api · One .*2h\n(.*\n)*─{80}\n(.*\n)*.*One idle")
+        for status, dot, in_place in (("busy", "●", False), ("waiting", "◆", True)):
+            self.write(self.pids[0], "One", status, in_place)
+            self.until(f"{dot} api · One .*2h\n(.*\n)*─{{80}}\n(.*\n)*.*One {status}")
+        (self.sessions / f"{self.pids[0]}.json").unlink()
+        self.until("· 1 open ·")
+        self.assertNotIn("One", self.screen())
+
+    def test_the_ages_move_on_with_nothing_read(self):
+        self.write(self.pids[0], "One", "idle", ago=10)
+        self.start("-a", "-s", setup="cs.SWEEP = 1000")
+        self.until("One +1\\ds")
+        first = int(re.search(r"One +(\d+)s", self.screen())[1])
+        self.until(f"One +({first + 2}|{first + 3})s")
+
+    def test_what_no_notice_tells_comes_with_the_sweep(self):
+        folder = self.home / ".claude/projects/-x-api"
+        folder.mkdir(parents=True)
+        transcript = folder / "One.jsonl"
+        for setup in ("cs.SWEEP = 0.3", "import ctypes; ctypes.CDLL = lambda *a, **k: None"):    # the second, without inotify
+            transcript.write_text("")
+            self.start("-a", setup=setup)
+            self.until("One idle")
+            for model in ("5-6", "5-7"):       # the second, in a file read before
+                with open(transcript, "a") as f:
+                    f.write('{"type":"api-request","params":{"model":"claude-opus-%s"}}\n' % model)
+                self.until("Opus " + model.replace("-", "[.]"))
+
+    def test_another_size_draws_it_again(self):
+        self.start("-a", "-s", rows=2, setup="cs.SWEEP = 1000")
+        self.until("^Claude sessions .*\n… 2 more lines$")
+        termios.tcsetwinsize(self.side, (10, 60))
+        self.until("One .*\n.*Two|Two .*\n.*One")
+        self.assertEqual({len(line) for line in self.screen().splitlines()[1:]}, {59})
+
+    def test_it_leaves_the_terminal_as_it_was(self):
+        for sig, code in ((signal.SIGINT, 0), (signal.SIGTERM, 143), (signal.SIGQUIT, 131)):
+            self.start("-a")
+            self.until("One idle")
+            self.assertFalse(termios.tcgetattr(self.side)[3] & termios.ECHO)
+            self.proc.send_signal(sig)
+            self.assertEqual(self.proc.wait(10), code)
+            self.read(1)
+            self.assertEqual(termios.tcgetattr(self.side), self.modes)
+            self.assertTrue(self.raw.endswith(b"\033[?7h\033[?25h\033[?1049l"), self.raw[-300:])
+
+    def test_what_it_does_not_go_with(self):
+        def run(*args):
+            r = subprocess.run(["python3", "-B", str(SCRIPT), "--offline", *args], capture_output=True, text=True, timeout=15,
+                               env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+            return r.returncode, r.stderr.splitlines()[-1:]
+
+        self.assertEqual(run("-a"), (1, ["claude-sessions: --auto-refresh needs a terminal"]))
+        for args in (["-a", "--json"], ["-a", "--watch", "2"], ["-a", "--watch", "0"], ["--views", "list", "-s"], ["--views", "list", "--json"], ["--views", "x"]):
+            self.assertEqual(run(*args)[0], 2, args)
+        self.assertEqual(run("--views", "list,outdated"), (0, []))
+
+
+class Release(unittest.TestCase):
+    def test_a_process_that_stays_open_asks_once_a_minute(self):
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.getsignal(signal.SIGCHLD))
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(cs, CACHE_DIR=Path(d), release_asked=float("-inf")), \
+                mock.patch("os.fork", return_value=1) as fork, mock.patch("time.monotonic") as clock:
+            for now, asked in ((5, 1), (6, 1), (64, 1), (66, 2)):
+                clock.return_value = now
+                cs.released_version(False)
+                self.assertEqual(fork.call_count, asked, now)
+            clock.return_value = 500
+            cs.released_version(True)
+            self.assertEqual(fork.call_count, 2)
 
 
 class Version(unittest.TestCase):

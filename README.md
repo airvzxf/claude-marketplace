@@ -96,11 +96,17 @@ The project folder is the top of the git repository the session is in (the main 
 
 The plugin versions come from the mark that Claude Code leaves in the folder of each version a session loads. A `-` is a plugin without that mark: the session did not load it, it comes from a marketplace in a local folder, or the session runs in an [`agent-box`](#agent-box).
 
-The output shows only to you: it costs the model no context. The work is done by `bin/claude-sessions` (Python 3, standard library only), which reads `~/.claude/sessions/`, `~/.claude/plugins/`, the transcripts and the processes; nothing leaves the machine but the release check, at most every 6 hours, in the background. To use it in a terminal too, link it into your `PATH` from a clone of this repository (`--json` and `--watch N` are there as well):
+The output shows only to you: it costs the model no context. The work is done by `bin/claude-sessions` (Python 3, standard library only), which reads `~/.claude/sessions/`, `~/.claude/plugins/`, the transcripts and the processes; nothing leaves the machine but the release check, at most every 6 hours, in the background. To use it in a terminal too, link it into your `PATH` from a clone of this repository:
 
 ```
 ln -s "$PWD/plugins/sessions/bin/claude-sessions" ~/.local/bin/claude-sessions
 ```
+
+There it has three more forms, which `/sessions` does not take:
+
+- `claude-sessions -a` (`--auto-refresh`) stays open and redraws when something changes, until Ctrl-C. Linux tells it when Claude Code writes the state of a session (inotify), so a new status, a name you give or a session that opens or closes shows at once. The rest shows within 5 seconds, when it looks on its own: running commands, background tasks and agents, the model, a title Claude Code writes, a pull request, the plugins a session loaded. It goes with the options above, except `--json`.
+- `claude-sessions --views list,short,outdated` shows several views, one below the other, from one look at the sessions: `list` (the normal one), `long`, `short`, `plugins` and `outdated`. With `-a` it is a panel to leave open: `claude-sessions -a --views list,short,outdated`. With `-a`, what does not fit the height of the terminal is cut, and the last line says how much.
+- `claude-sessions --json` prints the data for scripts, and `--watch N` redraws every N seconds.
 
 ```
 /plugin install sessions --marketplace airvzxf/claude-marketplace

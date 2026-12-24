@@ -75,22 +75,39 @@ CI checks it with Claude Code 2.1.353; a version that lacks the `session.state` 
 
 ## sessions
 
-`/sessions` lists every Claude Code session open on this machine, the one you type in marked with `▶`: whether it waits for you, works, has only background work left (a blue `●`, listed right under the busy ones) or idles, the folder of its project and its name (then the status in words, in the dot's color), the account it runs under, the model and effort, the version (and whether it needs a restart to reach the newest one installed), running shells, background tasks and agents, an open pull request and the path. A header counts them and says when a newer Claude Code is released.
+`/sessions` lists every Claude Code session open on this machine, the one you type in marked with `▶`: whether it waits for you, works, has only background work left (a blue `●`, listed right under the busy ones) or idles, the folder of its project and its name (then the status in words, in the dot's color), the account its conversation started on, the model and effort, the version, running shells, background tasks and agents, an open pull request and the path. Signs after the dot tell [what is pending](#what-is-pending-in-a-session). A header counts all of it and says when a newer Claude Code is released.
 
 ```
 Claude sessions · 3 open · 1 waiting · 1 busy · 1 idle · account work · v2.1.332
-  ◆ api · Fix the retry loop waiting (input needed)                          41210 9b1c02aa   2m
-    ~/projects/api · Opus 5.5 high · work · 2.1.332 · bg 1
+  ⟳v 1 version restart · ⟳p 1 plugin restart · ⚠ 1 started on another account
+
+  ◆ ⟳v ⟳p api · Fix the retry loop waiting (input needed)                    41210 9b1c02aa   2m
+    ~/projects/api · Opus 5.5 high · work · ⟳ 2.1.331 · ⟳ 1 plugin · bg 1
 ▶ ● docs · Install guide busy                                               51877 d4e5f6a7   5s
-    ~/projects/docs · Sonnet 5.5 medium · personal · 2.1.332 · running cmd
+    ~/projects/docs · Sonnet 5.5 medium · work · 2.1.332 · running cmd
+  ○ ⚠ web · Dark theme idle                                                 50312 0a7be3c1   1h
+    ~/projects/web · Opus 5.5 high · ⚠ personal · 2.1.332
 ```
 
-- `/sessions -s`: one line per session (status, project folder, name, age). A `⟳` after the dot (`● ⟳ api · Fix the retry loop`) marks a session to restart: one that runs an older Claude Code, or one that `-o` lists. It is yellow when the session runs something old, dim violet when all that is left is to drop the previous version of a plugin you reloaded; without color both look the same, and `-o` tells them apart. The header counts these rows; in the other forms it counts only the sessions with an older Claude Code.
+- `/sessions -s`: one line per session: the status, the signs of what is pending, the project folder, the name and the age.
 - `/sessions -l`: a third line with the session's summary, or the last prompt (`»`).
-- `/sessions -p`: a table of the version of each plugin (columns) that each session loaded (rows), to see which ones need a restart after an update. The first row under the header has the installed version of each plugin; a session that runs another one shows it in yellow (`⟳` without color); the rest are dim. A `*` (`0.3.0 *`) means that you ran `/reload-plugins` there after an update: the session already runs the new code, but it holds the previous version until you restart it. That cell is dim violet, or yellow when another version was installed since (`0.3.0 * ⟳` without color). A project with an older install of its own stays yellow until you update that one. Columns that do not fit the terminal go in a second table below.
-- `/sessions -o`: the same table with only what is pending: the sessions with an outdated plugin or a `*`, and the columns of those plugins, in the same colors. A session with a `*` stays listed until you restart it.
+- `/sessions -p`: a table of the versions each session runs (rows): Claude Code in the first column, then each plugin. The first row under the header has the installed versions. What waits for a restart has the color of its sign; the rest are dim. A `*` (`0.3.0 *`) is a plugin that you reloaded and that still holds its previous version. Without color, a `⟳` follows each version that is not the installed one. A project with an older install of its own stays marked until you update that one. Columns that do not fit the terminal go in a second table below.
+- `/sessions -o`: the same table with only the sessions and the columns where a restart is pending.
 - `/sessions --project`: only the sessions in this folder or below.
 - `/sessions --offline`: never ask the release server; the header says `offline`.
+
+### What is pending in a session
+
+A session can have several of these at once. Each has its own sign, with the same color in every form, and they always come in this order:
+
+| Sign | Means | Goes away with |
+| --- | --- | --- |
+| `⟳` yellow, `⟳v` without color | **Version restart**: the session runs an older Claude Code than the installed one. | `/restart` |
+| `⟳` bright violet, `⟳p` without color | **Plugin restart**: the session runs another version of a plugin than the installed one. | `/restart`. After `/reload-plugins` it runs the new one, and the sign turns dim. |
+| `⟳` dim violet, `⟳p*` without color | **Plugin restart**, not urgent: the session already runs the new version, but it holds the previous one too. | `/restart` |
+| `⚠` red | **Another account**: the conversation started on an account other than the one logged in now. | `/clear`, or a login with that account. Neither a new response nor `/restart` changes it. |
+
+`/sessions` draws no color, so there you see the letters and the `*`.
 
 The project folder is the top of the git repository the session is in (the main one, for a linked worktree), or the session's own folder outside a repository; a repository that holds your whole home folder does not count. The name is the one you gave with `/rename`, else the title Claude Code wrote. Claude Code also derives an alias from the folder (`api-3f`), and `/rename` replaces it; the list shows it only for a session with neither a name nor a title.
 

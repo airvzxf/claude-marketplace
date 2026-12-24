@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import type { Quota } from './quota'
 import { continueAlone, decide, type Facts, offGoal } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
@@ -73,4 +74,13 @@ test('an error, live background work, late edits and a draft stop', () => {
 test('loops stop: too many sessions alone, or the same next step twice', () => {
   expect(reason(facts({ rotations: 10 }))).toBe('10 session(s) in a row without you')
   expect(reason(facts({ previousStep: 'Task 3: add slugify.' }))).toContain('same as in the previous handoff')
+})
+
+test('with no usage left it holds, after every other reason to stop', () => {
+  const quota: Quota = { window: { kind: 'five_hour', percent: 86.4, resetsAt: 900 }, level: 2, closeAt: 85, pace: 1, sessions: 5, at: 300 }
+  expect(decide(facts({ quota }))).toEqual({ action: 'hold', path: '/h/1-aaaaaaaa.md', quota })
+  expect(decide(facts({ quota: { ...quota, level: 1 } })).action).toBe('rotate')
+  expect(reason(facts({ quota, draft: 'wait' }))).toBe('there is text in the prompt box')
+  expect(reason(facts({ quota }, text('no (Q1)')))).toBe('Q1')
+  expect(reason(facts({ quota: { ...quota, window: { kind: 'five_hour', percent: 86.4 } } }))).toBe('the 5-hour limit is 86% used')
 })

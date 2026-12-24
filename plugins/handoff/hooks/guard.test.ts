@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, section, titleOf } from './guard'
+import { DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, levelOf, modelNote, personNote, projectSlug, resumeWords, section, titleOf } from './guard'
 
 test('the folder of a working directory replaces every character but letters and digits', async () => {
   expect(projectSlug('/home/me/my_proj.v2')).toBe('-home-me-my-proj-v2')
@@ -21,6 +21,20 @@ test('the rule of the boxes is in the skill only when they are on', async () => 
   expect(on).toContain('the id of its session.\n\n## Mode 2')
   expect(on).toContain('does not ask it.\n   Say there too who writes the next step, a box or this session')
   expect(on).not.toContain('@HANDOFF')
+})
+
+test('the rule of the usage takes no room when there is none', async () => {
+  const text = '## Mode 1\n\n@HANDOFF_QUOTA@When the first argument'
+  expect(fillSkill(text, '/x', true)).toBe('## Mode 1\n\nWhen the first argument')
+  expect(fillSkill(text, '/x', true, false, 'Usage: $& left.\n\n')).toBe('## Mode 1\n\nUsage: $& left.\n\nWhen the first argument')
+})
+
+test('the words after `resume` come from the line of the arguments alone', async () => {
+  expect(resumeWords('d=1\n\nArguments: `resume /h/a b.md --forced`\n\n## Language\nresume --other')).toEqual(['/h/a', 'b.md', '--forced'])
+  expect(resumeWords('Arguments: `resume`\n`x --forced`')).toEqual([])
+  expect(resumeWords('Arguments: `resume --forced\nmore`')).toEqual(['--forced'])
+  expect(resumeWords('Arguments: `resumed --forced`')).toEqual([])
+  expect(resumeWords('Arguments: ``')).toEqual([])
 })
 
 test('handoffs live under XDG_STATE_HOME, else ~/.local/state', async () => {

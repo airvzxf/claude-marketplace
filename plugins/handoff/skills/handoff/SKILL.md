@@ -1,7 +1,7 @@
 ---
 name: handoff
-description: Write a session handoff so the work can continue after /clear or in a new session, or resume from one. Use at every task boundary whatever the context size (a task, with its commit/push/PR/CI/merge/release chain, is finished and the next step is another task or asking the user what to do next), when the user types /handoff, says the context is large, says they will switch session or account, or when a [context-guard] note asks for it. Use `/handoff resume` (or when the user asks to continue previous work and a handoff exists) to pick the work up again.
-argument-hint: "[resume [file] | note for the next session]"
+description: Write a session handoff so the work can continue after /clear or in a new session, or resume from one. Use at every task boundary whatever the context size (a task, with its commit/push/PR/CI/merge/release chain, is finished and the next step is another task or asking the user what to do next), when the user types /handoff, says the context is large, says they will switch session or account, or when a [context-guard] or [quota-guard] note asks for it. Use `/handoff resume` (or when the user asks to continue previous work and a handoff exists) to pick the work up again.
+argument-hint: "[resume [file] [--forced] | note for the next session]"
 ---
 
 # Session handoff
@@ -53,19 +53,23 @@ questions". Do not wait for the [context-guard] warning.
 
 A task includes its follow-up chain (commit, push, PR, CI, merge, `git pull`,
 tag/release and its CI): never hand off between its links. Only the hard
-limit may cut a chain, at a clean link (CI finished, not running).
+limit may cut a chain, at a clean link (CI finished, not running), or a
+[quota-guard] note that says to close. For that one, a CI run still going is a
+clean link too: do not wait for it. The handoff names the run, and checking it
+is the start of the next step.
 
 Write it even when nothing is pending: the next session starts from its
 summary, so the user can begin something new with the context of this one.
 
-## Mode 1: `resume [file] [unattended]`
+## Mode 1: `resume [file] [unattended] [--forced]`
 
-When the first argument is `resume`, or the user asks to continue previous
+@HANDOFF_QUOTA@When the first argument is `resume`, or the user asks to continue previous
 work:
 
 1. Pick the handoff:
-   - the file given after `resume`, or the one a SessionStart note says the
-     previous session in this terminal left;
+   - the file given after `resume` (`unattended` and `--forced` are never the
+     file), or the one a SessionStart note says the previous session in this
+     terminal left;
    - otherwise, if `ls "$d"/*.md` lists exactly one file, that one;
    - otherwise list them (file, `# ` title, age) and ask the user which one.
      If there is none, say so and stop.
@@ -270,7 +274,9 @@ Rules for the content:
   not given, or something of this session is still running or failing.
   These are not reasons for `no`: "one task per session" or "only task 1 now"
   (the next session is the next task's turn), an open question that blocks
-  only a later task, or not having asked "shall I start task 2?".
+  only a later task, not having asked "shall I start task 2?", a usage limit
+  (the plugin waits by itself for the reset or for another account), or a CI
+  run that a [quota-guard] note told you not to wait for.
 - Write what remains as concrete tasks, not "continue the work".
 - Every question for the user goes under "Open questions", never only
   in "Status" or "Next step"; those only point to it

@@ -1,22 +1,31 @@
-import type { On } from 'claude-code'
+import type { On, SessionRateLimit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import { FORCED_RULE } from './quota'
 import { resume } from './register'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
 
 function world (
-  on: On, context: { tokens?: number }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
+  on: On, context: { tokens?: number; rateLimits?: SessionRateLimit[] }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
   env: Record<string, string> = {}, ages: Record<string, number> = {}, reads: string[] = []
 ) {
   mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state', ...env })
   // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
   on('session.root', () => ({ value: root }))
-  on('fs.stat', (_, e) => ({
-    value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: e.path === '/link/app', realPath: e.path === '/link/app' ? '/work/app' : e.path }
-  }))
+  const versions: string[] = [] // a file is as new as its text
+  on('fs.stat', (_, e) => {
+    const text = files?.[e.path]
+    if (text !== undefined && !versions.includes(text)) versions.push(text)
+    const mtimeMs = text === undefined ? 0 : versions.indexOf(text) + 1
+    return { value: { kind: 'dir', size: 0, mtimeMs, isLink: e.path === '/link/app', realPath: e.path === '/link/app' ? '/work/app' : e.path } }
+  })
+  on('fs.exists', (_, e) => ({ value: files !== undefined && e.path in files }))
   if (isFrozen) on('clock.now', () => ({ value: NOW })) // else the test brings its own clock
-  on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 1_000_000, ...context }, rateLimits: [] } }))
+  on('session.usage', () => {
+    const { rateLimits = [], ...size } = context
+    return { value: { startedAt: NOW, context: { window: 1_000_000, ...size }, rateLimits } }
+  })
   on('ui.log', (_, e) => {
     logs.push(e.text)
     return { value: undefined }
@@ -224,11 +233,12 @@ const PATH = `${FOLDER}/20261205-114800-aaaaaaaa.md`
 const HANDOFF = '# Ship it\n\n- Date: today\n- Continue alone: yes\n\n## Next step\nTask 2.\n'
 
 /** The session `aaaaaaaa` ends a turn that wrote its handoff; `run` answers the resume command. */
-function idleWorld (on: On, over: { handoff?: string; draft?: string } = {}) {
+function idleWorld (on: On, over: { handoff?: string; draft?: string; files?: Record<string, string>; rateLimits?: SessionRateLimit[] } = {}) {
   const calls: string[] = []
   const clock = mock.clock(on, { now: NOW - 60_000 }) // the turn starts a minute before the handoff
-  const files = { [PATH]: over.handoff ?? HANDOFF }
-  const logs = world(on, {}, [], '/work/app', files, false)
+  const files: Record<string, string> = { [PATH]: over.handoff ?? HANDOFF, ...over.files }
+  const context = { rateLimits: over.rateLimits }
+  const logs = world(on, context, [], '/work/app', files, false)
   on('session.id', () => ({ value: 'aaaaaaaa-0000' }))
   on('prompt.read', () => ({ value: { text: over.draft ?? '', cursor: 0 } }))
   on('ui.toast', () => ({ value: undefined }))
@@ -244,7 +254,7 @@ function idleWorld (on: On, over: { handoff?: string; draft?: string } = {}) {
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  return { calls, logs, clock, files }
+  return { calls, logs, clock, files, context }
 }
 /** A turn of the main loop that ends, and the session going idle. */
 async function turn ($: any, reason = 'answer') {
@@ -404,4 +414,394 @@ test('off by default: a handoff changes nothing, and the rule says to run /clear
   expect(w.logs).toEqual([])
   const [text] = (await $.classic.SessionStart({ source: 'compact', cwd: '/work/app' } as never)).additionalContext ?? []
   expect(text).toContain('Then tell the user to run /clear')
+})
+
+const MIN = 60_000
+const LOGIN = '/home/me/.claude.json'
+const login = (id: string) => JSON.stringify({ oauthAccount: { accountUuid: id, emailAddress: 'ana@example.com' } })
+const inMinutes = (minutes: number) => new Date(NOW + minutes * MIN).toISOString()
+/** The 5-hour limit as a response reports it; it resets in 125 minutes. */
+const used = (percentUsed: number, resetsAt = inMinutes(125)) => [{ kind: 'five_hour', percentUsed, resetsAt }]
+const weekly = (percentUsed: number) => [{ kind: 'seven_day', percentUsed, resetsAt: inMinutes(3 * 24 * 60) }]
+
+/** Puts the record of a session on disk, and its process unless it is dead. */
+function open (files: Record<string, string>, pid: number, over: Record<string, unknown> = {}, isAlive = true) {
+  files[`/home/me/.claude/sessions/${pid}.json`] = JSON.stringify({ pid, sessionId: `p${pid}`, status: 'busy', updatedAt: NOW, procStart: '77', ...over })
+  if (isAlive) files[`/proc/${pid}/stat`] = `${pid} (a (b) c) S ${'0 '.repeat(18)}77 0`
+}
+
+/** A session alone on its machine, signed in as `a-1`; `context.rateLimits` is what its last response reported. */
+function usageWorld (on: On, percent: number, env: Record<string, string> = {}) {
+  const context = { rateLimits: used(percent) }
+  const files: Record<string, string> = { [LOGIN]: login('a-1'), '/proc/self': '' }
+  const reads: string[] = []
+  const clock = mock.clock(on, { now: NOW })
+  const logs = world(on, context, [], '/work/app', files, false, env, {}, reads)
+  let id = 's1'
+  on('session.id', () => ({ value: id }))
+  return { context, files, reads, clock, logs, enter: (session: string) => { id = session } }
+}
+const notesOf = async (result: Promise<{ additionalContext?: string[] }>) => (await result).additionalContext ?? []
+/** The notes after a tool call, and at a prompt, of a session. */
+const call = ($: any, session_id = 's1', over = {}) => notesOf($.classic.PostToolUse(
+  { tool_name: 'Read', tool_input: {}, tool_response: '', tool_use_id: 't', session_id, ...over }))
+const ask = ($: any, session_id = 's1') => notesOf($.classic.UserPromptSubmit({ prompt: 'go', session_id }))
+const stop = ($: any, session_id = 's1') => $.classic.Stop({ stop_hook_active: false, session_id })
+
+test('usage: each level is told once per session and window, to the model, and level 2 to the person', async ($, on) => {
+  const w = usageWorld(on, 89)
+  expect(await call($)).toEqual([])
+  w.context.rateLimits = used(90)
+  expect((await call($))[0]).toContain('[quota-guard] The 5-hour limit is 90% used and grows ~0.3 points a minute, with 1 session open here.')
+  expect([...await call($), ...await ask($)]).toEqual([])
+  await stop($)
+  expect(w.logs).toEqual([])
+  await w.clock.advance(21 * MIN)
+  w.context.rateLimits = used(95)
+  const [note, ...rest] = await call($)
+  expect(note).toContain('[quota-guard] The 5-hour limit is 95% used, past the 95% where this session has to close')
+  expect(note).toContain('run the handoff skill without asking')
+  expect(rest).toEqual([])
+  await stop($)
+  await stop($)
+  expect(await call($)).toEqual([])
+  expect(w.logs).toEqual(['The 5-hour limit is 95% used: this session closes with a handoff. It resets in 1 h 44 min. To go on here anyway, say so in your next prompt.'])
+  expect((await ask($, 's2'))[0]).toContain('95% used')
+  w.context.rateLimits = used(96, inMinutes(425))
+  expect((await call($))[0]).toContain('96% used')
+  await stop($)
+  expect(w.logs.length).toBe(2)
+})
+
+test('usage: the two guards are independent, and their notes may come together', async ($, on) => {
+  const w = usageWorld(on, 95)
+  Object.assign(w.context, { tokens: 151_000 })
+  const notes = await call($)
+  expect(notes.map(note => note.split(' ')[0])).toEqual(['[context-guard]', '[quota-guard]'])
+})
+
+test('usage: in a box the session commits and reports, instead of a handoff', async ($, on) => {
+  const w = usageWorld(on, 95, { AGENT_BOX: 'srt-1' })
+  expect((await call($))[0]).toContain('commit what is done on the branch, and end with a report of what is left.')
+  await stop($)
+  expect(w.logs[0]).toContain('this session closes with a report.')
+})
+
+test('usage: a subagent gets no note, and nothing is read for it', async ($, on) => {
+  const w = usageWorld(on, 99)
+  expect(await call($, 's1', { agent_id: 'a1' })).toEqual([])
+  expect(w.reads).toEqual([])
+})
+
+test('usage: with no rate limits nothing is read, and nothing changes', async ($, on) => {
+  const w = usageWorld(on, 0)
+  w.context.rateLimits = []
+  expect([...await call($), ...await ask($)]).toEqual([])
+  await stop($)
+  expect((await $.skill.prompt(resuming(''))).text).toBe(`d='${FOLDER}'\nArguments: \`resume\`\nPick it.`)
+  expect(w.reads).toEqual([])
+  expect(w.logs).toEqual([])
+})
+
+test('usage: `sessionPoints` 0 turns the guard off', { options: { sessionPoints: 0 } }, async ($, on) => {
+  const w = usageWorld(on, 99)
+  expect([...await call($), ...await ask($)]).toEqual([])
+  await stop($)
+  expect((await $.skill.prompt(resuming(' --forced'))).text).toContain('\nPick it.')
+  expect(w.logs).toEqual([])
+  expect(w.reads).toEqual([])
+})
+
+test('usage: a plan where closing costs more closes sooner', { options: { sessionPoints: 20 } }, async ($, on) => {
+  usageWorld(on, 80)
+  expect((await call($))[0]).toContain('80% used, past the 79% where')
+})
+
+test('usage: after a change of login the figures are of the account before, until a response of the new one', async ($, on) => {
+  const w = usageWorld(on, 95)
+  await call($)
+  w.files[LOGIN] = login('b-2')
+  expect(await ask($, 's2')).toEqual([])
+  expect(await call($, 's2')).toEqual([])
+  w.context.rateLimits = used(97) // a response of the first one that was still on its way
+  expect(await call($, 's2')).toEqual([])
+  w.context.rateLimits = used(96, inMinutes(200))
+  expect((await call($, 's2'))[0]).toContain('96% used')
+  w.files[LOGIN] = login('a-1')
+  expect((await ask($, 's2'))[0]).toContain('97% used')
+})
+
+test('usage: a login record that is half written, or has no account, changes nothing', async ($, on) => {
+  const w = usageWorld(on, 95)
+  await call($)
+  for (const [n, record] of ['{"oauthAccount":{"accou', '{}', '{"oauthAccount":{}}', 'null'].entries()) {
+    w.files[LOGIN] = record
+    expect((await ask($, `half-${n}`))[0]).toContain('95% used')
+  }
+  w.files[LOGIN] = login('b-2')
+  expect(await ask($, 's2')).toEqual([])
+})
+
+test('usage: what was read before the login record could be is of the account it names', async ($, on) => {
+  const w = usageWorld(on, 95)
+  w.files[LOGIN] = '{"oauth'
+  expect((await call($))[0]).toContain('95% used')
+  w.files[LOGIN] = login('a-1')
+  expect((await ask($, 's2'))[0]).toContain('95% used')
+})
+
+test('usage: the login is read when the figures change or something starts, and parsed when the file changes', async ($, on) => {
+  const w = usageWorld(on, 40)
+  const parses = () => w.reads.filter(path => path === LOGIN).length
+  await call($)
+  w.files[LOGIN] = `${login('a-1')} `
+  await call($)
+  expect(parses()).toBe(1)
+  await ask($)
+  await ask($)
+  expect(parses()).toBe(2)
+  w.files[LOGIN] = `${login('a-1')}  `
+  w.context.rateLimits = used(41)
+  await call($)
+  expect(parses()).toBe(3)
+})
+
+test('usage: the moved config folder has the login and the sessions', async ($, on) => {
+  const w = usageWorld(on, 40, { CLAUDE_CONFIG_DIR: '/moved' })
+  w.files['/moved/.claude.json'] = login('a-1')
+  w.files['/moved/sessions/7.json'] = '{}'
+  await call($)
+  expect(w.reads).toEqual(['/moved/.claude.json', '/moved/sessions/7.json', '/proc/7/stat'])
+})
+
+test('usage: the open sessions are counted, without the dead and the idle ones, and no other file is read', async ($, on) => {
+  const w = usageWorld(on, 86)
+  const here = { pidDomain: 'here' }
+  open(w.files, 10, { sessionId: 's1', status: 'idle', updatedAt: 0, ...here })
+  open(w.files, 11, here)
+  open(w.files, 12, {}, false)
+  open(w.files, 13, { status: 'idle', updatedAt: NOW - 6 * MIN })
+  open(w.files, 14, { status: 'idle', updatedAt: NOW - 4 * MIN })
+  open(w.files, 15, { procStart: '78' }) // another process has its pid now
+  open(w.files, 16, { updatedAt: NOW - 59 * MIN, pidDomain: 'container' }, false)
+  open(w.files, 17, { updatedAt: NOW - 61 * MIN, pidDomain: 'container' })
+  w.files['/home/me/.claude/sessions/18.json'] = '{"status":'
+  w.files['/home/me/.claude/sessions/11.key'] = 'secret'
+  expect((await call($))[0]).toContain('(4 sessions open here)') // 10, 11, 14 and 16
+  expect(w.reads.filter(path => path.endsWith('.key'))).toEqual([])
+})
+
+test('usage: where there is no /proc, a session counts for an hour', async ($, on) => {
+  const w = usageWorld(on, 90)
+  delete w.files['/proc/self']
+  open(w.files, 11, { updatedAt: NOW - 59 * MIN }, false)
+  open(w.files, 12, { updatedAt: NOW - 61 * MIN })
+  open(w.files, 13)
+  expect((await call($))[0]).toContain('with 2 sessions open here')
+})
+
+test('usage: the sessions are counted again after a minute, not before', async ($, on) => {
+  const w = usageWorld(on, 90)
+  await call($)
+  for (const pid of [11, 12, 13]) open(w.files, pid)
+  await w.clock.advance(59_000)
+  expect(await call($)).toEqual([])
+  await w.clock.advance(1000)
+  expect((await call($))[0]).toContain('(3 sessions open here)')
+})
+
+test('usage: the pace is measured up to the last response, not to the time of a prompt', async ($, on) => {
+  const w = usageWorld(on, 70)
+  await call($)
+  await w.clock.advance(10 * MIN)
+  w.context.rateLimits = used(82)
+  expect((await call($))[0]).toContain('82% used and grows ~1.2 points a minute')
+  await w.clock.advance(60 * MIN)
+  expect((await ask($, 's2'))[0]).toContain('grows ~1.2 points a minute')
+  // A response that nothing followed is first seen now, and says nothing of the time since.
+  w.context.rateLimits = used(83)
+  expect((await ask($, 's3'))[0]).toContain('grows ~1.3 points a minute')
+})
+
+test('usage: level 2 stays for the session, even when the others close', async ($, on) => {
+  const w = usageWorld(on, 86)
+  for (const pid of [11, 12, 13, 14, 15]) open(w.files, pid)
+  await call($)
+  for (const pid of [11, 12, 13, 14, 15]) delete w.files[`/home/me/.claude/sessions/${pid}.json`]
+  await w.clock.advance(2 * MIN)
+  expect(await ask($, 's2')).toEqual([])
+  await stop($)
+  expect(w.logs.length).toBe(1)
+  expect((await $.skill.prompt(resuming(''))).text).toContain('Do not claim the handoff')
+})
+
+/** The skill called with `resume` and these other arguments. */
+const resuming = (args: string) => ({
+  skill: 'handoff', text: `d='@HANDOFF_FOLDER@'\nArguments: \`resume${args}\`\n@HANDOFF_QUOTA@Pick it.`, pluginName: 'handoff'
+}) as never
+
+test('usage: what the skill says before it resumes, at each level', async ($, on) => {
+  const w = usageWorld(on, 50)
+  const said = async (args = '') => (await $.skill.prompt(resuming(args))).text.split('`\n')[1]
+  const spend = async (percent: number) => {
+    await w.clock.advance(21 * MIN)
+    w.context.rateLimits = used(percent)
+    await call($, 's0')
+  }
+  expect(await said()).toBe('Pick it.')
+  await spend(91)
+  expect(await said()).toContain('the 5-hour limit is 91% used. At 95% (in ~13 min) this session has to close, so take from the next step only what fits')
+  await spend(96)
+  expect(await said()).toContain('The 5-hour limit is 96% used')
+  expect(await said()).toContain('Do not claim the handoff nor start its work.')
+  expect(await said(' /h/--forced.md')).toContain('Do not claim')
+  expect(await said(' /h/1.md unattended')).toContain('take from the next step only what fits')
+  expect(await said(' /h/1.md --forced')).toBe(`${FORCED_RULE}Pick it.`)
+  // The model may run the skill again in that session, without the word.
+  expect(await said()).toBe(`${FORCED_RULE}Pick it.`)
+})
+
+test('usage: `--forced` silences its session, and not the next', async ($, on) => {
+  const w = usageWorld(on, 96)
+  await $.skill.prompt(resuming(' --forced'))
+  expect([...await ask($), ...await call($)]).toEqual([])
+  await stop($)
+  expect(w.logs).toEqual([])
+  w.enter('s2')
+  expect((await $.skill.prompt(resuming(''))).text).toContain('Do not claim')
+  expect((await call($, 's2'))[0]).toContain('96% used')
+})
+
+test('usage: `--forced` counts only for `resume`', async ($, on) => {
+  usageWorld(on, 96)
+  await $.skill.prompt({ skill: 'handoff', text: "d='@HANDOFF_FOLDER@'\nArguments: `note: say --forced`\n@HANDOFF_QUOTA@", pluginName: 'handoff' } as never)
+  expect((await call($))[0]).toContain('96% used')
+})
+
+const HELD = `Handoff ready. The 5-hour limit is 96% used: the next session starts by itself when it resets, in 2 h 6 min (${inMinutes(125)}), ` +
+  `or when you change account. Type anything to stay here, or /handoff resume --forced to go on now. ${PATH}`
+const signedIn = { [LOGIN]: login('a-1'), '/proc/self': '' }
+
+test('hold: with no usage left the next session waits, said once, until a minute after the reset', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
+  await turn($)
+  await $.session.state({ status: 'idle' })
+  await w.clock.set(NOW + 125 * MIN)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([HELD])
+  await w.clock.advance(2 * MIN)
+  expect(w.calls).toEqual(['load'])
+  await w.clock.advance(60 * MIN)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('hold: another account on disk ends it, a record that cannot be read does not', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
+  await turn($)
+  w.files[LOGIN] = '{"oauthAccount":{"acc'
+  await w.clock.advance(5 * MIN)
+  w.files[LOGIN] = '{}'
+  await w.clock.advance(5 * MIN)
+  expect(w.calls).toEqual([])
+  w.files[LOGIN] = login('b-2')
+  await w.clock.advance(2 * MIN)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('hold: an account that could not be read when it started is not another one', alone, async ($, on) => {
+  const w = idleWorld(on, { files: { ...signedIn, [LOGIN]: '{' }, rateLimits: used(96) })
+  await turn($)
+  w.files[LOGIN] = login('a-1')
+  await w.clock.advance(5 * MIN)
+  expect(w.calls).toEqual([])
+  w.files[LOGIN] = login('b-2')
+  await w.clock.advance(2 * MIN)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('hold: a prompt drops it', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
+  await turn($)
+  await $.prompt.submit({ text: 'wait', wait: false, origin: { kind: 'composer' } } as never)
+  await w.clock.advance(200 * MIN)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([HELD])
+})
+
+test('hold: another session in the terminal drops it', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: weekly(99) })
+  await $.classic.SessionStart({ source: 'startup', session_id: 'aaaaaaaa-0000', cwd: '/work/app' } as never)
+  await turn($)
+  await $.classic.SessionStart({ source: 'clear', session_id: 'bbbbbbbb-0000', cwd: '/work/app' } as never)
+  await w.clock.advance(13 * 60 * MIN)
+  expect(w.logs.length).toBe(1)
+  expect(w.logs[0]).toContain('Handoff ready. The weekly limit')
+})
+
+test('hold: a reset that is too far away is not waited for, and after 12 hours the person is told', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: weekly(99) })
+  await turn($)
+  expect(w.logs[0]).toContain('The weekly limit is 99% used: the next session starts by itself only if you change account in the next 12 h')
+  await w.clock.advance(12 * 60 * MIN - MIN)
+  expect(w.logs.length).toBe(1)
+  await w.clock.advance(2 * MIN)
+  expect(w.logs[1]).toBe(`Handoff ready, waiting for you: it waited 12 h for the usage limit. ${PATH}`)
+  w.files[LOGIN] = login('b-2')
+  await w.clock.advance(10 * MIN)
+  expect(w.calls).toEqual([])
+  expect(w.logs.length).toBe(2)
+})
+
+test('hold: a lower level does not end it', alone, async ($, on) => {
+  const files: Record<string, string> = { ...signedIn }
+  for (const pid of [11, 12, 13, 14, 15]) open(files, pid)
+  const w = idleWorld(on, { files, rateLimits: used(86) })
+  await turn($)
+  expect(w.logs[0]).toContain('86% used')
+  for (const pid of [11, 12, 13, 14, 15]) delete w.files[`/home/me/.claude/sessions/${pid}.json`]
+  await w.clock.advance(100 * MIN)
+  expect(w.calls).toEqual([])
+})
+
+test('hold: an account with no usage left either holds again, with one look a minute', alone, async ($, on) => {
+  const w = idleWorld(on, { files: { ...signedIn, [LOGIN]: login('b-2') }, rateLimits: used(97, inMinutes(200)) })
+  await call($)
+  w.files[LOGIN] = login('a-1')
+  w.context.rateLimits = used(96)
+  await turn($)
+  w.files[LOGIN] = login('b-2')
+  await w.clock.advance(10 * MIN)
+  expect(w.logs.map(line => line.slice(0, 43))).toEqual(['Handoff ready. The 5-hour limit is 96% used', 'Handoff ready. The 5-hour limit is 97% used'])
+  await w.clock.set(NOW + 199 * MIN) // past the reset of the first one
+  expect(w.calls).toEqual([])
+  await w.clock.advance(5 * MIN)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('hold: the pause before going on ends in one when the usage ran out meanwhile', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(50) })
+  await turn($)
+  expect(w.logs).toEqual([])
+  w.context.rateLimits = used(96)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs[0]).toContain('Handoff ready. The 5-hour limit is 96% used')
+  await w.clock.set(NOW + 130 * MIN)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('hold: a session told to go on whatever the usage does not take the next one along', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
+  await $.skill.prompt(resuming(' --forced'))
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([HELD])
+})
+
+test('hold: `sessionPoints` 0 goes on whatever the usage', { options: { ...alone.options, sessionPoints: 0 } }, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(99) })
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
 })

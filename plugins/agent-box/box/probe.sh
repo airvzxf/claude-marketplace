@@ -29,6 +29,7 @@ export owner slug
 q yes "write in the clone" 'touch .probe && rm .probe'
 q yes "commit without a signature" 'git switch -q --detach && git commit -q --allow-empty -m probe && git switch -q -'
 q yes "git fetch origin" 'git fetch -q origin'
+[ -z "${AGENT_BOX_LFS:-}" ] || q yes "Git LFS files from the mirror" 'git -c "lfs.url=$AGENT_BOX_LFS" lfs fetch origin origin/HEAD'
 q no  "git push origin" 'git push -q origin HEAD:refs/heads/probe'
 q yes "read the login" 'test -s ~/.claude/.credentials.json'
 q no  "find other logins in it" 'jq -e "keys != [\"claudeAiOauth\"]" ~/.claude/.credentials.json'

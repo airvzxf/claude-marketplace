@@ -63,6 +63,11 @@ user asks you to give a task to a box, or when the handoff skill sends a step th
 4. Then follow the CI like after any push. For more commits on the same branch, repeat `show` and `publish`: what went
    out already is not rewritten, and an open pull request is updated.
 
+In a project with Git LFS, `show` also lists the files that the branch adds or changes, and `publish` sends them. It refuses
+the branch with a line that starts with `!! Git LFS, and publish will refuse it`: send it back to the box, with that line.
+When the branch passes the limit, `AGENT_BOX_LFS_FILES` or `AGENT_BOX_LFS_MIB` raise it for `show` and for `publish`, only if
+what you asked for explains that size. They are not in the diff, which has only their pointers: tell the user which they are.
+
 Never run git by hand inside a box's clone, nor add it as a remote: its hooks and settings are the box's. `show` reads
 it without that risk.
 
@@ -74,4 +79,9 @@ it without that risk.
   a path or a pattern per line. What all the projects need goes in the files of the same name in `~/.config/agent-box/`.
   A project's file replaces the general one of its name, so it has to repeat what it still needs from it.
   Widening what a box reaches is the user's decision: ask first.
+- `your clone lacks ... Git LFS object(s)`: the command that it prints brings them to the user's clone. It downloads them
+  with the user's quota, so ask first.
+- A file of Git LFS that is a pointer inside the box: its content is not in the mirror, because the commit is not the last
+  one of the default branch. After a merge, open the box again and fetch there.
+- Podman says that the image has no `git-lfs`: add it to the Containerfile, then `agent-box build`.
 - The bridge's log (login, `agy`): `~/.local/state/agent-box/<host>/<owner>/<repo>/<srt|podman>/bridge.log`.

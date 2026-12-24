@@ -32,6 +32,9 @@ Settings of a project, outside its repository, in ~/.config/agent-box/<host>/<ow
                   `~/`. A pattern lends each of its matches: `~/.rustup/toolchains/*`
 The last two can also be in ~/.config/agent-box/, for all the projects. A project that has its own file, even an empty
 one, does not use the general file of that name.
+A project with Git LFS: the box gets the files of the default branch from your clone, which has to have them, `show` lists
+those that the branch adds or changes, and `publish` sends them before the branch. A branch can have 200 of them and
+200 MiB: AGENT_BOX_LFS_FILES and AGENT_BOX_LFS_MIB, in the environment of `show` and `publish`, change that.
 The boxes live in ~/.local/state/agent-box/<host>/<owner>/<repo>/{srt,podman}/.
 EOU
 }
@@ -48,6 +51,8 @@ unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
 # before git returns: left in the background, it would still write there after this command ends.
 g() ( export "${CONF[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; unlocked git --git-dir="$MIRROR" -c core.quotePath=false -c gc.autoDetach=false "$@" )
+# The part of Git LFS that needs more than a line, on the same mirror. What it prints when it fails is the reason.
+lfs() { GIT_DIR=$MIRROR GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 unlocked python3 -I "$D/lib/lfs.py" "$@"; }
 # The entries of the settings file $1 of the srt box, in ENTRIES: no comments, no blank lines. FILE is the one that counts:
 # the project's, or else the one for all the projects. One that is there and cannot be read is an error: taken for
 # missing, the general one would open what the project's closes. A `#` inside a name is part of it: cut there, the entry
@@ -91,16 +96,64 @@ project() {
   CONF+=("GIT_CONFIG_COUNT=$n")
 }
 
+# Whether Git LFS keeps files of the project: some `.gitattributes` of these commits says so. Only then are git-lfs and a
+# git that reads the attributes of a commit needed. The value can also end at a NUL, which is where git stops reading a
+# line. And a path can have any byte: in a UTF-8 locale, a line with one that is not UTF-8 would never match.
+uses_lfs() {
+  local r=0
+  LC_ALL=C g grep -qE '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([^[:graph:]]|$)' "$@" -- ':(glob)**/.gitattributes' || r=$?
+  [ "$r" -le 1 ] || die "cannot read the .gitattributes files of the project"
+  [ "$r" -eq 0 ] || return 1
+  need git-lfs python3
+  [[ $(git version) =~ ([0-9]+)\.([0-9]+) ]] || die "cannot tell the version of git"
+  (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 40) )) || die "a project with Git LFS needs git 2.40 or newer"
+}
+
+# Where the owner's clone keeps its Git LFS objects: `lfs.storage` can move them, and its worktrees share them.
+lfs_store() {
+  local at
+  at=$(unlocked git -C "$ROOT" lfs env | sed -n 's/^LocalMediaDir=//p')
+  [ -n "$at" ] || die "git lfs does not say where your clone keeps its objects"
+  printf '%s\n' "$at"
+}
+
+# Give the mirror the Git LFS objects of the default branch, from the owner's clone: never a download, which counts against
+# the quota of the account. LACK gets the paths of those that the clone does not have.
+fill_mirror() {
+  local files store
+  files=$(g lfs ls-files -l "refs/heads/$BASE") || die "git lfs cannot list the files of $BASE"
+  store=$(lfs_store)
+  LACK=$(lfs fill "refs/heads/$BASE" "$store" "$MIRROR" <<< "$files") || die "$LACK"
+}
+
 # `origin` for the boxes: a mirror that only the host writes, and that never holds the project's URL (it may carry a token).
 refresh_mirror() {
   local turn
+  LFS='' LACK=''
   mkdir -p "$BOXES/$ID"; exec {turn}> "$BOXES/$ID/mirror.lock"; flock "$turn"   # the two boxes can open at once
   BASE=$(unlocked git -C "$ROOT" ls-remote --symref "$URL" HEAD | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')
   [ -n "$BASE" ] || die "origin has no default branch"
   [ -d "$MIRROR" ] || git init -q --bare "$MIRROR"
   g symbolic-ref HEAD "refs/heads/$BASE"
   g fetch -q --no-tags --no-write-fetch-head "$URL" "+refs/heads/$BASE:refs/heads/$BASE"
+  if uses_lfs "refs/heads/$BASE"; then LFS=1; fill_mirror; fi
   exec {turn}>&-
+}
+
+# The clone of the box, whole or not there: one that is cut stays in $REPO.new, where no box writes, and the next one
+# replaces it. What is in $REPO already is a clone that failed in an earlier version, or a box that lost its .git.
+make_clone() {
+  local aside
+  if [ -n "$(ls -A -- "$REPO")" ]; then
+    aside=$(mktemp -d "$W/$NAME.old.XXXXXX"); mv -T -- "$REPO" "$aside"
+    warn "the clone of this box was not whole, so it gets a new one: what was there is now in $aside"
+  fi
+  rm -rf -- "$REPO.new"
+  # Without the filter of Git LFS, which would link the objects of the mirror into the clone, and the box writes there.
+  # They come from inside, where the mirror is read-only (see enter.sh).
+  unlocked git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false clone -q --no-hardlinks "$MIRROR" "$REPO.new"
+  if [ -n "$LFS" ]; then mkdir -p "$REPO.new/.git/lfs"; echo new > "$REPO.new/.git/lfs/agent-box"; fi
+  mv -T -- "$REPO.new" "$REPO"
 }
 
 build_image() {
@@ -213,7 +266,7 @@ lend_entry() {
 }
 
 open_box() {
-  local claude agy='' slug x real note hint=''
+  local claude agy='' slug x real note hint='' lack
   REPO=$W/$NAME HOME_IN=$W/home LINKS='' READ=() RUN='' BRIDGE='' HINT=''
   need git jq python3 flock
   claude=$(readlink -e "$HOME/.local/bin/claude" || readlink -e "$(command -v claude)") || die "needs claude"
@@ -222,10 +275,16 @@ open_box() {
   else need srt bwrap socat rg; fi
   mkdir -p "$W"; exec {lock}> "$W/lock"; flock -n "$lock" || die "the $KIND box of $NAME is already open"
   refresh_mirror
+  if [ -n "$LACK" ]; then
+    mapfile -t lack <<< "$LACK"
+    visible <<< "agent-box: your clone lacks ${#lack[@]} Git LFS object(s) of $BASE, such as that of ${lack[0]}" >&2
+    die "bring them to it, and open the box again: git fetch origin && git lfs fetch -I '' -X '' origin $(printf %q "origin/$BASE")"
+  fi
   slug=$(printf %s "$REPO" | sed 's/[^A-Za-z0-9]/-/g')
   WRITE=("$HOME_IN" "$W/tmp" "$W/agy" "$REPO" "$HOME/.claude/projects/$slug" "$STATE/claude-handoffs/$slug")
-  mkdir -p "${WRITE[@]}"   # an empty $REPO is what the clone below expects
-  [ -d "$REPO/.git" ] || unlocked git clone -q --no-hardlinks "$MIRROR" "$REPO"
+  mkdir -p "${WRITE[@]}"
+  # With Git LFS an earlier version could leave a clone half-made, without the index: the last thing that git writes in it.
+  if [ ! -d "$REPO/.git" ] || { [ -n "$LFS" ] && [ ! -e "$REPO/.git/index" ]; }; then make_clone; fi
   link ".claude/projects/$slug" "$HOME/.claude/projects/$slug"
   link ".local/state/claude-handoffs/$slug" "$STATE/claude-handoffs/$slug"
 
@@ -255,12 +314,25 @@ open_box() {
   done
   git config --file "$W/gitconfig" init.defaultBranch "$BASE"
   git config --file "$W/gitconfig" branch.autoSetupMerge false
+  VARS=()
+  if [ -n "$LFS" ]; then
+    # From here it wins over the `lfs.url` of a `.lfsconfig` in the project. As a URL, or a space or a `%` would break it.
+    x=file://$(jq -rn --arg p "$MIRROR" '$p | split("/") | map(@uri) | join("/")')
+    VARS+=("AGENT_BOX_LFS=$x")
+    git config --file "$W/gitconfig" lfs.url "$x"
+    # An older commit can have objects that the mirror never saw: its files stay as pointers, and the checkout goes on.
+    git config --file "$W/gitconfig" lfs.skipdownloaderrors true
+    git config --file "$W/gitconfig" filter.lfs.clean 'git-lfs clean -- %f'
+    git config --file "$W/gitconfig" filter.lfs.smudge 'git-lfs smudge -- %f'
+    git config --file "$W/gitconfig" filter.lfs.process 'git-lfs filter-process'
+    git config --file "$W/gitconfig" filter.lfs.required true
+  fi
   jq -n --arg repo "$REPO" '{hasCompletedOnboarding: true, autoUpdates: false,
     projects: {($repo): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}}' > "$W/claude.json"
 
   if [ "${1:-}" = -- ]; then shift; [ $# -gt 0 ] || die "no command after --"; COMMAND=("$@")
   else
-    note=$(cat "$D/box/inside.md" "$D/box/inside.$KIND.md"); note=${note//@BASE@/$BASE}
+    note=$(cat "$D/box/inside.md" "$D/box/inside.$KIND.md" ${LFS:+"$D/box/inside.lfs.md"}); note=${note//@BASE@/$BASE}
     COMMAND=(claude --permission-mode auto --append-system-prompt "$note" "$@"); hint="agent-box open $KIND --resume <its id>"
   fi
   if [ -n "$TASK" ]; then   # its note goes with the task: the system prompt of a session is the one it started with
@@ -270,7 +342,7 @@ open_box() {
 
   BOX=$KIND-$$   # the bridge ends when this pid is no longer its parent
   # The only variables that go in: a token of yours in the environment stays out.
-  VARS=("HOME=$HOME_IN" "GIT_CONFIG_GLOBAL=$W/gitconfig" DISABLE_AUTOUPDATER=1 "CLAUDE_CODE_TMPDIR=$W/tmp" LANG=C.UTF-8
+  VARS+=("HOME=$HOME_IN" "GIT_CONFIG_GLOBAL=$W/gitconfig" DISABLE_AUTOUPDATER=1 "CLAUDE_CODE_TMPDIR=$W/tmp" LANG=C.UTF-8
         "TERM=${TERM:-dumb}" "AGENT_BOX=$BOX" "AGENT_BOX_FOLDER=$W")
   for x in COLORTERM MINIMAX_API_KEY MINIMAX_BASE_URL; do [ -z "${!x:-}" ] || VARS+=("$x=${!x}"); done
   if command -v agy >/dev/null && command -v bwrap >/dev/null && command -v xdg-dbus-proxy >/dev/null; then
@@ -382,7 +454,7 @@ branch_commits() {
 }
 
 show_branch() {
-  local clone=$W/$NAME q x jail='' me tip base commits
+  local clone=$W/$NAME q x jail='' me tip base commits files=''
   need git python3 bwrap flock
   if [ ! -d "$clone/.git" ] || [ -L "$clone/.git" ]; then die "this project has no $KIND box"; fi
   refresh_mirror
@@ -396,6 +468,10 @@ show_branch() {
   g -c transfer.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --upload-pack="$jail" "$clone" "+refs/heads/$branch:$raw" ||
     die "could not take $branch out of the $KIND box"
   tip=$(g rev-parse --verify -q "$raw^{commit}"); branch_commits
+  # Its rules can be in one commit alone. This also copies the objects out of the box, for publish.
+  if uses_lfs "refs/heads/$BASE" "${commits[@]}"; then
+    files=$(lfs show "refs/heads/$BASE" "$base" "$tip" "$MIRROR" "$W" "$NAME") || { visible <<< "$files" >&2; die "cannot look at the Git LFS files of $branch"; }
+  fi
   me="$(git -C "$ROOT" config user.name) <$(git -C "$ROOT" config user.email)>"
   { echo "== $KIND/$branch: ${#commits[@]} commit(s) on $(g log -1 --format='%h %s' "$base")"
     [ "$base" = "$(g rev-parse "$BASE")" ] || echo "!! $BASE has moved: the branch is $(g rev-list --count "$base..$BASE") commit(s) behind"
@@ -403,10 +479,11 @@ show_branch() {
     g log --format='%an <%ae>' "$base..$tip" | grep -vxF -- "$me" | sort -u | sed 's/^/!! Written by someone else: /' || true
     echo '== Files'; g diff --stat --summary "$base" "$tip"
     g diff -z --name-only "$base" "$tip" | tr '\n\0' '?\n' |
-      grep -E '^\.(github|cargo|claude|devcontainer|husky|idea|vscode)/|(^|/)(build\.rs|Cargo\.(toml|lock)|package(-lock)?\.json|pyproject\.toml|setup\.py|conftest\.py|Makefile|(CLAUDE|AGENTS)\.md|\.mcp\.json|\.git(modules|attributes)|.*\.sh)$' |
+      grep -E '^\.(github|cargo|claude|devcontainer|husky|idea|vscode)/|(^|/)(build\.rs|Cargo\.(toml|lock)|package(-lock)?\.json|pyproject\.toml|setup\.py|conftest\.py|Makefile|(CLAUDE|AGENTS)\.md|\.mcp\.json|\.lfsconfig|\.git(modules|attributes)|.*\.sh)$' |
       sed 's/^/!! Runs code or gives orders to an agent, here or in the CI: /' || true
     g diff --raw --no-renames "$base" "$tip" | awk '$2 == "120000" || $2 == "160000"' | sed 's/^/!! A link or a submodule: /'
     g diff --numstat "$base" "$tip" | awk '/^-\t-\t/ {print "!! Binary, not in the diff below: " $0}'
+    [ -z "$files" ] || printf '%s\n' "$files"
     echo '== Diff'; g diff --no-ext-diff --no-textconv "$base" "$tip"
     echo "== Nothing signed, nothing sent. If this is right: agent-box publish $KIND $branch $tip"; } | visible
 }
@@ -414,7 +491,7 @@ show_branch() {
 facts() { g log -1 --format='%T%n%an%n%ae%n%ad%n%B' --date=raw "$1"; }
 
 publish_branch() {
-  local seen=$1 title='' body='' dry='' tip base commits old=() prev head c i=0 lease url repo x; shift
+  local seen=$1 title='' body='' dry='' tip base commits old=() prev head c i=0 lease url repo x oids=(); shift
   while [ $# -gt 0 ]; do case $1 in
     --dry-run) dry=1; shift;;
     --title) title=${2:?--title needs a text}; shift 2;;
@@ -426,6 +503,10 @@ publish_branch() {
   tip=$(g rev-parse --verify -q "$raw^{commit}") || die "look at the branch first: agent-box show $KIND $branch"
   [ "$seen" = "$tip" ] || die "$seen is not the commit that was shown last, $tip: look at the branch again"
   branch_commits
+  if uses_lfs "refs/heads/$BASE" "${commits[@]}"; then
+    x=$(lfs ready "refs/heads/$BASE" "$base" "$tip" "$MIRROR") || { visible <<< "$x" >&2; die "the Git LFS files of $branch cannot go out: nothing was sent"; }
+    [ -z "$x" ] || mapfile -t oids <<< "$x"
+  fi
 
   head=$tip
   if [ "$(git -C "$ROOT" config --type=bool commit.gpgsign || true)" = true ]; then
@@ -465,6 +546,13 @@ publish_branch() {
   # Only over what this command pushed before, or a branch that is not there yet: never over the work of someone else.
   lease=$(g rev-parse --verify -q "$sent" || true)
   [ -z "$lease" ] || g merge-base --is-ancestor "$lease" "$head" || echo "!! The box changed commits that were out already: this replaces them"
+  if [ ${#oids[@]} -gt 0 ]; then   # before the branch, or the remote would have pointers to nothing
+    x=$(lfs_store)
+    x=$(lfs give "$MIRROR" "$x" "${oids[@]}") || die "cannot copy the Git LFS objects to your clone, so nothing was sent: $x"
+    # From the owner's clone, which knows where they go and with what login. No hook runs, and no branch is sent.
+    unlocked git -C "$ROOT" lfs push --object-id origin "${oids[@]}" >&2 || die "the Git LFS objects could not be sent, so the branch was not sent either"
+    echo "== Git LFS: ${#oids[@]} object(s) sent, and copied to your clone"
+  fi
   g push --force-with-lease="refs/heads/$branch:$lease" "$PUSH" "$head:refs/heads/$branch"
   g update-ref "$sent" "$head"
   if [ -n "$url" ]; then

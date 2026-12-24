@@ -932,7 +932,7 @@ def render_usage(data: dict, width: int) -> str:
     """The usage of the account signed in now. The person sees it next to the
     line of usage-line, so both say the same: its words, rounding and rules."""
     now, usage = data["generated"], data["usage"] or {"windows": {}, "read_at": None}
-    parts = []
+    parts, times = [], []
     for kind, w in usage["windows"].items():
         left = None if w["resets_at"] is None else w["resets_at"] - now
         # Past its reset, or with none and nothing used, no window is open until the next request.
@@ -941,16 +941,21 @@ def render_usage(data: dict, width: int) -> str:
             code = next((code for least, code in USED if w["percent"] >= least), WHITE)
             part = C.w(code, f"{math.floor(w['percent'] + 0.5)}%")    # round() would take a half to the even one
             if left is not None:
-                part += " " + C.w(MUTED, f"({until(left)})")
+                times.append(until(left))
+                part += " " + C.w(MUTED, f"({times[-1]})")
         else:
             part = C.w(MUTED, "N/A")
         parts.append(C.w(ROSE, USAGE_WINDOWS[kind]) + " " + part)
     if usage["read_at"] is not None:
-        parts.append(C.w(WHITE, until(now - usage["read_at"])) + C.w(ROSE, " ago"))
+        times.append(until(now - usage["read_at"]))
+        parts.append(C.w(WHITE, times[-1]) + C.w(ROSE, " ago"))
     head = [C.w("1", "Claude sessions")]
     if data["active_account"]:
         head.append(C.w("1;36", data["active_account"]))
-    return "\n".join(header([*head, "Usage: " + (C.w(MUTED, " | ").join(parts) or "unknown")], [], width))
+    # With each time at its widest ("59m 59s"), the line does not break and join again as the seconds go by.
+    spare = " " * sum(max(0, 7 - len(t)) for t in times)
+    line = "Usage: " + (C.w(MUTED, " | ").join(parts) or "unknown") + spare
+    return "\n".join(header([*head, line], [], width)).rstrip()
 
 
 def draw(data: dict, view: str, width: int) -> str:

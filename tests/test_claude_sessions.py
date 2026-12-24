@@ -301,8 +301,17 @@ class UsageLine(unittest.TestCase):
             f"\033[38;5;138mW\033[0m \033[38;5;167m92%\033[0m \033[38;5;248m(4d 4h)\033[0m{bar}"
             "\033[97m6m 41s\033[0m\033[38;5;138m ago\033[0m"))
 
+    def test_it_breaks_at_the_same_width_whatever_the_times(self):
+        short, widest = ({"five": (64, t), "seven": (92, t), "age": t} for t in (9, 3599))
+        fits = cs.dwidth(self.line(**widest))
+        for width in range(30, fits + 9):
+            self.assertEqual(*(self.line(**x, width=width).count("\n") for x in (short, widest)), width)
+        self.assertEqual(self.line(**short, width=fits), "Claude sessions · work · Usage: H 64% (9s) | W 92% (9s) | 9s ago")
+        self.assertEqual(self.line(**short, width=fits - 1), "Claude sessions · work\n  Usage: H 64% (9s) | W 92% (9s) | 9s ago")
+
     def test_the_color_of_each_threshold(self):
-        for percent, code, shown in ((49, 97, 49), (49.5, 97, 50), (50, "38;5;180", 50), (75, "38;5;173", 75), (90, "38;5;167", 90)):
+        for percent, code, shown in ((49, 97, 49), (49.5, 97, 50), (50, "38;5;180", 50), (75, "38;5;173", 75),
+                                     (89.5, "38;5;173", 90), (90, "38;5;167", 90)):
             self.assertIn(f" \033[{code}m{shown}%\033[0m ", self.line((percent, 60), color=True))
 
     def test_what_is_not_known_or_not_open(self):

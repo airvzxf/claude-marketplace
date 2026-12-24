@@ -7,7 +7,7 @@ import {
 import { droppedNote, droppedQuestions } from './questions'
 import {
   type Account, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS, paceOf,
-  type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesReset, waitsForReset, windowsOf
+  type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesReset, windowsOf
 } from './quota'
 import { type Decision, decide, isPerson } from './rotate'
 
@@ -59,7 +59,7 @@ type Hold = {
   /** `Alone.moves` when it started. */
   moves: number
   account: string
-  /** The reset it waits for; undefined when that is too far. */
+  /** The reset it waits for, unless `until` comes first. */
   resetsAt?: number
   until: number
   timer?: { cancel: () => void }
@@ -503,9 +503,7 @@ async function hold (
 ): Promise<void> {
   endHold(alone)
   const { at, window: { resetsAt } } = what.quota
-  const held: Hold = {
-    path: what.path, moves, account: quota.login.id, until: at + HOLD_MS, ...(waitsForReset(what.quota) ? { resetsAt } : {})
-  }
+  const held: Hold = { path: what.path, moves, account: quota.login.id, resetsAt, until: at + HOLD_MS }
   alone.hold = held
   held.timer = $.clock.every(MINUTE_MS, () => {
     void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path: held.path, reason: String(err) }))

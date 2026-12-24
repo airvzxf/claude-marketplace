@@ -89,7 +89,8 @@ test('the minutes left are told at level 1 only, and only when they mean somethi
   expect(at(five(90), 0.09, 1).minutesLeft).toBe(undefined)
   expect(at(five(90), 0.1, 1).minutesLeft).toBe(50)
   expect(at(week(96), 1.5, 5).minutesLeft).toBe(6)
-  expect(at(week(94), 0.2, 5).minutesLeft).toBe(undefined) // 3 points at 0.02 a minute
+  expect(at(week(97), 0.17, 5).minutesLeft).toBe(58)
+  expect(at(week(97), 0.16, 5).minutesLeft).toBe(undefined) // more than an hour
 })
 
 test('level 2 stays for the session and the window, with the closing point of then', () => {
@@ -101,8 +102,10 @@ test('level 2 stays for the session and the window, with the closing point of th
   }
   expect(see(86, 5)).toEqual([2, 85])
   expect(see(86, 1)).toEqual([2, 85])
+  expect(see(96, 1)).toEqual([2, 85])
   expect(see(86, 1, 'b')).toEqual([0, 95])
   expect(see(86, 1, 'a', RESET + 300 * MIN)).toEqual([0, 95])
+  expect(markOf(marks, 'a', 'y', five(86)).closeAt).toBe(undefined)
   // Without a reset time, only a new window has less used.
   const bare = (percent: number) => markOf(marks, 'c', 'x', { kind: 'five_hour', percent })
   expect(bare(40)).toBe(bare(50))

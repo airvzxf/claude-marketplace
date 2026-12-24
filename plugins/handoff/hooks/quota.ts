@@ -181,7 +181,7 @@ export const FORCED_RULE = 'Usage: the user chose to go on whatever the usage (`
   'finished step at once, when the user allows commits: the limit may cut this session at any moment.\n\n'
 
 /** Whether a hold can wait for the reset of the window, or it is too far. */
-export const waitsForReset = ({ window: { resetsAt }, at }: Quota) => resetsAt !== undefined && resetsAt + MINUTE_MS <= at + HOLD_MS
+const waitsForReset = ({ window: { resetsAt }, at }: Quota) => resetsAt !== undefined && resetsAt + MINUTE_MS <= at + HOLD_MS
 
 /** The line that says that the next session waits; `handoff-watch` reads its start, and the time of the reset. */
 export const holdNote = (quota: Quota, path: string) =>

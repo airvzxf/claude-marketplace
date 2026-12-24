@@ -566,6 +566,30 @@ test('usage: the login is read when the figures change or something starts, and 
   expect(parses()).toBe(3)
 })
 
+test('usage: a look that took longer does not put an older reading back', async ($, on) => {
+  let isSlow = false
+  let release = () => {}
+  on('fs.stat', { path: LOGIN }, async (_, e, next) => {
+    if (isSlow) {
+      isSlow = false
+      await new Promise<void>(resolve => { release = resolve })
+    }
+    return next(e)
+  })
+  const w = usageWorld(on, 70)
+  await call($)
+  await w.clock.advance(10 * MIN)
+  w.context.rateLimits = used(81)
+  isSlow = true
+  const slow = call($)
+  while (isSlow) await w.clock.settle()
+  w.context.rateLimits = used(82)
+  await call($)
+  release()
+  await slow
+  expect((await ask($, 's2'))[0]).toContain('82% used and grows ~1.2 points a minute')
+})
+
 test('usage: the moved config folder has the login and the sessions', async ($, on) => {
   const w = usageWorld(on, 40, { CLAUDE_CONFIG_DIR: '/moved' })
   w.files['/moved/.claude.json'] = login('a-1')
@@ -584,10 +608,11 @@ test('usage: the open sessions are counted, without the dead and the idle ones, 
   open(w.files, 14, { status: 'idle', updatedAt: NOW - 4 * MIN })
   open(w.files, 15, { procStart: '78' }) // another process has its pid now
   open(w.files, 16, { updatedAt: NOW - 59 * MIN, pidDomain: 'container' }, false)
-  open(w.files, 17, { updatedAt: NOW - 61 * MIN, pidDomain: 'container' })
+  open(w.files, 17, { updatedAt: NOW - 58 * MIN, pidDomain: 'container' }, false)
+  open(w.files, 19, { updatedAt: NOW - 61 * MIN, pidDomain: 'container' })
   w.files['/home/me/.claude/sessions/18.json'] = '{"status":'
   w.files['/home/me/.claude/sessions/11.key'] = 'secret'
-  expect((await call($))[0]).toContain('(4 sessions open here)') // 10, 11, 14 and 16
+  expect((await call($))[0]).toContain('(5 sessions open here)') // 10, 11, 14, 16 and 17
   expect(w.reads.filter(path => path.endsWith('.key'))).toEqual([])
 })
 
@@ -596,7 +621,7 @@ test('usage: where there is no /proc, a session counts for an hour', async ($, o
   delete w.files['/proc/self']
   open(w.files, 11, { updatedAt: NOW - 59 * MIN }, false)
   open(w.files, 12, { updatedAt: NOW - 61 * MIN })
-  open(w.files, 13)
+  open(w.files, 13, {}, false)
   expect((await call($))[0]).toContain('with 2 sessions open here')
 })
 
@@ -686,7 +711,7 @@ test('hold: with no usage left the next session waits, said once, until a minute
   const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
   await turn($)
   await $.session.state({ status: 'idle' })
-  await w.clock.set(NOW + 125 * MIN)
+  await w.clock.set(NOW + 125 * MIN + 30_000)
   expect(w.calls).toEqual([])
   expect(w.logs).toEqual([HELD])
   await w.clock.advance(2 * MIN)
@@ -713,10 +738,25 @@ test('hold: an account that could not be read when it started is not another one
   await turn($)
   w.files[LOGIN] = login('a-1')
   await w.clock.advance(5 * MIN)
-  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([HELD])
   w.files[LOGIN] = login('b-2')
   await w.clock.advance(2 * MIN)
   expect(w.calls).toEqual(['load'])
+})
+
+test('hold: a new handoff before the next look takes the place of the first, and of its timer', alone, async ($, on) => {
+  let looks = 0
+  on('clock.every', { ms: MIN }, (_, e, next) => {
+    looks++
+    return next(e)
+  })
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
+  await turn($)
+  await turn($)
+  expect(w.logs).toEqual([HELD, HELD])
+  looks = 0
+  await w.clock.advance(20 * MIN)
+  expect(looks).toBe(20)
 })
 
 test('hold: a prompt drops it', alone, async ($, on) => {

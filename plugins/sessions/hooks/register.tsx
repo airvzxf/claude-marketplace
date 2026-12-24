@@ -3,16 +3,16 @@ import type { Register } from 'claude-code'
 // A thin layer over the `claude-sessions` command the plugin ships in `bin/`:
 // the command does the work, the mod runs it and shows its output. The output
 // is for the person alone, so it costs the model no context.
-export const OPTIONS = ['-s', '--short', '-l', '--long', '-p', '--plugins', '-o', '--outdated', '--project', '--offline'] as const
+export const OPTIONS = ['-s', '--short', '-l', '--long', '-p', '--plugins', '-o', '--outdated', '-u', '--usage', '--project', '--offline'] as const
 const KNOWN = new Set<string>(OPTIONS)
 const TABLE = new Set<string>(['-p', '--plugins', '-o', '--outdated'])
-const USAGE = 'Use: -s | --short, -l | --long, -p | --plugins, -o | --outdated, --project, --offline'
+const USAGE = 'Use: -s | --short, -l | --long, -p | --plugins, -o | --outdated, -u | --usage, --project, --offline'
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'sessions',
-      description: 'List every open Claude Code session (-s: one line each, -l: add summaries, -p: the plugin versions each one loaded, -o: only what is pending, an update or a restart, --project: this folder only, --offline)',
+      description: 'List every open Claude Code session (-s: one line each, -l: add summaries, -p: the plugin versions each one loaded, -o: only what is pending, an update or a restart, -u: the usage of the account signed in, --project: this folder only, --offline)',
     })
     return next(e)
   })

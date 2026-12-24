@@ -51,7 +51,9 @@ test('/sessions asks for the width that Claude Code draws: a table gets 9 column
   for (const table of ['-p', '--plugins', '-o', '--outdated']) {
     expect(await widths(`${table} --offline`)).toEqual(['60', '71', '131', '120'])
   }
-  expect(await widths('-s --offline')).toEqual(['60', '74', '134', '120'])
+  for (const lines of ['-s', '-u', '--usage']) {
+    expect(await widths(`${lines} --offline`)).toEqual(['60', '74', '134', '120'])
+  }
 })
 
 test('/sessions names an unknown option instead of ignoring it, and runs nothing', async ($, on) => {
@@ -65,6 +67,6 @@ test('/sessions names an unknown option instead of ignoring it, and runs nothing
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   const result = await $.command.run({ command: 'sessions', args: '--ofline' })
-  expect(result.text).toBe('Unknown option --ofline. Use: -s | --short, -l | --long, -p | --plugins, -o | --outdated, --project, --offline')
+  expect(result.text).toBe('Unknown option --ofline. Use: -s | --short, -l | --long, -p | --plugins, -o | --outdated, -u | --usage, --project, --offline')
   expect(ran).toBe(false)
 })

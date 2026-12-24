@@ -158,8 +158,11 @@ class Render(unittest.TestCase):
         return cs.render(data, long=long, width=width, short=short).splitlines()
 
     def first_row(self, x, short=False, **kw):
-        lines = self.lines(x, short=short, **kw)    # a narrow terminal gives the header more than one
-        return lines[-1] if short else lines[lines.index("") + 1]
+        return self.lines(x, short=short, **kw)[-1 if short else -2]    # a narrow terminal gives the header more than one
+
+    def test_the_rows_follow_the_header_in_every_form(self):
+        for form in ({}, {"long": True}, {"short": True}):
+            self.assertTrue(self.lines(session(), **form)[1].startswith("  ● minimax-m4 · "), form)
 
     def test_folder_then_name_then_status(self):
         line = self.first_row(session())
@@ -260,8 +263,7 @@ class Render(unittest.TestCase):
             "Claude sessions · 4 open · 4 busy",
             "  ⟳v 1 version restart · ⟳p 2 plugin restarts · ⚠ 1 started on another account"])
         for width in range(40, 121):
-            head = self.lines(*ss, width=width)
-            head = head[:head.index("")]
+            head = self.lines(*ss, width=width)[:-2 * len(ss)]
             self.assertLessEqual(max(map(cs.dwidth, head)), width)
             self.assertEqual(" · ".join(x.strip() for x in head), self.lines(*ss)[0])
 
@@ -270,9 +272,128 @@ class Render(unittest.TestCase):
                                   (self.HELD_PLUGIN, "38;5;97", "⟳ 1 plugin"), (self.OTHER_ACCOUNT, "1;31", "⚠ work"),
                                   ({"plugins": {"handoff@m": "0.5.0", "gone@m": "1.0.0"}}, "1;38;5;141", "⟳ 2 plugins")):
             for long in (False, True):
-                self.assertIn(f" · \033[{code}m{detail}\033[0m", self.lines(session(**why), color=True, long=long)[3])
-                self.assertIn(f" · {detail}", self.lines(session(**why), long=long)[3])
-        self.assertTrue(self.lines(session(plugins={"handoff@m": "0.7.0"}))[3].endswith(" · work · 2.1.346"))
+                self.assertIn(f" · \033[{code}m{detail}\033[0m", self.lines(session(**why), color=True, long=long)[2])
+                self.assertIn(f" · {detail}", self.lines(session(**why), long=long)[2])
+        self.assertTrue(self.lines(session(plugins={"handoff@m": "0.7.0"}))[2].endswith(" · work · 2.1.346"))
+
+
+class UsageLine(unittest.TestCase):
+    """The same words, rounding and rules as plugins/usage-line/hooks/format.ts."""
+    NOW = 1_800_000_000.0
+
+    def line(self, five=None, seven=None, age=None, color=False, width=120, account="work"):
+        """five and seven: the percentage of a window, and how long until its reset."""
+        self.addCleanup(setattr, cs.C, "on", cs.C.on)
+        cs.C.on = color
+        windows = {kind: {"percent": w[0], "resets_at": None if w[1] is None else self.NOW + w[1]}
+                   for kind, w in (("five_hour", five), ("seven_day", seven)) if w}
+        usage = {"read_at": None if age is None else self.NOW - age, "windows": windows} if windows else None
+        return cs.draw({"generated": self.NOW, "active_account": account, "usage": usage}, "usage", width)
+
+    def test_both_windows_and_the_age(self):
+        both = {"five": (64, 1249), "seven": (92, 360_300), "age": 401}
+        self.assertEqual(self.line(**both), "Claude sessions · work · Usage: H 64% (20m 49s) | W 92% (4d 4h) | 6m 41s ago")
+        self.assertEqual(self.line(**both, width=60), "Claude sessions · work\n  Usage: H 64% (20m 49s) | W 92% (4d 4h) | 6m 41s ago")
+        bar = "\033[38;5;248m | \033[0m"
+        self.assertEqual(self.line(**both, color=True), (
+            "\033[1mClaude sessions\033[0m · \033[1;36mwork\033[0m · Usage: "
+            f"\033[38;5;138mH\033[0m \033[38;5;180m64%\033[0m \033[38;5;248m(20m 49s)\033[0m{bar}"
+            f"\033[38;5;138mW\033[0m \033[38;5;167m92%\033[0m \033[38;5;248m(4d 4h)\033[0m{bar}"
+            "\033[97m6m 41s\033[0m\033[38;5;138m ago\033[0m"))
+
+    def test_the_color_of_each_threshold(self):
+        for percent, code, shown in ((49, 97, 49), (49.5, 97, 50), (50, "38;5;180", 50), (75, "38;5;173", 75), (90, "38;5;167", 90)):
+            self.assertIn(f" \033[{code}m{shown}%\033[0m ", self.line((percent, 60), color=True))
+
+    def test_what_is_not_known_or_not_open(self):
+        for windows, shown in ((((64, 0), (92, 59)), "H N/A | W 92% (59s)"),    # past its reset
+                               (((0, None), (12, None)), "H N/A | W 12%"),        # no reset: open only when used
+                               ((None, (0, 86_400)), "W 0% (1d 0h)"), (((66.5, 32_340),), "H 67% (8h 59m)"), ((), "unknown")):
+            self.assertEqual(self.line(*windows), f"Claude sessions · work · Usage: {shown}")
+        self.assertEqual(self.line(account=None), "Claude sessions · Usage: unknown")
+        self.assertIn("H\033[0m \033[38;5;248mN/A\033[0m", self.line((64, -1), color=True))
+
+
+class UsageSources(unittest.TestCase):
+    AT, RESET = 1_798_134_076, "2026-12-24T17:50:00.000Z"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.store = self.home / ".claude/plugins/store"
+        self.store.mkdir(parents=True)
+        (self.home / ".claude/sessions").mkdir()
+
+    def kept(self, percent, at=AT, market="m", account="a-1"):
+        """What usage-line keeps."""
+        limits = [{"kind": "five_hour", "percentUsed": percent, "resetsAt": self.RESET, "readAt": 5}]
+        (self.store / f"usage-line_{market}-0a1b.json").write_text(json.dumps({f"usage:{account}": {"limits": limits, "readAt": at * 1000}}))
+
+    def cached(self, percent, at=AT, account="a-1"):
+        """What Claude Code keeps."""
+        return {"cachedUsageUtilization": {"accountUuid": account, "fetchedAtMs": at * 1000, "utilization": {
+            "five_hour": {"utilization": percent, "resets_at": "2026-12-24T17:50:00+00:00"}, "seven_day_opus": None}}}
+
+    def usage(self, state=None, account="a-1"):
+        with mock.patch.object(cs, "PLUGINS_DIR", self.store.parent):
+            return cs.account_usage(state or {}, account)
+
+    def percent(self, *args):
+        return (self.usage(*args) or {"windows": {"five_hour": {"percent": None}}})["windows"]["five_hour"]["percent"]
+
+    def test_the_newest_reading_of_this_account(self):
+        self.assertIsNone(self.usage())
+        same = {"read_at": self.AT, "windows": {"five_hour": {"percent": 77, "resets_at": 1_798_134_600}}}
+        self.assertEqual(self.usage(self.cached(77)), same)                # without usage-line
+        self.assertIsNone(self.usage(self.cached(77, account="b-2")))
+        self.kept(12, account="b-2")
+        self.kept(99, at=self.AT + 9, market="inline")                     # a copy under test
+        self.assertEqual(self.percent(self.cached(77)), 77)
+        self.kept(77)
+        self.assertEqual(self.usage(), same)
+        self.assertEqual(self.percent(self.cached(50, at=self.AT - 9)), 77)
+        self.assertEqual(self.percent(self.cached(50, at=self.AT + 9)), 50)
+        self.kept(88, at=self.AT + 5, market="other")
+        self.assertEqual(self.percent(), 88)
+        undated = self.cached(50)
+        del undated["cachedUsageUtilization"]["fetchedAtMs"]
+        self.assertEqual(self.percent(undated), 88)
+        self.assertIsNone(self.usage(self.cached(50), None))               # nobody signed in
+
+    def test_what_is_of_another_kind_counts_as_missing(self):
+        f = self.store / "usage-line_m-0a1b.json"
+        odd = (None, True, 5, "x", [], [5], {}, {"a": 1}, float("nan"), 10 ** 400)
+        for x in odd:
+            with self.subTest(str(x)[:9]):
+                for value in (x, {"usage:a-1": x}, {"usage:a-1": {"limits": x, "readAt": 5}}, {"usage:a-1": {"limits": [x, {"kind": x}]}}):
+                    f.write_text(json.dumps(value))
+                    self.assertIsNone(self.usage({"cachedUsageUtilization": x}))
+                    self.assertIsNone(self.usage({"cachedUsageUtilization": {"accountUuid": "a-1", "utilization": x}}))
+                f.write_text(json.dumps({"usage:a-1": {"readAt": None if x == 5 else x, "limits": [
+                    {"kind": "five_hour", "percentUsed": 66, "resetsAt": x}, {"kind": "seven_day", "percentUsed": None if x == 5 else x}]}}))
+                self.assertEqual(self.usage(), {"read_at": None, "windows": {"five_hour": {"percent": 66, "resets_at": None}}})
+        for date in ("2026-13-45T00:00:00Z", "0001-01-01T00:00:00", "9999-12-31T23:59:59-23:59", ""):
+            self.assertIn(type(cs.epoch(date)), (float, type(None)))
+        f.write_text("{")
+        self.assertIsNone(self.usage())
+
+    def test_the_option(self):
+        def run(*args):
+            r = subprocess.run(["python3", "-B", str(SCRIPT), "--offline", *args], capture_output=True, text=True, timeout=15,
+                               env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+            return r.stdout if r.returncode == 0 else r.returncode
+
+        (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "a-1", "displayName": "work"}}))
+        self.assertEqual(run("-u"), "Claude sessions · work · Usage: unknown\n")
+        self.assertIsNone(json.loads(run("--json"))["usage"])
+        self.kept(66.5, at=int(time.time()) - 7300)
+        line = run("--usage")
+        self.assertRegex(line, r"^Claude sessions · work · Usage: H (67% \(.+\)|N/A) \| 2h 1m ago\n$")
+        self.assertEqual(json.loads(run("-u", "--json"))["usage"]["windows"], {"five_hour": {"percent": 66.5, "resets_at": 1_798_134_600}})
+        self.assertIn("─\nClaude sessions · work · Usage: H ", run("--views", "list,usage"))
+        for other in (["-s"], ["-l"], ["-p"], ["-o"], ["--views", "list"]):
+            self.assertEqual(run("-u", *other), 2, other)
 
 
 class PluginsTable(unittest.TestCase):
@@ -783,6 +904,25 @@ class AutoRefresh(unittest.TestCase):
         (self.sessions / f"{self.pids[0]}.json").unlink()
         self.until("· 1 open ·")
         self.assertNotIn("One", self.screen())
+
+    def test_a_new_reading_of_the_usage_shows_with_no_sweep(self):
+        store = self.home / ".claude/plugins/store"
+        store.mkdir(parents=True)
+        (self.home / ".claude.json").write_text('{"oauthAccount": {"accountUuid": "a-1", "displayName": "work"}}')
+
+        def read(percent):
+            new, now = store / "new.tmp", time.time()
+            new.write_text(json.dumps({"usage:a-1": {"readAt": now * 1000, "limits": [
+                {"kind": "seven_day", "percentUsed": percent, "resetsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 90_000))}]}}))
+            new.replace(store / "usage-line_m-0a1b.json")
+
+        read(40)
+        self.start("-a", "--views", "short,usage", setup="cs.SWEEP = 1000")
+        self.until("─{80}\nClaude sessions · work · Usage: W 40% .1d 0h. . \\d+s ago")
+        first = int(re.search(r"(\d+)s ago", self.screen())[1])
+        self.until(f" ({first + 2}|{first + 3})s ago")    # the age moves on with nothing read
+        read(41)
+        self.until("Usage: W 41% .1d ")
 
     def test_the_ages_move_on_with_nothing_read(self):
         self.write(self.pids[0], "One", "idle", ago=10)

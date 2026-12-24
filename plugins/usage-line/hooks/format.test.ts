@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { accountName, accountOf, colorFor, effortName, effortOfCommand, mergeLimits, modelName, roomNeeded, statusOf, textOf, tokens, until, viewOf } from './format'
+import { accountName, accountOf, colorFor, effortName, effortOfCommand, mergeLimits, mergeUsage, modelName, roomNeeded, statusOf, textOf, tokens, until, usageBefore, usageIn, viewOf } from './format'
 import type { Limit, Line } from '../types'
 
 const HOUR = 3_600_000
@@ -93,7 +93,62 @@ test('a stale reading never replaces a newer one, in either order', () => {
   expect(mergeLimits(fresh, old)).toEqual(fresh)
 })
 
-test('usage set back before its reset wins over the higher one read earlier, in either order', () => {
+/** The same readings in every order. */
+function orders<T> (all: readonly T[]): T[][] {
+  return all.length < 2 ? [[...all]] : all.flatMap((one, i) => orders(all.filter((_, j) => j !== i)).map(rest => [one, ...rest]))
+}
+const MINUTE = 60_000
+/** A reading of a week that resets in 50 hours: how much was used, how many minutes ago, and its reset's drift. */
+const week = (percentUsed: number, minutesAgo?: number, driftMs = 0): Limit[] =>
+  [{ kind: 'seven_day', percentUsed, resetsAt: at(50 * HOUR + driftMs), ...(minutesAgo === undefined ? {} : { readAt: NOW - minutesAgo * MINUTE }) }]
+/** What each order of these readings comes to: one winner, whatever the order. */
+const winnerOf = (...readings: Limit[][]) => {
+  const found = new Set(orders(readings).map(order => JSON.stringify(mergeLimits(...order))))
+  expect(found.size).toBe(1)
+  return JSON.parse([...found][0]!) as Limit[]
+}
+
+test('inside one window the highest reading wins, with its own date, whatever the order', () => {
+  expect(winnerOf(week(59, 0), week(60, 4), week(41, 9), week(58, 2))).toEqual(week(60, 4))
+  // As high at two moments: the last of them.
+  expect(winnerOf(week(60, 0), week(60, 4), week(59, 1))).toEqual(week(60, 0))
+})
+
+test('resets up to a minute apart are of one window, on either side of a minute; further apart, of two', () => {
+  expect(winnerOf(week(40, 0, 100), week(60, 4, -100), week(50, 2, 30_000))).toEqual(week(60, 4, -100))
+  expect(winnerOf(week(40, 0, 60_000), week(60, 4))).toEqual(week(60, 4))
+  expect(winnerOf(week(40, 0, 60_001), week(60, 4))).toEqual(week(40, 0, 60_001))
+  // With no reset, one window too; but not the same as one that names it.
+  const open = (percentUsed: number, minutesAgo: number): Limit[] => [{ kind: 'seven_day', percentUsed, readAt: NOW - minutesAgo * MINUTE }]
+  expect(winnerOf(open(3, 0), open(5, 1))).toEqual(open(5, 1))
+  expect(winnerOf(open(3, 0), week(60, 1))).toEqual(open(3, 0))
+})
+
+test('a lower figure wins only when it is over ten minutes newer, and by more than the rounding', () => {
+  expect(winnerOf(week(40, 0), week(60, 10))).toEqual(week(60, 10))
+  expect(winnerOf(week(40, 0), week(60, 11))).toEqual(week(40, 0))
+  // One point below is how the two sources round the same usage.
+  expect(winnerOf(week(59, 0), week(60, 11))).toEqual(week(60, 11))
+  expect(winnerOf(week(58, 0), week(60, 11))).toEqual(week(58, 0))
+})
+
+test('a record holds the windows that win and the last time a response reported any; anything else, none', () => {
+  const [old, later] = [{ limits: week(60, 4), readAt: NOW - 4 * MINUTE }, { limits: week(59, 0), readAt: NOW }]
+  expect(mergeUsage(old, later)).toEqual({ limits: week(60, 4), readAt: NOW })
+  expect(mergeUsage(old, { limits: [] })).toEqual(old)
+  expect(mergeUsage({ limits: week(60) })).toEqual({ limits: week(60) })
+  expect(usageIn(JSON.parse(JSON.stringify(old)))).toEqual(old)
+  for (const value of [undefined, null, 'x', [], { limits: 'x' }]) expect(usageIn(value)).toEqual({ limits: [] })
+})
+
+test('the first record of an account takes from the older versions only the windows with a date', () => {
+  const fiveHour = { kind: 'five_hour', percentUsed: 9, resetsAt: at(HOUR), readAt: NOW }
+  expect(usageBefore([fiveHour, ...week(26)], NOW)).toEqual({ limits: [fiveHour], readAt: NOW })
+  expect(usageBefore(week(26), NOW)).toEqual({ limits: [] })
+  expect(usageBefore(undefined, undefined)).toEqual({ limits: [] })
+})
+
+test('usage set back before its reset wins over the higher one read long before, in either order', () => {
   const before = [{ kind: 'seven_day', percentUsed: 99, resetsAt: at(50 * HOUR), readAt: NOW - HOUR }]
   const undated = [{ kind: 'seven_day', percentUsed: 99, resetsAt: at(50 * HOUR) }]
   const after = [{ kind: 'seven_day', percentUsed: 2, resetsAt: at(50 * HOUR), readAt: NOW }]
@@ -103,7 +158,7 @@ test('usage set back before its reset wins over the higher one read earlier, in 
   expect(mergeLimits(after, undated)).toEqual(after)
 })
 
-test('the last read wins whatever its reset, and one with no date loses to any that has it, in either order', () => {
+test('the last read of another window wins whatever its reset, and one with no date loses to any that has it, in either order', () => {
   // The reset was moved earlier, or the other reading was of another account: either way it is past.
   const last = [{ kind: 'seven_day', percentUsed: 84, resetsAt: at(35 * HOUR), readAt: NOW }]
   const undated = [{ kind: 'seven_day', percentUsed: 26, resetsAt: at(129 * HOUR) }]
@@ -128,11 +183,14 @@ test('readings of the same moment, or with no date, settle on the same one in an
   }
 })
 
-test('a new window wins over the last one, however used that was', () => {
+test('a new window starts from its own figure, however used the last one was', () => {
   const ending = [{ kind: 'five_hour', percentUsed: 95, resetsAt: at(-HOUR) }]
   const next = [{ kind: 'five_hour', percentUsed: 3, resetsAt: at(4 * HOUR) }]
   expect(mergeLimits(next, ending)).toEqual(next)
   expect(mergeLimits(ending, next)).toEqual(next)
+  // Read within the same minutes, right before and after the reset.
+  const [before, after] = [week(95, 1, -50 * HOUR), week(0, 0, 100 * HOUR)]
+  expect(winnerOf(before, after, week(94, 0.5, -50 * HOUR))).toEqual(after)
 })
 
 test('a reading that lacks a window keeps the one known before', () => {

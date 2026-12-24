@@ -1,6 +1,6 @@
 import type { SessionRateLimit } from 'claude-code'
 
-import type { Account, Limit, Line } from '../types'
+import type { Account, Limit, Line, Usage } from '../types'
 
 export const WINDOWS = ['five_hour', 'seven_day']
 const LABELS: Record<string, string> = { five_hour: 'H', seven_day: 'W' }
@@ -149,27 +149,65 @@ export const windowsOf = (rateLimits: readonly SessionRateLimit[], readAt?: numb
 
 const resetOf = (limit: Limit) => (limit.resetsAt === undefined ? 0 : Date.parse(limit.resetsAt) || 0)
 
+// Two readings are of the same window when their resets are this close: the engine and the login record
+// give the same reset some seconds apart.
+const SAME_WINDOW_MS = 60_000
+// A lower figure of the same window wins only when it is this much newer: then the usage was set back (a change of plan).
+const SETBACK_MS = 10 * 60_000
+// The usage endpoint and the headers of a response round the same usage up to this many points apart.
+const ROUNDING = 1
+
 /**
- * Of two readings of one window, the newer: the last read wins, whatever their resets, since both the
- * usage and the reset can be set back (a change of plan); one with no date loses to any that has it.
- * Readings of the same moment, or both with no date, go by the later reset, then by the higher usage:
- * compared exactly, as a margin between resets would make three readings settle by their order.
+ * The reading that wins among those of one window kind. One with no date loses to any that has it. The newest (at the
+ * same moment, the later reset, then the higher usage) says which window is the current one: one that has just opened
+ * starts from its own figure. Usage only grows inside a window, so among the readings of that window the highest wins,
+ * with its own date; one from over `SETBACK_MS` before the newest counts only when it is above it by no more than the
+ * rounding. It depends on the set of readings alone, never on their order.
  */
-function newer (a: Limit, b: Limit): Limit {
-  const gap = (b.readAt ?? 0) - (a.readAt ?? 0) || resetOf(b) - resetOf(a) || b.percentUsed - a.percentUsed
-  return gap >= 0 ? b : a
+function winner (readings: readonly Limit[]): Limit | undefined {
+  const isDated = readings.some(({ readAt }) => readAt !== undefined)
+  const known = isDated ? readings.filter(({ readAt }) => readAt !== undefined) : [...readings]
+  const byDate = (a: Limit, b: Limit) => (b.readAt ?? 0) - (a.readAt ?? 0)
+  const byReset = (a: Limit, b: Limit) => resetOf(b) - resetOf(a)
+  const byUsage = (a: Limit, b: Limit) => b.percentUsed - a.percentUsed
+  const newest = known.sort((a, b) => byDate(a, b) || byReset(a, b) || byUsage(a, b))[0]
+  if (newest === undefined) return undefined
+  return known
+    .filter(limit => Math.abs(resetOf(limit) - resetOf(newest)) <= SAME_WINDOW_MS)
+    .filter(limit => byDate(limit, newest) <= SETBACK_MS || limit.percentUsed <= newest.percentUsed + ROUNDING)
+    // The last comparison only tells apart two spellings of one reset, so that no order of the readings shows.
+    .sort((a, b) => byUsage(a, b) || byDate(a, b) || byReset(a, b) || (b.resetsAt ?? '').localeCompare(a.resetsAt ?? ''))[0]
 }
 
 /**
- * Every window from all the readings given, each at its newest. It depends on no order, so
- * two sessions merging what each other stored settle on the same windows instead of taking turns, and
- * a reading that lacks a window leaves the one known before in place.
+ * Every window from all the readings given, each at the one that wins; a reading that lacks a window leaves the others'
+ * in place. To merge in steps is not to merge at once (the newest of three may be lost in the first step), so each
+ * reading goes into the shared record once, and every session shows that record.
  */
 export function mergeLimits (...readings: readonly (readonly Limit[])[]): Limit[] {
-  return WINDOWS.flatMap(kind => {
-    const found = readings.flatMap(reading => reading.filter(limit => limit.kind === kind))
-    return found.length === 0 ? [] : [found.reduce(newer)]
-  })
+  return WINDOWS.flatMap(kind => winner(readings.flatMap(reading => reading.filter(limit => limit.kind === kind))) ?? [])
+}
+
+/** The windows of all these readings, merged, and the last time a response reported any. */
+export function mergeUsage (...readings: readonly Usage[]): Usage {
+  const times = readings.flatMap(({ readAt }) => readAt ?? [])
+  return { limits: mergeLimits(...readings.map(({ limits }) => limits)), ...(times.length > 0 ? { readAt: Math.max(...times) } : {}) }
+}
+
+/** What the store holds as an account's record; no windows when it is unset or something else. */
+export function usageIn (value: unknown): Usage {
+  if (!isRecord(value) || !Array.isArray(value.limits)) return { limits: [] }
+  return { limits: value.limits as Limit[], ...(typeof value.readAt === 'number' ? { readAt: value.readAt } : {}) }
+}
+
+/**
+ * The first record of an account, from what versions up to 0.6.2 keep of it (its windows, and apart their age): only the
+ * windows that have a date, since one with none may be another account's.
+ */
+export function usageBefore (limits: unknown, readAt: unknown): Usage {
+  const dated = usageIn({ limits, readAt })
+  dated.limits = mergeLimits(dated.limits.filter(limit => typeof limit.readAt === 'number'))
+  return dated.limits.length > 0 ? dated : { limits: [] }
 }
 
 /** One percentage on the line; `percent` null for a window that is not open (`N/A`). */

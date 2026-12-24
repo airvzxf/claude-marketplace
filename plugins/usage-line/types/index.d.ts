@@ -5,6 +5,12 @@
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string; readAt?: number }
 
 /**
+ * An account's windows and when a response last reported them (ms since the epoch, absent when unknown): a
+ * reading of this session, or the record of the account that every session shares.
+ */
+export type Usage = { limits: Limit[]; readAt?: number }
+
+/**
  * The account signed in on disk: its id, its address and, where the login record keeps one, the
  * windows it last fetched for that account (`readAt`, ms since the epoch).
  */

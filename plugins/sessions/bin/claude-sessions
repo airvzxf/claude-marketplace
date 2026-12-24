@@ -7,8 +7,9 @@
                                plugin per session
   claude-sessions -o           that table, only the sessions and the columns with
                                a restart pending
+  claude-sessions -u           one line: the usage of the account signed in now
   claude-sessions --json       machine-readable output (for scripts/plugins)
-  claude-sessions --views list,short,outdated
+  claude-sessions --views list,usage,short,outdated
                                several of these, one below the other
   claude-sessions -a           stay open and redraw when something changes, with
                                any of the views above (Ctrl-C to stop)
@@ -17,8 +18,9 @@
                                only sessions whose cwd is PATH (default: .) or below
 
 The data comes from Claude Code's own state files (~/.claude/sessions,
-~/.claude/projects transcripts). They are undocumented internals, so every
-field is read defensively and shown as '-' when missing.
+~/.claude/projects transcripts), and the usage from what the usage-line plugin
+keeps. They are undocumented internals, so every field is read defensively and
+shown as '-' when missing.
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ import argparse
 import functools
 import itertools
 import json
+import math
 import os
 import re
 import select
@@ -38,9 +41,10 @@ import textwrap
 import time
 import tty
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -55,7 +59,7 @@ CHECK_EVERY = 6 * 3600        # ask the release server at most every 6 h
 CHECK_TIMEOUT = 2
 TAIL_BYTES = 8 << 20          # read at most the last 8 MB of a transcript
 SHELLS = {"zsh", "bash", "sh", "fish", "dash"}
-VIEWS = ("list", "long", "short", "plugins", "outdated")
+VIEWS = ("list", "long", "short", "plugins", "outdated", "usage")
 STATUS_ORDER = {"waiting": 0, "busy": 1, "background": 2, "idle": 3}
 
 
@@ -369,6 +373,54 @@ def accounts() -> dict[str, dict]:
     return out
 
 
+USAGE_WINDOWS = {"five_hour": "H", "seven_day": "W"}
+
+
+def number(value) -> float | None:
+    """A number, None for anything else: JSON also brings true, NaN and what no float can hold."""
+    return value if type(value) in (int, float) and abs(value) < 1e15 else None
+
+
+def epoch(value) -> float | None:
+    """The seconds of an ISO date, None for anything else."""
+    try:    # a final Z only since Python 3.11
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def reading(windows: dict, used: str, reset: str, read_at) -> dict | None:
+    """What a record tells of each window, None when it tells of none."""
+    found = {}
+    for kind in USAGE_WINDOWS:
+        w = inner(windows, kind)
+        if number(w.get(used)) is not None:
+            found[kind] = {"percent": w[used], "resets_at": epoch(w.get(reset))}
+    return {"read_at": (number(read_at) or 0) / 1000 or None, "windows": found} if found else None
+
+
+def account_usage(state: dict, uuid: str | None) -> dict | None:
+    """The newest reading of an account's usage: the one that the usage-line
+    plugin keeps for every session or, for who does not have it, the one that
+    Claude Code keeps, which can be days old."""
+    if not uuid:
+        return None
+    found = []
+    for f in (PLUGINS_DIR / "store").glob("usage-line_*.json"):
+        if f.name.startswith("usage-line_inline-"):    # from --plugin-dir: a test may have made it up
+            continue
+        data = read_json(f)
+        record = inner(data if isinstance(data, dict) else {}, f"usage:{uuid}")
+        limits = record.get("limits")
+        windows = {x["kind"]: x for x in (limits if isinstance(limits, list) else ())
+                   if isinstance(x, dict) and isinstance(x.get("kind"), str)}
+        found.append(reading(windows, "percentUsed", "resetsAt", record.get("readAt")))
+    cached = inner(state, "cachedUsageUtilization")
+    if cached.get("accountUuid") == uuid:
+        found.append(reading(inner(cached, "utilization"), "utilization", "resets_at", cached.get("fetchedAtMs")))
+    return max(filter(None, found), key=lambda r: r["read_at"] or 0, default=None)
+
+
 def vkey(v: str):
     return tuple(int(x) if x.isdecimal() else 0 for x in re.split(r"[.-]", v or "0"))
 
@@ -593,7 +645,7 @@ def collect(project: str | None, offline: bool = False) -> dict:
     return {"generated": time.time(), "newest_installed": newest,
             "released": released, "channel": update_channel(),
             "update_available": bool(released and newest and vkey(released) > vkey(newest)),
-            "active_account": active_name, "offline": offline,
+            "active_account": active_name, "usage": account_usage(state, active_uuid), "offline": offline,
             "plugins": installed_plugins(), "sessions": sessions}
 
 
@@ -735,7 +787,7 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
         return f"{mark} " + "".join(C.w(code, sign) + " " for sign, code in
                                     [STATUS_STYLE.get(x["status"], ("0", "?"))[::-1], *filter(None, mine)])
 
-    if short:    # no blank line below the header
+    if short:
         for x, mine in zip(ss, marks):
             left = start(x, mine)
             right = f"{ago(x['status_since'], now):>3}"
@@ -744,7 +796,6 @@ def render(data: dict, long: bool, width: int, short: bool = False) -> str:
             out.append(left + body + " " * pad + C.w("90", right))
         return "\n".join(out)
 
-    out.append("")
     for x, mine in zip(ss, marks):
         code = STATUS_STYLE.get(x["status"], ("0", "?"))[0]
         status = x["status"] + (f" ({x['waiting_for']})" if x["waiting_for"] else "")
@@ -860,7 +911,56 @@ def render_plugins(data: dict, width: int, only_pending: bool = False) -> str:
     return "\n\n".join(out)
 
 
+# The colors of usage-line: the letters and "ago", what stays behind, and a percentage from each figure up.
+ROSE, MUTED, WHITE = "38;5;138", "38;5;248", "97"
+USED = ((90, "38;5;167"), (75, "38;5;173"), (50, "38;5;180"))
+
+
+def until(seconds: float) -> str:
+    """How long until a window resets, or since it was read: two units, not the one of ago()."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60}s"
+    if s < 86400:
+        return f"{s // 3600}h {s % 3600 // 60}m"
+    return f"{s // 86400}d {s % 86400 // 3600}h"
+
+
+def render_usage(data: dict, width: int) -> str:
+    """The usage of the account signed in now. The person sees it next to the
+    line of usage-line, so both say the same: its words, rounding and rules."""
+    now, usage = data["generated"], data["usage"] or {"windows": {}, "read_at": None}
+    parts, times = [], []
+    for kind, w in usage["windows"].items():
+        left = None if w["resets_at"] is None else w["resets_at"] - now
+        # Past its reset, or with none and nothing used, no window is open until the next request.
+        is_open = w["percent"] > 0 if left is None else left > 0
+        if is_open:
+            code = next((code for least, code in USED if w["percent"] >= least), WHITE)
+            part = C.w(code, f"{math.floor(w['percent'] + 0.5)}%")    # round() would take a half to the even one
+            if left is not None:
+                times.append(until(left))
+                part += " " + C.w(MUTED, f"({times[-1]})")
+        else:
+            part = C.w(MUTED, "N/A")
+        parts.append(C.w(ROSE, USAGE_WINDOWS[kind]) + " " + part)
+    if usage["read_at"] is not None:
+        times.append(until(now - usage["read_at"]))
+        parts.append(C.w(WHITE, times[-1]) + C.w(ROSE, " ago"))
+    head = [C.w("1", "Claude sessions")]
+    if data["active_account"]:
+        head.append(C.w("1;36", data["active_account"]))
+    # With each time at its widest ("59m 59s"), the line does not break and join again as the seconds go by.
+    spare = " " * sum(max(0, 7 - len(t)) for t in times)
+    line = "Usage: " + (C.w(MUTED, " | ").join(parts) or "unknown") + spare
+    return "\n".join(header([*head, line], [], width)).rstrip()
+
+
 def draw(data: dict, view: str, width: int) -> str:
+    if view == "usage":
+        return render_usage(data, width)
     if view == "outdated":
         data = {**data, "sessions": [x for x in data["sessions"] if outdated(x, data["plugins"])]}
         if not data["sessions"]:
@@ -930,7 +1030,7 @@ def repaint(text: str, shown: list[str], rows: int) -> tuple[str, list[str]]:
 def auto_refresh(views: list[str], project: str | None, offline: bool) -> None:
     """Redraw when a state file changes, and every SWEEP seconds for the rest.
     The ages move on every second, with what was read before."""
-    fd = watch_files(CLAUDE_DIR / "sessions", PLUGINS_DIR)
+    fd = watch_files(CLAUDE_DIR / "sessions", PLUGINS_DIR, *([PLUGINS_DIR / "store"] if "usage" in views else []))
     sweep = BLIND_SWEEP if fd is None else SWEEP
     out, keys = sys.stdout, sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
     before = termios.tcgetattr(keys) if keys is not None else None
@@ -988,6 +1088,8 @@ def main() -> None:
                       help="one line per session")
     form.add_argument("-p", "--plugins", action="store_true",
                       help="a table: the version of Claude Code and of each plugin per session")
+    form.add_argument("-u", "--usage", action="store_true",
+                      help="one line: the usage of the account signed in now")
     ap.add_argument("-o", "--outdated", action="store_true",
                     help="like -p, only the sessions and the columns with a restart pending: an older "
                          "version, or a plugin reloaded and not restarted (*)")
@@ -1004,14 +1106,14 @@ def main() -> None:
     ap.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
     a = ap.parse_args()
-    if a.outdated and (a.short or a.long):
-        ap.error("argument -o/--outdated: not allowed with -s/--short or -l/--long")
-    if a.views and (a.long or a.short or a.plugins or a.outdated or a.json):
-        ap.error("argument --views: not allowed with -l, -s, -p, -o or --json")
+    if a.outdated and (a.short or a.long or a.usage):
+        ap.error("argument -o/--outdated: not allowed with -s/--short, -l/--long or -u/--usage")
+    if a.views and (a.long or a.short or a.plugins or a.usage or a.outdated or a.json):
+        ap.error("argument --views: not allowed with -l, -s, -p, -u, -o or --json")
     if a.auto_refresh and (a.json or a.watch is not None):
         ap.error("argument -a/--auto-refresh: not allowed with --json or --watch")
     views = a.views or ["outdated" if a.outdated else "plugins" if a.plugins else
-                        "short" if a.short else "long" if a.long else "list"]
+                        "usage" if a.usage else "short" if a.short else "long" if a.long else "list"]
 
     if not (CLAUDE_DIR / "sessions").is_dir():
         die(f"no session directory at {CLAUDE_DIR / 'sessions'}")

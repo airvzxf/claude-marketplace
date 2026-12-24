@@ -80,7 +80,6 @@ CI checks it with Claude Code 2.1.353; a version that lacks the `session.state` 
 ```
 Claude sessions · 3 open · 1 waiting · 1 busy · 1 idle · account work · v2.1.332
   ⟳v 1 version restart · ⟳p 1 plugin restart · ⚠ 1 started on another account
-
   ◆ ⟳v ⟳p api · Fix the retry loop waiting (input needed)                    41210 9b1c02aa   2m
     ~/projects/api · Opus 5.5 high · work · ⟳ 2.1.331 · ⟳ 1 plugin · bg 1
 ▶ ● docs · Install guide busy                                               51877 d4e5f6a7   5s
@@ -93,6 +92,7 @@ Claude sessions · 3 open · 1 waiting · 1 busy · 1 idle · account work · v2
 - `/sessions -l`: a third line with the session's summary, or the last prompt (`»`).
 - `/sessions -p`: a table of the versions each session runs (rows): Claude Code in the first column, then each plugin. The first row under the header has the installed versions. What waits for a restart has the color of its sign; the rest are dim. A `*` (`0.3.0 *`) is a plugin that you reloaded and that still holds its previous version. Without color, a `⟳` follows each version that is not the installed one. A project with an older install of its own stays marked until you update that one. Columns that do not fit the terminal go in a second table below.
 - `/sessions -o`: the same table with only the sessions and the columns where a restart is pending.
+- `/sessions -u`: one line with the usage of the account signed in now, in the words of [`usage-line`](#usage-line): `Claude sessions · work · Usage: H 64% (20m 49s) | W 92% (4d 4h) | 6m 41s ago`. `H` is the 5-hour window and `W` the weekly one, each with the time until it resets (`N/A` when none is open), and the end says how long ago a response last reported them. The figures are the last reading of `usage-line`, which all sessions share. Without that plugin, they are what Claude Code last kept: that can be days old, and the age says so. Nothing is asked over the network for it.
 - `/sessions --project`: only the sessions in this folder or below.
 - `/sessions --offline`: never ask the release server; the header says `offline`.
 
@@ -121,8 +121,8 @@ ln -s "$PWD/plugins/sessions/bin/claude-sessions" ~/.local/bin/claude-sessions
 
 There it has three more forms, which `/sessions` does not take:
 
-- `claude-sessions -a` (`--auto-refresh`) stays open and redraws when something changes, until Ctrl-C. Linux tells it when Claude Code writes the state of a session (inotify), so a new status, a name you give or a session that opens or closes shows at once. The rest shows within 5 seconds, when it looks on its own: running commands, background tasks and agents, the model, a title Claude Code writes, a pull request, the plugins a session loaded. It goes with the options above, except `--json`.
-- `claude-sessions --views list,short,outdated` shows several views, one below the other, from one look at the sessions: `list` (the normal one), `long`, `short`, `plugins` and `outdated`. With `-a` it is a panel to leave open: `claude-sessions -a --views list,short,outdated`. With `-a`, what does not fit the height of the terminal is cut, and the last line says how much.
+- `claude-sessions -a` (`--auto-refresh`) stays open and redraws when something changes, until Ctrl-C. Linux tells it when Claude Code writes the state of a session (inotify), so a new status, a name you give or a session that opens or closes shows at once, and so does a new reading of `usage-line` where the `usage` view is on screen. The rest shows within 5 seconds, when it looks on its own: running commands, background tasks and agents, the model, a title Claude Code writes, a pull request, the plugins a session loaded. It goes with the options above, except `--json`.
+- `claude-sessions --views list,usage,short,outdated` shows several views, one below the other, from one look at the sessions: `list` (the normal one), `long`, `short`, `plugins`, `outdated` and `usage`. With `-a` it is a panel to leave open: `claude-sessions -a --views list,usage,short,outdated`. With `-a`, what does not fit the height of the terminal is cut, and the last line says how much.
 - `claude-sessions --json` prints the data for scripts, and `--watch N` redraws every N seconds.
 
 ```

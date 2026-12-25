@@ -95,6 +95,9 @@ work:
    a failing check) before doing anything else.
    Its "Lasting facts" are the lasting facts of every earlier session of
    this work.
+   A usage figure or a reset time written in it is of when it was written,
+   maybe of another account: never wait for it nor ask about it. The plugin
+   looks at the usage now, and says so in this text when it matters.
 4. Say in two or three lines where the work stands, what the next step is
    and which words of the original request it serves. Judge that yourself,
    as `Next step serves` is judged in Mode 2, whatever the handoff says: when

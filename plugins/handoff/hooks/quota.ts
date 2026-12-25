@@ -163,6 +163,11 @@ export function quotaNote (quota: Quota, isBoxed: boolean): string {
     'An explicit user instruction to go on in this session overrides this note.'
 }
 
+/** The note for the model when what its session was told is of an account that is no longer the one of the login. */
+export const CHANGED_NOTE = '[quota-guard] The login changed to another account. What this session was told before about a usage ' +
+  'limit (a note, a refusal to resume, the time of a reset) was about the account before and no longer holds: go on with what the ' +
+  'user asked. If the new account gets close to a limit, a new note says so.'
+
 /** The line for the person at the end of a turn, at level 2. */
 export function quotaPersonNote (quota: Quota, isBoxed: boolean): string {
   const reset = quota.window.resetsAt === undefined ? '' : ` It resets in ${spell(quota.window.resetsAt - quota.at)}.`

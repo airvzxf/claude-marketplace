@@ -10,12 +10,13 @@ type Fact = { stamp: string; text: string }
 export type Carried = { text: string; kept: number; added: number[]; retired: number[]; problems: string[] }
 
 const STAMPED = /^\**F(\d+)\**[:.)]?\s+\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
-const NUMBERED = /^\**F(\d+)\**(?:\s*([:.)–—-])\**\s+|\s+(?=[^\p{L}\d]*\p{Lu}))/u
+const NUMBERED = /^\**F(\d+)\**(?:\s*([:.)–—-])\**\s+|\s+(?!\s)(?=[^\p{L}\d]*\p{Lu}))/u
 const STAMP = /^\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
 /** A date and a session, as the plugin writes them; the model sometimes makes up another. */
 const isStamp = (stamp: string | undefined) => /^\d{4}-\d\d-\d\d \w{8}$/.test(stamp ?? '')
-const RETIRE = /^\W*retir(?:ed?|ar?|ad[oa])\s+\**(F\d+(?:(?:[\s,&*]|\b(?:and|y)\b)+F\d+)*)\W*\s*([^]*)$/i
-const NOTHING = /^\W*(none( new)?|n\/a|nothing new|no (new|changes)( lasting)?( facts)?|ningun[oa]|nada( nuevo)?|sin (novedades|cambios|datos( duraderos)? nuevos))\W*$/i
+/** After the numbers, only what separates them from the reason goes: the end of the bold, spaces and one mark. */
+const RETIRE = /^[^\p{L}\p{N}]*retir(?:ed?|ar?|ad[oa])\s+\**(F\d+(?:(?:[\s,&*]|\b(?:and|y)\b)+F\d+)*)\**(?:[:.),–—-]|\s+[:.),–—-](?=\**(?:\s|$)))?(?:\*+(?=\s|$))?\s*([^]*)$/iu
+const NOTHING = /^[^\p{L}\p{N}]*(none( new)?|n\/a|nothing new|no (new|changes)( lasting)?( facts)?|ningun[oa]|nada( nuevo)?|sin (novedades|cambios|datos( duraderos)? nuevos))[^\p{L}\p{N}]*$/iu
 
 const keyOf = (text: string) => text.replace(/\s+/g, ' ').trim().replace(/\.$/, '').toLowerCase()
 
@@ -34,16 +35,52 @@ function itemsOf (handoff: string): string[] {
 /** The number the plugin gave an item; 0 without one. */
 const numberOf = (item: string) => Number(STAMPED.exec(item)?.[1] ?? 0)
 
+/** The numbers an item retires; none when it is not a `retire` line. */
+const retiredBy = (item: string) => [...(RETIRE.exec(item)?.[1] ?? '').matchAll(/\d+/g)].map(id => Number(id[0]))
+
+/** The texts of the facts of the sources, as `keyOf` gives them, by their length. */
+type Texts = ReadonlyMap<number, ReadonlySet<string>>
+const QUOTE = '(was: '
+
+/**
+ * Where the quote at the end of a `retire` line starts, if it has one. The reason and the fact can have a `(was: ` of
+ * their own, so it is the one whose text is a fact of the sources. When none is, in a line of the plugin it is the first;
+ * in one of the model, the last that nothing closes before the end: `(was: 8) changed (today)` has none.
+ */
+function quoteOf (line: string, isOurs: boolean, texts: Texts): number | undefined {
+  if (!line.endsWith(')')) return undefined
+  // The key of the line ends with the key of each quote, in the same order. Only one as long as a fact is looked up, so a
+  // line with thousands of them is read once.
+  const key = keyOf(line.slice(0, -1))
+  let at = -1
+  for (const { index } of line.matchAll(/\(was:\s/gi)) {
+    at = key.indexOf(QUOTE, at + 1)
+    if (at >= 0 && texts.get(key.length - at - QUOTE.length)?.has(key.slice(at + QUOTE.length))) return index
+  }
+  if (isOurs) return /\(was: /.exec(line)?.index
+  const open: number[] = []
+  for (const { 0: mark, index } of line.slice(0, -1).matchAll(/[()]/g)) {
+    if (mark === '(') open.push(index)
+    else open.pop()
+  }
+  return open.filter(start => line.startsWith(QUOTE, start)).at(-1)
+}
+
 /**
  * What an item retires, when it is a `retire` line. `was` is the text of the fact, only in a line as the plugin
  * writes it: in one of the model the number decides, whatever text it quotes.
  */
-function retireOf (item: string): { ids: number[]; why: string; was: string | undefined } | undefined {
-  const match = RETIRE.exec(item)
-  if (!match) return undefined
-  const ids = [...match[1]!.matchAll(/\d+/g)].map(id => Number(id[0]))
-  const was = /\s*\(was: ([^]*)\)$/.exec(match[2]!)
-  return { ids, why: match[2]!.slice(0, was?.index).trim(), was: /^retired F\d+: /.test(item) ? was?.[1] : undefined }
+function retireOf (item: string, texts: Texts): { ids: number[]; why: string; was: string | undefined } | undefined {
+  const line = RETIRE.exec(item)?.[2]
+  if (line === undefined) return undefined
+  const isOurs = /^retired F\d+: /.test(item)
+  const quote = quoteOf(line, isOurs, texts)
+  const why = line.slice(0, quote).trim()
+  return {
+    ids: retiredBy(item),
+    why: /[\p{L}\p{N}]/u.test(why) ? why : 'no reason given',
+    was: isOurs && quote !== undefined ? line.slice(quote + QUOTE.length, -1) : undefined
+  }
 }
 
 /**
@@ -56,11 +93,32 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
   const facts = new Map<number, Fact>()
   const keys = new Map<string, number>() // the number of each text of `facts`, which holds none twice
   const own = itemsOf(handoff)
-  const given = sources.map(itemsOf)
-  const theirs = new Set(given.flat().flatMap(item => retireOf(item)?.ids ?? numberOf(item)))
+  // `F5 reloads the page` is a fact, not a number: a number has a mark or a capital after it and comes next (`next`):
+  // after `top`, the highest one so far, by no more than the `count` lines of the list. With no fact before it, only a
+  // mark tells: `F1 Score` may be the fact's own words. With a mark, that of a fact retired beside it (`dead`) is one too.
+  const read = (item: string, top: number, count: number, dead?: ReadonlyMap<number, string | undefined>): { id: number | undefined; next?: number | undefined; fact: Fact } => {
+    const stamped = STAMPED.exec(item)
+    if (stamped) return { id: Number(stamped[1]), fact: { stamp: isStamp(stamped[2]) ? stamped[2]! : stamp, text: item.slice(stamped[0].length) } }
+    const numbered = NUMBERED.exec(item)
+    const number = numbered && (top > 0 || numbered[2]) ? Number(numbered[1]) : 0
+    const id = numbered?.[2] && dead?.get(number) !== undefined ? number : undefined
+    const next = number > top && number <= top + count ? number : undefined
+    const text = (id ?? next) === undefined ? item : item.replace(NUMBERED, '')
+    const mark = STAMP.exec(text)
+    return { id, next, fact: { stamp: isStamp(mark?.[1]) ? mark![1]! : stamp, text: mark ? text.slice(mark[0].length) : text } }
+  }
+  // How the lines of a source are read depends on that source alone, so it is the same every time.
+  const given = sources.map(source => {
+    const items = itemsOf(source)
+    const top = Math.max(0, ...items.flatMap(item => [numberOf(item), ...retiredBy(item)]))
+    const lines = items.filter(item => !RETIRE.test(item)).map(item => read(item, top, items.length))
+    return { top, lines: lines.map(({ id, next, fact }) => ({ id: id ?? next, fact })), retires: items.filter(item => RETIRE.test(item)) }
+  })
+  const theirs = new Set(given.flatMap(({ lines, retires }) => [...lines.map(({ id }) => id ?? 0), ...retires.flatMap(retiredBy)]))
   const written = new Set(own.map(numberOf))
+  const gone = new Set(own.flatMap(retiredBy)) // as this handoff writes them
   let free = Math.max(0, ...theirs) + 1
-  const known = Math.max(0, ...theirs, ...written)
+  const known = Math.max(0, ...given.map(({ top }) => top), ...written)
   let last = known
   const retired: number[] = []
   const has = (text: string) => keys.has(keyOf(text))
@@ -72,37 +130,32 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
     keys.set(keyOf(fact.text), number)
     return number
   }
-  const read = (item: string): { id?: number; fact: Fact } => {
-    const stamped = STAMPED.exec(item)
-    if (stamped) return { id: Number(stamped[1]), fact: { stamp: isStamp(stamped[2]) ? stamped[2]! : stamp, text: item.slice(stamped[0].length) } }
-    // `F5 reloads the page` is a fact, not a number: a number has a mark or a capital after it and comes next.
-    // With no fact before it, only a mark tells: `F1 Score` may be the fact's own words.
-    const numbered = NUMBERED.exec(item)
-    const next = numbered && (known > 0 || numbered[2]) ? Number(numbered[1]) : 0
-    const text = next > known && next <= known + own.length ? item.replace(NUMBERED, '') : item
-    const mark = STAMP.exec(text)
-    return { fact: { stamp: isStamp(mark?.[1]) ? mark![1]! : stamp, text: mark ? text.slice(mark[0].length) : text } }
+  const texts = new Map<number, Set<string>>()
+  for (const { fact } of given.flatMap(({ lines }) => lines)) {
+    const key = keyOf(fact.text)
+    texts.set(key.length, (texts.get(key.length) ?? new Set<string>()).add(key))
   }
 
   // The number that this handoff already gives to a text. One both retired and written again has two, and the retired
   // one is that of the fact of `sources`.
   const ours = new Map<string, number>()
   for (const item of own) {
-    const retire = retireOf(item)
+    const retire = retireOf(item, texts)
     const id = retire ? retire.ids[0]! : numberOf(item)
     const text = retire ? retire.was : item.replace(STAMPED, '')
     if (id && text && (retire || !ours.has(keyOf(text)))) ours.set(keyOf(text), id)
   }
 
-  const before = new Set<number>() // retired by an earlier session
+  const before = new Map<number, string | undefined>() // retired by an earlier session, with their text if it is there
   const moved = new Map<number, number>() // numbers that two of the sources gave to different facts
   const others = new Map<string, { id: number | undefined; fact: Fact }>() // those that need another number, or a first one
-  for (const items of given) {
-    const gone = new Set(items.flatMap(item => retireOf(item)?.ids ?? []))
-    for (const id of gone) before.add(id)
-    for (const item of items) {
-      if (retireOf(item)) continue
-      const { id, fact } = read(item)
+  for (const { lines, retires } of given) {
+    const gone = new Set(retires.flatMap(retiredBy))
+    for (const item of retires) {
+      const { ids, was } = retireOf(item, texts)!
+      for (const id of ids) before.set(id, was === undefined ? before.get(id) : keyOf(was))
+    }
+    for (const { id, fact } of lines) {
       const key = keyOf(fact.text)
       if (keys.has(key) || others.has(key) || (id !== undefined && gone.has(id))) continue
       if (id !== undefined && !facts.has(id)) add(fact, id)
@@ -114,9 +167,9 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
     }
   }
   // Those still without a number get the first ones that nobody has, in order. So a fact whose line the model
-  // replaced with `retire F6: <why>` is F6 again, and that line finds it.
+  // replaced with `retire F6: <why>` is F6 again, and that line finds it, also when a new fact was written as F6.
   for (const [key, { id, fact }] of others) {
-    while (facts.has(free) || written.has(free)) free++
+    while (facts.has(free) || (written.has(free) && !gone.has(free))) free++
     add(fact, free)
     const number = keys.get(key)
     if (id !== undefined && number !== undefined) moved.set(id, number)
@@ -124,16 +177,18 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
 
   const problems: string[] = []
   const lines: string[] = []
-  const gone = new Set(own.flatMap(item => retireOf(item)?.ids ?? [])) // as this handoff writes them
+  const dead = new Map<number, string | undefined>() // the text of the fact that each number of `gone` retires, if known
   for (const item of own) {
-    const retire = retireOf(item)
+    const retire = retireOf(item, texts)
     // The text of a line of the plugin says which fact it is: a handoff claimed later may give its number to another.
     const quoted = retire?.was === undefined ? undefined : keys.get(keyOf(retire.was))
     for (const id of quoted === undefined ? retire?.ids ?? [] : [quoted]) {
       const fact = facts.get(id)
-      if (fact) lines.push(`- retired F${id}: ${retire!.why || 'no reason given'} (was: ${fact.text})`)
+      if (fact) lines.push(`- retired F${id}: ${retire!.why} (was: ${fact.text})`)
       else if (!written.has(id) && !retired.includes(id) && !before.has(id)) problems.push(`there is no F${id} to retire`)
       if (fact && quoted === undefined && moved.has(id)) problems.push(`two handoffs had an F${id}: "${fact.text}" is the one retired, and the other is F${moved.get(id)}`)
+      const number = quoted === undefined ? id : retire!.ids[0]!
+      dead.set(number, dead.get(number) ?? (fact ? keyOf(fact.text) : before.get(id)))
       if (fact) keys.delete(keyOf(fact.text))
       facts.delete(id)
       retired.push(id)
@@ -142,12 +197,20 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
   const kept = facts.size
   const added: number[] = []
   for (const item of own) {
-    if (retireOf(item)) continue
-    const { id, fact } = read(item)
-    if (id !== undefined && gone.has(id)) continue
-    const isEdited = id !== undefined && facts.has(id) && !has(fact.text)
-    const number = add(fact, id)
-    if (number !== undefined) added.push(number)
+    if (RETIRE.test(item)) continue
+    const { id, fact } = read(item, known, own.length, dead)
+    const isReused = id !== undefined && gone.has(id)
+    if (isReused) {
+      // The line of the retired fact goes. With no text to tell which one it is, that is the first with its number.
+      const key = keyOf(fact.text)
+      if (dead.get(id) === undefined) dead.set(id, key)
+      if (dead.get(id) === key) continue
+    }
+    const isEdited = !isReused && id !== undefined && facts.has(id) && !has(fact.text)
+    const number = add(fact, isReused ? undefined : id)
+    if (number === undefined) continue
+    added.push(number)
+    if (isReused) problems.push(`you wrote a new fact with the number of F${id}, which you retire: it is kept as F${number}`)
     if (isEdited) problems.push(`you changed the text of F${id}: it is kept as it was, and yours is F${number}; retire the one that is wrong`)
   }
 

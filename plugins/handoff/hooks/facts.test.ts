@@ -161,6 +161,27 @@ test('a handoff claimed later that repeats a retired fact, with the number of a 
   expect(count(after, MOVED[0]!)).toBe(1)
 })
 
+test('in a `retire` line of the model the number decides, whatever text it quotes', () => {
+  const before = carry(doc('Uno.', 'Dos.'), [OLD], NEW).text
+  const c = carry(before.replace('\n\n## Pitfalls', '\n- retire F6: duplicado (was: No tocar la rama `legacy`.)\n\n## Pitfalls'), [OLD], NEW)
+  expect([c.kept, c.added, c.retired, c.problems]).toEqual([3, [5], [6], []])
+  expect(settled(c.text, [OLD])).toBe(before.replace(`- F6 [${NEW}] Dos.\n`, ''))
+
+  const moved = joined()
+  const other = carry(moved.replace('\n\n## Pitfalls', '\n- retire F6: duplicado (was: No tocar la rama `legacy`.)\n\n## Pitfalls'), BOTH, NEW)
+  expect([other.kept, other.retired, other.problems]).toEqual([5, [6], []])
+  expect(count(settled(other.text, BOTH), 'No tocar la rama')).toBe(1)
+  expect(other.text).toContain('- F1 [2026-12-20 aaaaaaaa] No tocar la rama `legacy`.\n')
+  expect(other.text).toContain(`- retired F6: duplicado (was: ${MOVED[1]})\n`)
+})
+
+test('a fact with a new number is retired by a line of the model that quotes it and replaces its own', () => {
+  const c = carry(joined().replace(/- F5 .*/, () => `- retire F5: ya no (was: ${MOVED[0]})`), BOTH, NEW)
+  expect([c.kept, c.added, c.retired, c.problems]).toEqual([5, [8, 9], [5], []])
+  expect(count(settled(c.text, BOTH), MOVED[0]!)).toBe(1)
+  expect(c.text).toContain(`- retired F5: ya no (was: ${MOVED[0]})\n`)
+})
+
 test('a number the model made up, equal to the one a moved fact would get, leaves both', () => {
   const c = carry(doc(`F5 [${NEW}] La licencia es MPL-2.0.`), BOTH, NEW)
   expect(facts(c.text).filter(line => /^- F[5-9]/.test(line))).toEqual([

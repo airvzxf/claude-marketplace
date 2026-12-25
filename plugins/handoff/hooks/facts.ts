@@ -34,13 +34,16 @@ function itemsOf (handoff: string): string[] {
 /** The number the plugin gave an item; 0 without one. */
 const numberOf = (item: string) => Number(STAMPED.exec(item)?.[1] ?? 0)
 
-/** What an item retires, when it is a `retire` line, and the text (`was`) that the plugin quotes when it retires one fact. */
+/**
+ * What an item retires, when it is a `retire` line. `was` is the text of the fact, only in a line as the plugin
+ * writes it: in one of the model the number decides, whatever text it quotes.
+ */
 function retireOf (item: string): { ids: number[]; why: string; was: string | undefined } | undefined {
   const match = RETIRE.exec(item)
   if (!match) return undefined
   const ids = [...match[1]!.matchAll(/\d+/g)].map(id => Number(id[0]))
   const was = /\s*\(was: ([^]*)\)$/.exec(match[2]!)
-  return { ids, why: match[2]!.slice(0, was?.index).trim(), was: ids.length === 1 ? was?.[1] : undefined }
+  return { ids, why: match[2]!.slice(0, was?.index).trim(), was: /^retired F\d+: /.test(item) ? was?.[1] : undefined }
 }
 
 /**

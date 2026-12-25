@@ -1,6 +1,6 @@
 import type { On, SessionRateLimit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import { FORCED_RULE } from './quota'
+import { CHANGED_NOTE, FORCED_RULE } from './quota'
 import { resume } from './register'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
@@ -51,8 +51,11 @@ function world (
   // No settings hook beneath: each classic event answers nothing of its own.
   for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
   on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
   return logs
 }
+/** A reading that has just come to the engine, by itself or with a response: the one that `session.usage` answers, not this event. */
+const arrive = ($: any, changed = ['rateLimits']) => $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed })
 
 test('the model is told once per level, and again after the context drops', async ($, on) => {
   const context = { tokens: 90_000 }
@@ -256,9 +259,10 @@ function idleWorld (on: On, over: { handoff?: string; draft?: string; files?: Re
   on('prompt.submit', (_, e) => ({ text: e.text }))
   return { calls, logs, clock, files, context }
 }
-/** A turn of the main loop that ends, and the session going idle. */
+/** A turn of the main loop that ends, with the usage that its response told, and the session going idle. */
 async function turn ($: any, reason = 'answer') {
   await $.turn.start({ text: 'go', turnId: 't1' })
+  await arrive($)
   await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1, isAborted: reason === 'aborted', reason })
   await $.session.state({ status: 'idle' })
 }
@@ -700,6 +704,7 @@ test('usage: what the skill says before it resumes, at each level', async ($, on
 
 test('usage: a prompt that forces the resume brings no note, though it comes before the text of the skill', async ($, on) => {
   usageWorld(on, 97)
+  await arrive($)
   const enter = (prompt: string, session_id: string) => notesOf($.classic.UserPromptSubmit({ prompt, session_id }))
   expect((await enter('/handoff resume /h/1.md', 's1'))[0]).toContain('97% used')
   expect(await enter('/handoff resume /h/1.md --forced', 's2')).toEqual([])
@@ -708,19 +713,177 @@ test('usage: a prompt that forces the resume brings no note, though it comes bef
 
 test('usage: `--forced` silences its session, and not the next', async ($, on) => {
   const w = usageWorld(on, 96)
+  await arrive($)
   await $.skill.prompt(resuming(' --forced'))
   expect([...await ask($), ...await call($)]).toEqual([])
   await stop($)
   expect(w.logs).toEqual([])
   w.enter('s2')
+  expect((await ask($, 's2'))[0]).toContain('96% used')
   expect((await $.skill.prompt(resuming(''))).text).toContain('Do not claim')
-  expect((await call($, 's2'))[0]).toContain('96% used')
 })
 
 test('usage: `--forced` counts only for `resume`', async ($, on) => {
   usageWorld(on, 96)
   await $.skill.prompt({ skill: 'handoff', text: "d='@HANDOFF_FOLDER@'\nArguments: `note: say --forced`\n@HANDOFF_QUOTA@", pluginName: 'handoff' } as never)
   expect((await call($))[0]).toContain('96% used')
+})
+
+test('usage: a reading that came before any prompt is of the login of then, not of the one at the prompt', async ($, on) => {
+  const w = usageWorld(on, 96)
+  const resumed = async () => (await $.skill.prompt(resuming(''))).text.split('`\n')[1]
+  await arrive($)
+  w.files[LOGIN] = login('b-2')
+  expect(await ask($)).toEqual([])
+  expect(await resumed()).toBe('Pick it.')
+  w.files[LOGIN] = login('a-1')
+  expect(await resumed()).toContain('Do not claim the handoff')
+})
+
+test('usage: with the same login, the first prompt of a new process warns, and the skill refuses', async ($, on) => {
+  usageWorld(on, 96)
+  await arrive($)
+  expect((await ask($))[0]).toContain('96% used, past the 95% where')
+  expect((await $.skill.prompt(resuming(''))).text).toContain('Do not claim the handoff')
+})
+
+test('usage: a reading that was there before the module is of nobody known, until a response', async ($, on) => {
+  usageWorld(on, 96)
+  expect(await ask($)).toEqual([])
+  expect((await $.skill.prompt(resuming(''))).text).toContain('`\nPick it.')
+  expect(await ask($)).toEqual([])
+  expect((await call($))[0]).toContain('96% used')
+})
+
+test('usage: at a prompt, a new reading that nobody saw arrive changes nothing of what is known of the login', async ($, on) => {
+  const w = usageWorld(on, 91)
+  await arrive($)
+  w.context.rateLimits = used(97, inMinutes(200))
+  expect((await ask($))[0]).toContain('91% used')
+  expect((await call($))[0]).toContain('97% used')
+})
+
+/** Runs `answer` each time that the usage is asked for. */
+const onUsage = (context: object, answer: () => unknown) => Object.defineProperty(context, 'rateLimits', { get: answer })
+
+test('usage: only a measure that brings a reading looks at it', async ($, on) => {
+  let asked = 0
+  const w = usageWorld(on, 96)
+  onUsage(w.context, () => (asked++, used(96)))
+  expect(await arrive($, ['context', 'cost'])).toEqual({ changed: ['context', 'cost'] })
+  expect([asked, w.reads]).toEqual([0, []])
+  await arrive($, ['context', 'rateLimits'])
+  expect([asked, w.reads]).toEqual([1, [LOGIN]]) // no session is counted
+})
+
+test('usage: with `sessionPoints` 0 a measure looks at nothing', { options: { sessionPoints: 0 } }, async ($, on) => {
+  let asked = 0
+  const w = usageWorld(on, 96)
+  onUsage(w.context, () => (asked++, used(96)))
+  await arrive($)
+  expect([asked, w.reads]).toEqual([0, []])
+})
+
+test('usage: a measure goes on when its reading cannot be taken', async ($, on) => {
+  onUsage(usageWorld(on, 96).context, () => { throw new Error('no usage') })
+  expect(await arrive($)).toEqual({ changed: ['rateLimits'] })
+})
+
+test('usage: a change of login takes back a refusal that came with no note', async ($, on) => {
+  const w = usageWorld(on, 96)
+  await arrive($)
+  expect((await $.skill.prompt(resuming(''))).text).toContain('Do not claim the handoff')
+  expect(await call($)).toEqual([]) // it was told already
+  w.files[LOGIN] = login('b-2')
+  expect(await ask($)).toEqual([CHANGED_NOTE])
+  expect([...await ask($), ...await call($)]).toEqual([])
+})
+
+test('usage: a change of login takes back what this session was told, once, and it is told again if the login goes back', async ($, on) => {
+  const w = usageWorld(on, 96)
+  expect((await call($))[0]).toContain('96% used')
+  await stop($)
+  w.files[LOGIN] = login('b-2')
+  expect(await call($, 's1', { agent_id: 'a1' })).toEqual([])
+  expect(await ask($, 's2')).toEqual([]) // it was told nothing
+  expect(await ask($)).toEqual([
+    '[quota-guard] The login changed to another account. What this session was told before about a usage limit (a note, a refusal to ' +
+    'resume, the time of a reset) was about the account before and no longer holds: go on with what the user asked. If the new account ' +
+    'gets close to a limit, a new note says so.'
+  ])
+  expect([...await ask($), ...await call($)]).toEqual([])
+  w.files[LOGIN] = login('a-1')
+  expect((await ask($))[0]).toContain('96% used')
+  await stop($)
+  expect(w.logs.length).toBe(2)
+})
+
+test('usage: after a tool call, the first response of the new account takes it back', async ($, on) => {
+  const w = usageWorld(on, 96)
+  await call($)
+  w.files[LOGIN] = login('b-2')
+  expect(await call($)).toEqual([]) // no new reading: the login is not read
+  w.context.rateLimits = used(1, inMinutes(200))
+  expect(await call($)).toEqual([CHANGED_NOTE])
+  expect([...await call($), ...await ask($)]).toEqual([])
+})
+
+test('usage: the note of the new account, when it is close too, takes the place of the one that takes back', async ($, on) => {
+  const w = usageWorld(on, 96)
+  await call($)
+  w.files[LOGIN] = login('b-2')
+  w.context.rateLimits = used(97, inMinutes(200))
+  const [note, ...rest] = await call($)
+  expect(note).toContain('97% used')
+  expect(rest).toEqual([])
+  expect([...await call($), ...await ask($)]).toEqual([])
+  w.files[LOGIN] = login('a-1')
+  const again = await ask($)
+  expect(again.length).toBe(1)
+  expect(again[0]).toContain('96% used')
+})
+
+test('usage: with `--forced`, a change of login takes nothing back', async ($, on) => {
+  const w = usageWorld(on, 96)
+  await call($)
+  await $.skill.prompt(resuming(' --forced'))
+  w.files[LOGIN] = login('b-2')
+  expect(await ask($)).toEqual([])
+  w.context.rateLimits = used(1, inMinutes(200))
+  expect(await call($)).toEqual([])
+})
+
+test('usage: an account that gets its name, or a record that cannot be read, is no change of login', async ($, on) => {
+  const w = usageWorld(on, 96)
+  w.files[LOGIN] = '{"oauth'
+  expect((await call($))[0]).toContain('96% used')
+  for (const record of [login('a-1'), '{"oauthAccount":{"accou', '{}']) {
+    w.files[LOGIN] = record
+    expect(await ask($)).toEqual([])
+  }
+  w.files[LOGIN] = login('b-2')
+  expect(await ask($)).toEqual([CHANGED_NOTE])
+})
+
+test('usage: nor is it when the account gets its name while a slower look is on its way', async ($, on) => {
+  let isSlow = true
+  let release = () => {}
+  on('fs.list', { path: '/home/me/.claude/sessions' }, async (_, e, next) => {
+    if (isSlow) {
+      isSlow = false
+      await new Promise<void>(resolve => { release = resolve })
+    }
+    return next(e)
+  })
+  const w = usageWorld(on, 96)
+  w.files[LOGIN] = '{"oauth'
+  const slow = call($)
+  while (isSlow) await w.clock.settle()
+  w.files[LOGIN] = login('a-1')
+  expect((await ask($, 's2'))[0]).toContain('96% used')
+  release()
+  expect((await slow)[0]).toContain('96% used')
+  expect(await ask($)).toEqual([])
 })
 
 const HELD = `Handoff ready. The 5-hour limit is 96% used: the next session starts by itself when it resets, in 2 h 6 min (${inMinutes(125)}), ` +

@@ -7,8 +7,8 @@ import {
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
 import {
-  type Account, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS, paceOf,
-  type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
+  type Account, CHANGED_NOTE, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS,
+  paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
 } from './quota'
 import { type Decision, decide, isPerson } from './rotate'
 
@@ -26,7 +26,9 @@ import { type Decision, decide, isPerson } from './rotate'
 //
 // The usage guard, at the same moments: it reads what is used of the account's 5-hour and weekly limits, tells the model and
 // the person when this session has to close, and holds the next one until the window resets or the login on disk is another
-// account's; `quota.ts` holds the rules. A reading says neither whose it is nor when it was taken: `look` works that out.
+// account's; `quota.ts` holds the rules. A reading says neither whose it is nor when it was taken, so `take` notes each one as
+// it arrives, with the login then on disk: also the one that Claude Code asks for at its start, before any response. When the
+// login changes, the model is told that what it heard of the account before no longer holds.
 
 type Levels = { model: Level; person: Level }
 type Guard = {
@@ -185,6 +187,15 @@ export const register: Register = (on, options) => {
     return result
   })
 
+  on('session.measure', async ($, e, next) => {
+    if (quota.points > 0 && e.changed.includes('rateLimits')) {
+      try {
+        await take($, quota, (await $.session.usage()).rateLimits, true)
+      } catch { /* the next response brings another */ }
+    }
+    return next(e)
+  })
+
   on('prompt.submit', async ($, e, next) => {
     alone.moves++
     if (isPerson(e.origin.kind)) {
@@ -243,7 +254,10 @@ function measure (guard: Guard, sessionId: string, tokens: number | undefined): 
   return { level, tokens, seen }
 }
 
-/** The notes for the model when the main session's context, or its account's usage, reaches a level it was not told yet. */
+/**
+ * The notes for the model when the main session's context, or its account's usage, reaches a level it was not told yet, or when
+ * the login is no longer of the account whose usage it was told.
+ */
 async function notesForModel (
   $: EngineInterface, guard: Guard, quota: QuotaGuard, e: { session_id: string; agent_id?: string }, isAfterResponse: boolean
 ): Promise<string[]> {
@@ -256,42 +270,61 @@ async function notesForModel (
     notes.push(modelNote(m.level, m.tokens, guard.limits))
   }
   const seen = await look($, quota, e.session_id, usage.rateLimits, isAfterResponse).catch(() => undefined)
-  if (seen && seen.level > seen.mark.model && !quota.forced.has(e.session_id)) {
-    seen.mark.model = seen.level
-    notes.push(quotaNote(seen, Boolean(await $.env.get('AGENT_BOX'))))
-  }
+  if (quota.forced.has(e.session_id)) return notes
+  const near = seen && seen.level > seen.mark.model ? seen : undefined
+  const outdated = quota.marks.filter(mark => mark.session === e.session_id && mark.model > 0 && mark.account !== quota.login.id)
+  for (const mark of outdated) Object.assign(mark, { model: 0, person: false }) // told again if the login goes back
+  if (near) {
+    near.mark.model = near.level
+    notes.push(quotaNote(near, Boolean(await $.env.get('AGENT_BOX'))))
+  } else if (outdated.length) notes.push(CHANGED_NOTE)
   return notes
 }
 
 /**
- * How close the account of the login on disk is to a limit, for this session; undefined while nothing is known of it.
- * `limits` is what this session's last response reported, maybe before a change of login. `isAfterResponse` is false when no
- * response came right before, such as at a prompt: the login may have changed since, and the time says nothing about the pace.
+ * Records a reading for its account, and answers the account of the login on disk and the time; undefined without a reading.
+ * `hasArrived` is true when it came right before, with a response or by itself: it is of the login on disk. Nobody knows whose
+ * another new one is, as the login may have changed since it came: it counts only with the resets of the last one recorded, as
+ * one more of that account, and its time says nothing about the pace.
  */
-async function look (
-  $: EngineInterface, quota: QuotaGuard, sessionId: string, limits: readonly SessionRateLimit[], isAfterResponse: boolean
-): Promise<(Quota & { mark: Mark }) | undefined> {
+async function take (
+  $: EngineInterface, quota: QuotaGuard, limits: readonly SessionRateLimit[], hasArrived: boolean
+): Promise<{ id: string; now: number } | undefined> {
   const windows = windowsOf(limits)
-  if (quota.points <= 0 || !windows.length) return undefined
+  if (!windows.length) return undefined
   const turn = ++quota.looks
   const now = await $.clock.now()
   const reading = JSON.stringify(windows)
   const isNew = reading !== quota.last
-  if (isNew || !isAfterResponse) await readLogin($, quota)
+  if (isNew || !hasArrived) await readLogin($, quota)
   const id = quota.login.id
-  if (turn > quota.recorded && (isNew || isAfterResponse)) {
-    const before = quota.accounts.get(quota.owner)
+  const before = quota.accounts.get(quota.owner)
+  const isOfOwner = before !== undefined && sharesResets(before.windows, windows)
+  if (turn > quota.recorded && (hasArrived || (isNew && isOfOwner))) {
     // With the login changed, a reading with the resets of the account before is a late response of that one.
-    if (isNew && !(before && sharesResets(before.windows, windows))) quota.owner = id
-    quota.accounts.set(quota.owner, record(quota.accounts.get(quota.owner), windows, isAfterResponse ? now : undefined))
+    if (isNew && !isOfOwner) quota.owner = id
+    quota.accounts.set(quota.owner, record(quota.accounts.get(quota.owner), windows, hasArrived ? now : undefined))
     quota.last = reading
     quota.recorded = turn
   }
-  const account = quota.accounts.get(id)
+  return { id, now }
+}
+
+/**
+ * How close the account of the login on disk is to a limit, for this session; undefined while nothing is known of it.
+ * `limits` is the last reading of this process, maybe from before a change of login. `isAfterResponse` is false when no
+ * response came right before, such as at a prompt.
+ */
+async function look (
+  $: EngineInterface, quota: QuotaGuard, sessionId: string, limits: readonly SessionRateLimit[], isAfterResponse: boolean
+): Promise<(Quota & { mark: Mark }) | undefined> {
+  const taken = quota.points > 0 ? await take($, quota, limits, isAfterResponse) : undefined
+  const account = taken && quota.accounts.get(taken.id)
   if (!account) return undefined
+  const { id, now } = taken
   const sessions = await countSessions($, quota, sessionId, now)
   return highest(judge(account.windows, paceOf(account.samples, sessions), sessions, quota.points, now)
-    .map(one => kept(one, markOf(quota.marks, sessionId, id, one.window))))
+    .map(one => kept(one, markOf(quota.marks, sessionId, id || quota.login.id, one.window)))) // it may have got its name meanwhile
 }
 
 /** The same, right before something starts; a failure means that nothing is known. */
@@ -329,6 +362,7 @@ async function readLogin ($: EngineInterface, quota: QuotaGuard): Promise<string
       accounts.delete('')
       accounts.set(id, unnamed)
       quota.owner = id
+      for (const mark of quota.marks) mark.account ||= id
     }
     login.id = id
   } catch { /* unknown: the last one stays */ }
@@ -382,7 +416,11 @@ async function usageRule ($: EngineInterface, quota: QuotaGuard, words: readonly
   if (quota.points <= 0 || !words) return ''
   const id = await $.session.id().catch(() => '')
   if (words.includes('--forced')) quota.forced.add(id)
-  return quota.forced.has(id) ? FORCED_RULE : resumeRule(await lookNow($, quota), words.includes('unattended'))
+  if (quota.forced.has(id)) return FORCED_RULE
+  const seen = await lookNow($, quota)
+  const isUnattended = words.includes('unattended')
+  if (seen?.level === 2 && !isUnattended) seen.mark.model = 2 // the refusal tells it
+  return resumeRule(seen, isUnattended)
 }
 
 /**

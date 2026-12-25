@@ -44,7 +44,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 STATE_FILE = (Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -367,12 +367,23 @@ def agents_info(cwd: str, sid: str) -> list[dict]:
 
 # ---------------------------------------------------------------- accounts / versions
 
+def read_object(path: Path) -> dict:
+    """The object a JSON file holds, empty for anything else."""
+    data = read_json(path)
+    return data if isinstance(data, dict) else {}
+
+
+def account_in(data: dict) -> dict:
+    """The account that such a file tells of. A field that is not a text counts as missing."""
+    return {k: v for k, v in inner(data, "oauthAccount").items() if isinstance(v, str)}
+
+
 def accounts() -> dict[str, dict]:
     """accountUuid -> {name, email}. Reads only account.json, never tokens."""
     out = {}
     if ACCOUNTS_DIR.is_dir():
         for d in sorted(ACCOUNTS_DIR.iterdir()):
-            acc = (read_json(d / "account.json") or {}).get("oauthAccount") or {}
+            acc = account_in(read_object(d / "account.json"))
             if acc.get("accountUuid"):
                 out[acc["accountUuid"]] = {"name": d.name,
                                            "email": acc.get("emailAddress")}
@@ -492,7 +503,7 @@ def outdated(x: dict, installed: dict[str, str]) -> bool:
 def update_channel() -> str:
     """Release channel of the native installer (settings.autoUpdatesChannel)."""
     for f in (CLAUDE_DIR / "settings.json", STATE_FILE):
-        ch = (read_json(f) or {}).get("autoUpdatesChannel")
+        ch = read_object(f).get("autoUpdatesChannel")
         if ch in ("latest", "stable"):
             return ch
     return "latest"
@@ -584,8 +595,8 @@ def collect(project: str | None, offline: bool = False) -> dict:
     if os.environ.get("CLAUDE_SESSIONS_COMMAND_AT"):
         OWN_CHAIN.update(own_chain(table))
     accs = accounts()
-    state = read_json(STATE_FILE) or {}
-    active = (state.get("oauthAccount") or {})
+    state = read_object(STATE_FILE)
+    active = account_in(state)
     active_uuid = active.get("accountUuid")
     newest = newest_installed()
     loaded = loaded_plugins(table)

@@ -835,6 +835,72 @@ class Traps(unittest.TestCase):
         self.assertEqual(self.listed()["name"], clean)
 
 
+class AccountFiles(unittest.TestCase):
+    """~/.claude.json and the saved accounts: what is of another kind there counts as no account."""
+    SAVED = ".local/share/claude-accounts/{}/account.json"
+    ODD = (5, True, ["a"], {"a": 1})
+    SHAPES = (5, True, "x", ["a"], *({"oauthAccount": x} for x in (5, True, "x", ["a"])),
+              *({"oauthAccount": {"accountUuid": x}} for x in ODD))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        for sid in ("told", "untold"):    # the transcript of the first one tells its account
+            self.write(f".claude/sessions/{sid}.json", {"pid": os.getpid(), "sessionId": sid, "cwd": "/x/api"})
+        self.write(".claude/projects/-x-api/told.jsonl", {"type": "session-owner", "accountUuid": "a-1"})
+        self.write(self.SAVED.format("work"), {"oauthAccount": {"accountUuid": "a-1", "emailAddress": "a@x"}})
+
+    def write(self, path, content):
+        path = self.home / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(content, separators=(",", ":")))
+
+    def shown(self):
+        """Every view, and the JSON."""
+        def run(*args):
+            r = subprocess.run(["python3", "-B", str(SCRIPT), "--offline", *args], capture_output=True, text=True, timeout=15,
+                               env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        data = json.loads(run("--json"))
+        del data["generated"]
+        return run("--views", ",".join(cs.VIEWS)), data
+
+    def check(self, path, odd, same):
+        """Each odd content of a file shows the same as another one, which it returns."""
+        self.write(path, same)
+        expected = self.shown()
+        for content in odd:
+            with self.subTest(path=path, content=content):
+                self.write(path, content)
+                self.assertEqual(self.shown(), expected)
+        return expected[0], expected[1]["active_account"], {x["session_id"]: (x["account"], x["email"]) for x in expected[1]["sessions"]}
+
+    def test_the_account_signed_in(self):
+        text, active, found = self.check(".claude.json", self.SHAPES, {})
+        self.assertEqual((active, found), (None, {"told": ("work", "a@x"), "untold": (None, None)}))
+        self.assertIn("/x/api · - · work · -\n", text)
+
+        ids = {"accountUuid": "b-2"}
+        _, active, found = self.check(".claude.json", [{"oauthAccount": {**ids, "emailAddress": x, "displayName": x}} for x in self.ODD],
+                                      {"oauthAccount": ids})
+        self.assertEqual((active, found["untold"]), (None, (None, None)))
+
+    def test_a_saved_account(self):
+        self.write(".claude.json", {"oauthAccount": {"accountUuid": "a-1", "displayName": "Ann"}})
+        text, active, found = self.check(self.SAVED.format("bad"), self.SHAPES, {})    # read before "work"
+        self.assertEqual((active, found), ("work", dict.fromkeys(("told", "untold"), ("work", "a@x"))))
+        self.assertIn(" · account work · ", text)
+
+    def test_the_address_of_a_saved_account(self):
+        ids = {"accountUuid": "a-1"}
+        _, _, found = self.check(self.SAVED.format("work"), [{"oauthAccount": {**ids, "emailAddress": x}} for x in self.ODD],
+                                 {"oauthAccount": ids})
+        self.assertEqual(found["told"], ("work", None))
+
+
 class Views(unittest.TestCase):
     def test_in_order_with_a_rule_between_and_every_session_in_each(self):
         self.addCleanup(setattr, cs.C, "on", cs.C.on)

@@ -276,6 +276,70 @@ class Render(unittest.TestCase):
                 self.assertIn(f" · {detail}", self.lines(session(**why), long=long)[2])
         self.assertTrue(self.lines(session(plugins={"handoff@m": "0.7.0"}))[2].endswith(" · work · 2.1.346"))
 
+    # How the list and -s draw a folder and a name: of a session in a box, and of any other.
+    BOX = {False: "\033[38;5;94m{}\033[0m \033[38;5;137m{}\033[0m",
+           True: "\033[38;5;94m{}\033[0m\033[38;5;94m · \033[0m\033[38;5;137m{}\033[0m"}
+    MAIN = {False: "\033[36m{}\033[0m \033[1m{}\033[0m", True: "\033[38;5;250m{}\033[0m · \033[1m{}\033[0m"}
+
+    def test_the_first_row_of_a_box_is_brown(self):
+        for name in ("Fix it (box srt-3883992)", "Fix it (box podman-123)"):
+            for short, status, right in ((False, " \033[1;32mbusy\033[0m", "\033[90m4057214 2685810d   3s\033[0m"),
+                                         (True, "", "\033[90m 3s\033[0m")):
+                with self.subTest(name, short=short):
+                    left = "  \033[1;32m●\033[0m " + self.BOX[short].format("minimax-m4", name) + status
+                    self.assertEqual(self.first_row(session(name=name), color=True, short=short),
+                                     left + " " * (119 - cs.dwidth(left + right)) + right)
+
+    def test_the_second_line_of_a_box_is_brown_but_for_what_has_a_color(self):
+        x = session(name="Fix it (box srt-12)", mode="plan", entrypoint="sdk-cli", foreground=1, agents=2, pr=7, summary="All of it")
+        dot = "\033[38;5;137m · \033[0m"
+        line = "    \033[38;5;94m/tmp/p\033[0m" + dot + dot.join((
+            "\033[38;5;137mOpus 5.5 xhigh\033[0m", "\033[38;5;137mplan\033[0m", "\033[38;5;137mwork\033[0m",
+            "\033[38;5;137m2.1.346\033[0m", "\033[38;5;137mheadless\033[0m", "\033[32mrunning cmd\033[0m",
+            "\033[38;5;137magents 2\033[0m", "\033[35mPR #7\033[0m"))
+        self.assertEqual(self.lines(x, color=True)[2:], [line])
+        self.assertEqual(self.lines(x, color=True, long=True)[2:], [line, "    \033[90mAll of it\033[0m"])
+        self.assertIn(" · \033[35mheadless\033[0m · ", self.lines({**x, "name": "Fix it"}, color=True)[2])    # not of a box
+
+    def test_a_box_whose_row_shows_the_title_is_brown_too(self):
+        for source in ("derived", None):
+            x = session(name="minimax-m4-3f (box srt-12)", name_source=source, title="A title")
+            for short, brown in self.BOX.items():
+                with self.subTest(source, short=short):
+                    self.assertIn(brown.format("minimax-m4", "A title"), self.first_row(x, color=True, short=short))
+
+    def test_what_has_a_color_keeps_it_in_a_box(self):
+        box = {"name": "Fix it (box srt-12)", "current": True}
+        for why, _, code in self.PENDING:
+            for short, brown in self.BOX.items():
+                with self.subTest(why, short=short):
+                    self.assertIn(f"\033[1;35m▶\033[0m \033[1;32m●\033[0m \033[{code}m{'⚠' if code == '1;31' else '⟳'}\033[0m "
+                                  + brown.format("minimax-m4", box["name"]), self.first_row(session(**box, **why), color=True, short=short))
+            self.assertIn(f"\033[38;5;137m · \033[0m\033[{code}m", self.lines(session(**box, **why), color=True)[2])
+        x = session(**box, status="waiting", raw_status="waiting", waiting_for="input needed")
+        self.assertIn("\033[1;33m◆\033[0m " + self.BOX[False].format("minimax-m4", box["name"])
+                      + " \033[1;33mwaiting (input needed)\033[0m ", self.first_row(x, color=True))
+
+    def test_only_the_end_of_the_name_tells_a_box(self):
+        for name in ("x (box srt-12) y", "box srt-12", "x (box srt-)", None):
+            x = session(name=name, title="A title")
+            for short, normal in self.MAIN.items():
+                with self.subTest(name, short=short):
+                    self.assertIn(normal.format("minimax-m4", name or "A title"), self.first_row(x, color=True, short=short))
+            self.assertEqual(self.lines(x, color=True)[2], "    \033[38;5;250m/tmp/p\033[0m · Opus 5.5 xhigh · work · 2.1.346")
+
+    def test_without_color_a_box_is_as_any_other(self):
+        x = session(name="Fix it (box srt-12)", foreground=1)
+        self.assertRegex(self.first_row(x, short=True), r"^  ● minimax-m4 · Fix it \(box srt-12\) +3s$")
+        self.assertRegex(self.first_row(x), r"^  ● minimax-m4 · Fix it \(box srt-12\) busy +4057214 2685810d   3s$")
+        self.assertEqual(self.lines(x)[2], "    /tmp/p · Opus 5.5 xhigh · work · 2.1.346 · running cmd")
+        for width in range(30, 121):    # nor does the color move a cut
+            plain, brown = (self.first_row(x, short=True, width=width, color=color) for color in (False, True))
+            self.assertEqual(cs.ANSI_RE.sub("", brown), plain)
+        for width in range(60, 121):    # in the list, the color takes the place of the dot between the two
+            for name in (x["name"], "Fix it", "y" * 99 + x["name"]):
+                self.assertEqual(cs.dwidth(self.first_row(session(name=name), width=width, color=True)), width - 1, (name, width))
+
 
 class UsageLine(unittest.TestCase):
     """The same words, rounding and rules as plugins/usage-line/hooks/format.ts."""

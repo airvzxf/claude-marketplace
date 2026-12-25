@@ -15,7 +15,7 @@ const STAMP = /^\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
 /** A date and a session, as the plugin writes them; the model sometimes makes up another. */
 const isStamp = (stamp: string | undefined) => /^\d{4}-\d\d-\d\d \w{8}$/.test(stamp ?? '')
 /** After the numbers, only what separates them from the reason goes: the end of the bold, spaces and one mark. */
-const RETIRE = /^[^\p{L}\p{N}]*retir(?:ed?|ar?|ad[oa])\s+\**(F\d+(?:(?:[\s,&*]|\b(?:and|y)\b)+F\d+)*)\**(?:[:.),–—-]|\s+[:.),–—-](?=\**(?:\s|$)))?(?:\*+(?=\s|$))?\s*([^]*)$/iu
+const RETIRE = /^[^\p{L}\p{N}]*retir(?:ed?|ar?|ad[oa])\s+\**(F\d+(?:(?:[\s,&*]|\b(?:and|y)\b)+F\d+)*)\**(?:--|[:;.),–—-]|\s+(?:--|[:;.),–—-])(?=\**(?:\s|$)))?(?:\*+(?=\s|$))?\s*([^]*)$/iu
 const NOTHING = /^[^\p{L}\p{N}]*(none( new)?|n\/a|nothing new|no (new|changes)( lasting)?( facts)?|ningun[oa]|nada( nuevo)?|sin (novedades|cambios|datos( duraderos)? nuevos))[^\p{L}\p{N}]*$/iu
 
 const keyOf = (text: string) => text.replace(/\s+/g, ' ').trim().replace(/\.$/, '').toLowerCase()
@@ -44,8 +44,9 @@ const QUOTE = '(was: '
 
 /**
  * Where the quote at the end of a `retire` line starts, if it has one. The reason and the fact can have a `(was: ` of
- * their own, so it is the one whose text is a fact of the sources. When none is, in a line of the plugin it is the first;
- * in one of the model, the last that nothing closes before the end: `(was: 8) changed (today)` has none.
+ * their own, so it is the one whose text is a fact of the sources. When none is, it is one that nothing closes before the
+ * end: the first in a line of the plugin, the last in one of the model, where `(was: 8) changed (today)` has none. In one
+ * of the plugin the text of the fact may close its own, as `a) or b)` does: then it is the first of all.
  */
 function quoteOf (line: string, isOurs: boolean, texts: Texts): number | undefined {
   if (!line.endsWith(')')) return undefined
@@ -57,13 +58,13 @@ function quoteOf (line: string, isOurs: boolean, texts: Texts): number | undefin
     at = key.indexOf(QUOTE, at + 1)
     if (at >= 0 && texts.get(key.length - at - QUOTE.length)?.has(key.slice(at + QUOTE.length))) return index
   }
-  if (isOurs) return /\(was: /.exec(line)?.index
   const open: number[] = []
   for (const { 0: mark, index } of line.slice(0, -1).matchAll(/[()]/g)) {
     if (mark === '(') open.push(index)
     else open.pop()
   }
-  return open.filter(start => line.startsWith(QUOTE, start)).at(-1)
+  const quotes = open.filter(start => line.startsWith(QUOTE, start))
+  return isOurs ? quotes[0] ?? /\(was: /.exec(line)?.index : quotes.at(-1)
 }
 
 /**

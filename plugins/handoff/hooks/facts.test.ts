@@ -382,9 +382,23 @@ test('the quote that ends a line of the model is dropped, whatever it says', () 
   }
 })
 
-test('in a line of the plugin whose quote is no fact, the first one counts', () => {
-  const c = carry(doc('retired F2: ya no (was: otra (was: 3))'), TWO, NEW)
-  expect(facts(settled(c.text, TWO))).toEqual([UNO, '- retired F2: ya no (was: Dos.)'])
+test('in a line of the plugin whose quote is no fact, the first one still open at the end counts', () => {
+  for (const [line, why] of [['ya no (was: otra (was: 3))', 'ya no'], ['ya (was: 8) no (was: otra (was: 3))', 'ya (was: 8) no'], ['ya no (was: opción a) y b)', 'ya no']]) {
+    const c = carry(doc(`retired F2: ${line}`), TWO, NEW)
+    expect(facts(settled(c.text, TWO))).toEqual([UNO, `- retired F2: ${why} (was: Dos.)`])
+  }
+})
+
+test('a fact that an earlier session retired does not come back, whatever its reason or its text has inside', () => {
+  const cases = [...REASONS.map(why => [why, 'Dos.']), ...QUOTED.map(text => ['ya no', text]), ['era (was: 8) y no', 'El límite es 5 (was: 3)'], ['era (was: 8) y no', 'Lista (sin cerrar']]
+  for (const [why, text] of cases) {
+    const sources = [doc(`F1 [${A}] Uno.`, `retired F2: ${why} (was: ${text})`)]
+    for (const line of ['retire F2: x', `retired F2: ${why} (was: ${text})`]) {
+      const c = carry(doc(`F2 [${A}] ${text}`, `F2 [${NEW}] Nuevo.`, line), sources, NEW)
+      expect(facts(settled(c.text, sources))).toEqual([UNO, `- F3 [${NEW}] Nuevo.`])
+      expect([c.added, c.problems]).toEqual([[3], [reused(2, 3)]])
+    }
+  }
 })
 
 test('a line with thousands of quotes is read whole', () => {
@@ -395,15 +409,15 @@ test('a line with thousands of quotes is read whole', () => {
 
 test('between the numbers and the reason only the separator goes', () => {
   const retired = (line: string) => facts(settled(carry(doc(line), TWO, NEW).text, TWO))
-  const marked = ['retire F2: ', 'retire **F2**: ', '**retire F2**: ', '**retire F2:** ', 'retire F2 - ', 'retire F2 – ', 'retire F2 — ', 'retire F2, ', 'retire F2) ', 'retire F2 : ', '- retire F2. ']
-  const words = ['ya no', 'él ya no está', '`x` ya no', '¿sigue? no', '日本語', '**ya** no', '(ya no)', '(antes) ya no', '.env ya no', '-5 grados']
+  const marked = ['retire F2: ', 'retire **F2**: ', '**retire F2**: ', '**retire F2:** ', 'retire F2 - ', 'retire F2 – ', 'retire F2 — ', 'retire F2, ', 'retire F2) ', 'retire F2 : ', '- retire F2. ', 'retire F2 -- ', 'retire F2-- ', 'retire **F2** -- ', 'retire F2; ', '**retire F2;** ', 'retire F2 ; ']
+  const words = ['ya no', 'él ya no está', '`x` ya no', '¿sigue? no', '日本語', '**ya** no', '(ya no)', '(antes) ya no', '.env ya no', '-5 grados', '--force ya no']
   for (const start of [...marked, 'retire F2 ', 'retire **F2** ']) for (const why of words) expect(retired(start + why)).toEqual([UNO, `- retired F2: ${why} (was: Dos.)`])
-  for (const start of marked) for (const why of ['- ya no', '— ya no', '** ya no', ': ya no', '. ya no', '((ya no']) expect(retired(start + why)).toEqual([UNO, `- retired F2: ${why} (was: Dos.)`])
+  for (const start of marked) for (const why of ['- ya no', '— ya no', '** ya no', ': ya no', '. ya no', '((ya no', '-- ya no', '; ya no']) expect(retired(start + why)).toEqual([UNO, `- retired F2: ${why} (was: Dos.)`])
   expect(retired('retire F2:ya no')).toEqual([UNO, '- retired F2: ya no (was: Dos.)'])
 })
 
 test('a reason without a letter or a digit is none', () => {
-  for (const line of ['retire F2', 'retire F2:', 'retire F2: ---', 'retire F2 (¿?)', 'retire F2: (was: Dos.)', '**retire F2**']) {
+  for (const line of ['retire F2', 'retire F2:', 'retire F2: ---', 'retire F2 --', 'retire F2;', 'retire F2 (¿?)', 'retire F2: (was: Dos.)', '**retire F2**']) {
     expect(facts(settled(carry(doc(line), TWO, NEW).text, TWO))).toEqual([UNO, '- retired F2: no reason given (was: Dos.)'])
   }
 })

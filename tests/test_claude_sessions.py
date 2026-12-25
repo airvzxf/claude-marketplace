@@ -901,6 +901,85 @@ class AccountFiles(unittest.TestCase):
         self.assertEqual(found["told"], ("work", None))
 
 
+class OddText(unittest.TestCase):
+    """JSON and the names of folders bring characters that no encoding can write: a "?" at most, and the rest is shown."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.session("told")    # the transcript of this one tells its account
+        self.write(".claude/projects/-x-api/told.jsonl", {"type": "session-owner", "accountUuid": "b-2"})
+
+    def write(self, path, content):
+        path = self.home / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content, separators=(",", ":")))
+
+    def session(self, sid, **fields):
+        self.write(f".claude/sessions/{sid}.json", {"pid": os.getpid(), "sessionId": sid, "cwd": "/x/api", **fields})
+
+    def run_it(self, *args, encoding="utf-8"):
+        r = subprocess.run(["python3", "-B", str(SCRIPT), "--offline", *args], capture_output=True, timeout=15,
+                           env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "PYTHONIOENCODING": encoding})
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        return r.stdout.decode(encoding)
+
+    def test_what_is_printed(self):
+        self.session("untold")
+        self.write(".claude.json", {"oauthAccount": {"accountUuid": "a-1", "displayName": "An\ud800n", "emailAddress": "a\udfff@x"}})
+        saved = self.home / ".local/share/claude-accounts"
+        self.write(saved / "work/account.json", {"oauthAccount": {"accountUuid": "b-2"}})
+        os.rename(saved / "work", os.fsencode(saved / "wo") + b"\xffrk")
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {"pl\ud800ug@m": [{"version": "1.\ud8002"}]}})
+        with open("/proc/self/stat") as f:
+            start = f.read().rsplit(")", 1)[1].split()[19]
+        self.write(f".claude/plugins/cache/m/other/0.9/.in_use/{os.getpid()}", {"procStart": start})
+        cache = self.home / ".claude/plugins/cache/m/other"
+        os.rename(cache / "0.9", os.fsencode(cache / "0.") + b"\xff9")
+        (self.home / ".local/share/claude/versions/1.0.0").mkdir(parents=True)
+        self.write(".cache/claude-sessions/release.json", {"checked": time.time(), "channel": "latest", "version": "9.9.9-\ud800x"})
+
+        header, rows, table = ("account An?n", "9.9.9-?x available"), ("wo?rk", "a?@x"), ("other", "0.?9")
+        for encoding in ("utf-8", "ascii"):
+            for args, texts in {(): header + rows, ("-l",): header + rows, ("-s",): header, ("-p",): ("pl?ug", "1.?2", *table), ("-o",): table,
+                                ("-u",): ("An?n",), ("--views", ",".join(cs.VIEWS)): (*header, *rows, "pl?ug", "1.?2", *table)}.items():
+                with self.subTest(args=args, encoding=encoding):
+                    out = self.run_it(*args, encoding=encoding)
+                    for text in texts:
+                        self.assertIn(text, out)
+                    if args in (("-p",), ("-o",)):    # one column for each "?"
+                        self.assertEqual(len({cs.dwidth(line) for line in out.splitlines()}), 1, out)
+            with self.subTest(args="--json", encoding=encoding):
+                data = json.loads(self.run_it("--json", encoding=encoding))
+                self.assertEqual((data["active_account"], data["released"], data["plugins"]), ("An?n", "9.9.9-?x", {"pl?ug@m": "1.?2"}))
+                self.assertEqual({(x["account"], x["email"], x["plugins"]["other@m"]) for x in data["sessions"]},
+                                 {("wo?rk", None, "0.?9"), (None, "a?@x", "0.?9")})
+
+    def test_a_path_that_no_file_can_have(self):
+        for bad in ("\ud800", "\0"):
+            for field, odd, same in (("cwd", f"/x/a{bad}pi", {"cwd": "/x/api", "project": "api"}), ("sessionId", f"o{bad}dd", {"title": None})):
+                with self.subTest(field=field, bad=bad):
+                    self.session("odd", **{field: odd})
+                    self.assertEqual(len(self.run_it("-s").splitlines()), 3)
+                    x = next(x for x in json.loads(self.run_it("--json"))["sessions"] if x["session_id"] != "told")
+                    self.assertEqual({k: x[k] for k in same}, same)
+
+    def test_a_file_nested_too_deep_counts_as_missing(self):
+        def shown():
+            data = json.loads(self.run_it("--json"))
+            del data["generated"]
+            return self.run_it(), data
+
+        expected = shown()
+        self.assertEqual([x["session_id"] for x in expected[1]["sessions"]], ["told"])
+        for path in (".claude/sessions/deep.json", ".claude.json", ".local/share/claude-accounts/work/account.json"):
+            with self.subTest(path):
+                self.write(path, "[" * 300_000)
+                self.assertEqual(shown(), expected)
+                (self.home / path).unlink()
+
+
 class Views(unittest.TestCase):
     def test_in_order_with_a_rule_between_and_every_session_in_each(self):
         self.addCleanup(setattr, cs.C, "on", cs.C.on)
@@ -1062,6 +1141,16 @@ class AutoRefresh(unittest.TestCase):
         self.until(f" ({first + 2}|{first + 3})s ago")    # the age moves on with nothing read
         read(41)
         self.until("Usage: W 41% .1d ")
+
+    def test_a_text_that_no_encoding_can_write(self):
+        (self.home / ".claude.json").write_text('{"oauthAccount": {"accountUuid": "a-1", "displayName": "An\\ud800n"}}')
+        self.start("-a", "-s")
+        self.until("account An[?]n(.*\n)+.*One")
+        self.start("--watch", "9", "-s")
+        end = time.monotonic() + 10
+        while not re.search(rb"account An[?]n(.*\n)+.*One", self.raw) and time.monotonic() < end:
+            self.read(0.1)
+        self.assertRegex(self.raw, rb"account An[?]n(.*\n)+.*One")
 
     def test_the_ages_move_on_with_nothing_read(self):
         self.write(self.pids[0], "One", "idle", ago=10)

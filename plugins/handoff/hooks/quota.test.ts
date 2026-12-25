@@ -130,26 +130,39 @@ test('two readings can be of one account when no window that both have resets at
 const spent: Quota = { window: five(86.9), level: 2, closeAt: 85, pace: 1.4, sessions: 5, at: NOW }
 const near: Quota = { window: five(72), level: 1, closeAt: 85, pace: 1.4, sessions: 5, minutesLeft: 9, at: NOW }
 
+/** What a session that was only asked to resume is told at level 2. */
+const LEAVE_IT = 'When all this session was asked is to resume a handoff and it has not claimed it yet, do not claim it nor write another: ' +
+  'it stays open as it is. Tell the user so, with the ways out: wait for the reset, change to another account, or run ' +
+  '`/handoff resume --forced` to go on anyway. '
+
 test('the notes for the model', () => {
-  expect(quotaNote(near, false)).toBe('[quota-guard] The 5-hour limit is 72% used and grows ~1.4 points a minute, with 5 sessions open here. ' +
+  expect(quotaNote(near, false, false)).toBe('[quota-guard] The 5-hour limit is 72% used and grows ~1.4 points a minute, with 5 sessions open here. ' +
     'At 85% (in ~9 min) this session has to close. Go on, but start nothing that does not fit in that time (a box, a long review, a release).')
-  expect(quotaNote({ ...near, window: week(72), pace: 0.04, sessions: 1, closeAt: 84.2, minutesLeft: undefined }, false)).toBe(
+  expect(quotaNote({ ...near, window: week(72), pace: 0.04, sessions: 1, closeAt: 84.2, minutesLeft: undefined }, false, false)).toBe(
     '[quota-guard] The weekly limit is 72% used, with 1 session open here. At 85% this session has to close. ' +
     'Go on, but start nothing that does not fit in what is left (a box, a long review, a release).')
-  expect(quotaNote(spent, false)).toBe('[quota-guard] The 5-hour limit is 86% used, past the 85% where this session has to close while there is ' +
+  expect(quotaNote(spent, false, false)).toBe('[quota-guard] The 5-hour limit is 86% used, past the 85% where this session has to close while there is ' +
     'enough left for all (5 sessions open here); it resets in 2 h 5 min (2026-12-05T14:05:00.000Z). Start nothing new. Take the step in ' +
     'progress to a clean point, commit it if you are allowed to, and run the handoff skill without asking. Do not wait for a CI run: stop the ' +
     'command that watches it, and name the run in the handoff, as the first thing to check. A box you are running gets this note too and ends ' +
-    'soon: wait for it. An explicit user instruction to go on in this session overrides this note.')
-  const boxed = quotaNote(spent, true)
+    `soon: wait for it. ${LEAVE_IT}An explicit user instruction to go on in this session overrides this note.`)
+  const boxed = quotaNote(spent, true, false)
   expect(boxed).toContain('commit what is done on the branch, and end with a report of what is left.')
   expect(boxed).not.toContain('handoff')
-  expect(quotaNote({ ...spent, window: { kind: 'five_hour', percent: 86 } }, false)).toContain('(5 sessions open here). Start nothing new.')
+  expect(quotaNote({ ...spent, window: { kind: 'five_hour', percent: 86 } }, false, false)).toContain('(5 sessions open here). Start nothing new.')
+})
+
+test('only a session of the person, outside a box and at level 2, is told to leave the handoff it did not claim', () => {
+  expect(quotaNote(spent, false, true)).toBe(quotaNote(spent, false, false).replace(LEAVE_IT, ''))
+  for (const isAlone of [false, true]) {
+    expect(quotaNote(spent, true, isAlone)).not.toContain('claim')
+    for (const isBoxed of [false, true]) expect(quotaNote(near, isBoxed, isAlone)).not.toContain('claim')
+  }
 })
 
 test('the line for the person', () => {
-  expect(quotaPersonNote(spent, false)).toBe('The 5-hour limit is 86% used: this session closes with a handoff. It resets in 2 h 5 min. ' +
-    'To go on here anyway, say so in your next prompt.')
+  expect(quotaPersonNote(spent, false)).toBe('The 5-hour limit is 86% used: this session starts nothing new, and closes with a handoff if ' +
+    'it has work to pass on. It resets in 2 h 5 min. To go on here anyway, say so in your next prompt.')
   expect(quotaPersonNote({ ...spent, window: { kind: 'seven_day', percent: 98 } }, true)).toBe(
     'The weekly limit is 98% used: this session closes with a report. To go on here anyway, say so in your next prompt.')
 })
@@ -169,8 +182,12 @@ test('what a resume says at each level', () => {
   expect(resumeRule(undefined, false)).toBe('')
   expect(resumeRule({ ...near, level: 0 }, false)).toBe('')
   expect(resumeRule(near, false)).toContain('the 5-hour limit is 72% used. At 85% (in ~9 min) this session has to close, so take from the next step only what fits')
-  expect(resumeRule(spent, false)).toContain('Do not claim the handoff nor start its work.')
-  expect(resumeRule(spent, false)).toContain('to write a handoff (Mode 2) is still right.')
+  expect(resumeRule(spent, false)).toBe('**Do not resume now.** The 5-hour limit is 86% used, past the 85% where this session has to close while ' +
+    'there is enough left for all (5 sessions open here); it resets in 2 h 5 min (2026-12-05T14:05:00.000Z). Do not claim the handoff nor ' +
+    'start its work. When this session has claimed no handoff and did no work of its own, do not write one either, whatever a [quota-guard] ' +
+    'note says: the one to resume stays open as it is, and a new one would take its place. To write one (Mode 2) of work done here, or after ' +
+    'a claim, is still right. Tell the user these figures and the ways out, and stop: wait for the reset, change to another account, or run ' +
+    '`/handoff resume --forced` to go on anyway, at their own risk.\n\n')
   // The plugin looked right before it started that one, and nobody is there to read a refusal.
   expect(resumeRule(spent, true)).toContain('take from the next step only what fits')
 })

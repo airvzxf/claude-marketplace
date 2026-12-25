@@ -4,6 +4,7 @@ Run from the repository root:  python3 -m unittest discover -s tests -v
 """
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pty
@@ -118,6 +119,19 @@ class Parsing(unittest.TestCase):
         self.assertEqual(cs.pretty_model("claude-haiku-5-5-20260101"), "Haiku 5.5")
         self.assertEqual(cs.pretty_model(None), "-")
         self.assertEqual(cs.pretty_model("other"), "other")
+
+    def test_a_part_of_a_version_with_too_many_digits_counts_as_0(self):
+        for digits in (101, 5000):
+            self.assertEqual(cs.vkey("9" * digits + ".2-3"), (0, 2, 3))
+        self.assertEqual(cs.vkey("20261225103000." + "9" * 40), (20261225103000, 10 ** 40 - 1))    # a date, a commit id
+
+    def test_a_field_added_later_has_no_control_character(self):
+        every = "".join(map(chr, range(0x100)))
+        left = "".join(c for c in every if unicodedata.category(c) != "Cc")
+        self.assertEqual(cs.clean({"new\x9b": [{"x": every, "n": 5, "none": None}], "pair": (every, 1), "session_id": every, "plugins": {every: every},
+                                   "plugins_held": {every: [every]}}),
+                         {"new": [{"x": "\t\n" + left, "n": 5, "none": None}], "pair": ["\t\n" + left, 1], "session_id": left, "plugins": {left: left},
+                          "plugins_held": {left: [left]}})
 
     def test_clip_keeps_display_width(self):
         self.assertEqual(cs.clip("abcdef", 4), "abc…")
@@ -677,6 +691,11 @@ class PluginVersions(unittest.TestCase):
         for odd in ([], 5, {"plugins": []}):
             self.assertEqual(installed(odd), {})
 
+    def test_a_version_of_too_many_digits(self):
+        (cs.PLUGINS_DIR / "installed_plugins.json").write_text(json.dumps(
+            {"plugins": {"a@m": [{"version": "9" * 5000}, {"version": "0.1.0"}], "b@m": [{"version": "1.0.0"}]}}))
+        self.assertEqual(cs.installed_plugins(), {"a@m": "0.1.0", "b@m": "1.0.0"})
+
 
 class ProjectName(unittest.TestCase):
     def setUp(self):
@@ -836,7 +855,8 @@ class Traps(unittest.TestCase):
 
 
 class AccountFiles(unittest.TestCase):
-    """~/.claude.json and the saved accounts: what is of another kind there counts as no account."""
+    """~/.claude.json and the saved accounts: what is of another kind there counts as no account.
+    And the records of the sessions, where it counts as missing."""
     SAVED = ".local/share/claude-accounts/{}/account.json"
     ODD = (5, True, ["a"], {"a": 1})
     SHAPES = (5, True, "x", ["a"], *({"oauthAccount": x} for x in (5, True, "x", ["a"])),
@@ -900,6 +920,61 @@ class AccountFiles(unittest.TestCase):
                                  {"oauthAccount": ids})
         self.assertEqual(found["told"], ("work", None))
 
+    def test_the_record_of_a_session(self):
+        pid = os.getpid()
+        wide = "".join(chr(0xFF10 + int(c)) for c in str(pid))    # int() takes these digits too
+
+        def shown(records):
+            """With a session for each record, all at once."""
+            for i, fields in enumerate(records):
+                record = {"pid": pid, "sessionId": f"odd-{i}", "cwd": "/x/api", **fields}
+                self.write(f".claude/sessions/odd-{i}.json", {k: v for k, v in record.items() if v is not None})
+            return self.shown()
+
+        for fields, odd, shows in (
+                (["sessionId"], (7, True, [1], {}, {"a": 1}, "\0", "\x1b\n\x9b"), False),
+                (["pid"], ("abc", True, 1.5, float(pid), f" {pid} ", f"+{pid}", f"{pid}\n", wide, [pid], {}, {"a": 1}, "9" * 5000), False),
+                (["cwd"], (5, True, 1.5, ["/x/api"], {"a": 1}), True),
+                (["statusUpdatedAt", "startedAt"], ("x", "1766600000000", True, [1], {"a": 1}, float("nan"), float("inf"), 10 ** 400), True)):
+            with self.subTest(fields):
+                expected = shown([dict.fromkeys(fields)] * len(odd))
+                self.assertEqual(shown(dict.fromkeys(fields, x) for x in odd), expected)
+                self.assertEqual({x["session_id"] for x in expected[1]["sessions"]},
+                                 {"told", "untold", *(f"odd-{i}" for i in range(len(odd)) if shows)})
+                for f in (self.home / ".claude/sessions").glob("odd-*"):
+                    f.unlink()
+
+    def test_the_release_and_the_plugins_installed(self):
+        (self.home / ".local/share/claude/versions/1.0.0").mkdir(parents=True)
+        path, huge = ".cache/claude-sessions/release.json", "9" * 5000
+        cache = {"checked": time.time(), "channel": "latest", "version": "9.9.9"}
+        text, *_ = self.check(path, [{**cache, "checked": x} for x in ("x", None, True, [1], {}, float("nan"), 10 ** 400)], cache)
+        self.assertEqual(text.count(" · ↑ 9.9.9 available"), 3)
+        text, *_ = self.check(path, [[1], "x", 7, True, *({**cache, "version": x} for x in (
+            5, [1], {}, "9.9.9\x1b[2J", "9.9.9\n", "9.9", huge + ".9.9"))], {})
+        self.assertNotIn("available", text)
+        self.check(".claude/plugins/installed_plugins.json", [{"plugins": {"a@m": [{"version": huge}, {"version": "0.1.0"}]}}],
+                   {"plugins": {"a@m": [{"version": "0.1.0"}]}})
+
+    def test_only_the_control_characters_of_an_account_go(self):
+        saved = self.home / self.SAVED.format("work").removesuffix("/work/account.json")
+        folder = saved / "work"
+        family = "Zoë  de la Cruz \U0001f468\u200d\U0001f469\u200d\U0001f467"
+        for raw, shown in ((family, family), ("A\r\nB\tC", "A B C"), ("A\v\f\x85B  C", "A B  C"), ("\x1b[31mA\x7f\x9b2J\1", "[31mA2J"),
+                           ("\1\x9b", None), (" \n ", None)):
+            with self.subTest(raw):
+                folder = folder.rename(saved / raw)
+                texts = {"emailAddress": raw, "displayName": raw}
+                self.write(folder / "account.json", {"oauthAccount": {"accountUuid": "a-1", **texts}})
+                self.write(".claude.json", {"oauthAccount": {"accountUuid": "b-2", **texts}})
+                text, data = self.shown()
+                self.assertEqual(data["active_account"], shown)
+                self.assertEqual({x["session_id"]: (x["account"], x["email"]) for x in data["sessions"]}, {"told": (shown, shown), "untold": (None, shown)})
+                self.assertEqual(text.count(f" · account {shown} · "), 3 if shown else 0)
+                self.assertEqual(len(re.findall(f" · (?:⚠ )?{re.escape(shown or '-')} · -\n", text)), 4)    # each session, in two views
+                self.write(".claude.json", {"oauthAccount": {"accountUuid": "a-1", "displayName": "Ann"}})
+                self.assertEqual(self.shown()[1]["active_account"], shown or "Ann")
+
 
 class OddText(unittest.TestCase):
     """JSON and the names of folders bring characters that no encoding can write: a "?" at most, and the rest is shown."""
@@ -938,9 +1013,9 @@ class OddText(unittest.TestCase):
         cache = self.home / ".claude/plugins/cache/m/other"
         os.rename(cache / "0.9", os.fsencode(cache / "0.") + b"\xff9")
         (self.home / ".local/share/claude/versions/1.0.0").mkdir(parents=True)
-        self.write(".cache/claude-sessions/release.json", {"checked": time.time(), "channel": "latest", "version": "9.9.9-\ud800x"})
+        self.write(".cache/claude-sessions/release.json", {"checked": time.time(), "channel": "latest", "version": "9.9.9"})
 
-        header, rows, table = ("account An?n", "9.9.9-?x available"), ("wo?rk", "a?@x"), ("other", "0.?9")
+        header, rows, table = ("account An?n", "9.9.9 available"), ("wo?rk", "a?@x"), ("other", "0.?9")
         for encoding in ("utf-8", "ascii"):
             for args, texts in {(): header + rows, ("-l",): header + rows, ("-s",): header, ("-p",): ("pl?ug", "1.?2", *table), ("-o",): table,
                                 ("-u",): ("An?n",), ("--views", ",".join(cs.VIEWS)): (*header, *rows, "pl?ug", "1.?2", *table)}.items():
@@ -952,9 +1027,87 @@ class OddText(unittest.TestCase):
                         self.assertEqual(len({cs.dwidth(line) for line in out.splitlines()}), 1, out)
             with self.subTest(args="--json", encoding=encoding):
                 data = json.loads(self.run_it("--json", encoding=encoding))
-                self.assertEqual((data["active_account"], data["released"], data["plugins"]), ("An?n", "9.9.9-?x", {"pl?ug@m": "1.?2"}))
+                self.assertEqual((data["active_account"], data["released"], data["plugins"]), ("An?n", "9.9.9", {"pl?ug@m": "1.?2"}))
                 self.assertEqual({(x["account"], x["email"], x["plugins"]["other@m"]) for x in data["sessions"]},
                                  {("wo?rk", None, "0.?9"), (None, "a?@x", "0.?9")})
+
+    # In a color that the program does not use, so it is never taken for one of its own.
+    BAD, LEFT = "\x1b[99m\x07\x7f\x9b2J", "[99m2J"
+
+    def controls(self, out):
+        """The control characters of an output, but for the colors and the line breaks of the program."""
+        return [c for c in re.sub(r"\033\[(?!99m)[0-9;]+m", "", out) if c != "\n" and unicodedata.category(c) == "Cc"]
+
+    def test_no_control_character_is_printed(self):
+        bad, left = self.BAD, self.LEFT
+        sid, cwd = f"{bad}\r\n\tid", f"/x/a{bad}\n\tpi"
+        self.session("odd", sessionId=sid, cwd=cwd)
+        self.write(f".claude/projects/{re.sub('[^A-Za-z0-9]', '-', cwd)}/{sid}.jsonl", '{"type":"ai-title","aiTitle":"Found"}\n')
+        self.write(".claude/projects/-x-api/told.jsonl", "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in (
+            {"type": "session-owner", "accountUuid": "b-2"}, {"type": "ai-title", "aiTitle": f"T\0{bad}\n\tt"},
+            {"type": "last-prompt", "lastPrompt": f"P\0{bad}\n\tp"}, {"type": "system", "subtype": "away_summary", "content": f"S\0{bad}\n\ts"})))
+        self.write(".claude.json", {"oauthAccount": {"accountUuid": "a-1", "displayName": f"An\0{bad}n", "emailAddress": f"a\0{bad}@x"}})
+        self.write(f".local/share/claude-accounts/wo{bad}rk/account.json", {"oauthAccount": {"accountUuid": "b-2"}})
+        plugin, version = f"pl{bad}\n\tug", f"1.{bad}\n\t2"
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {    # two names that become the same one
+            f"pl\0{bad}ug@m": [{"version": "0"}], f"{plugin}@m": [{"version": version}]}})
+        self.write(f".claude/plugins/cache/m/{plugin}/{version}/.in_use/{os.getpid()}", {"procStart": cs.proc_table()[os.getpid()][2]})
+        for name in ("1.0.0", "9.9.9\n"):
+            (self.home / ".local/share/claude/versions" / name).mkdir(parents=True)
+        self.write(".cache/claude-sessions/release.json", {"checked": time.time(), "channel": "latest", "version": f"9.9.9{bad}"})
+
+        for color in ("never", "always"):
+            out = self.run_it("--color", color, "--views", ",".join(cs.VIEWS))
+            self.assertEqual(self.controls(out), [], color)
+            for shown in (f"{left}id", f"An{left}n", f"a{left}@x", f"wo{left}rk", f"/x/a{left} pi", f"pl{left}ug", f"1.{left}2", "v1.0.0", f"S{left} s"):
+                self.assertIn(shown, out, color)
+            self.assertNotIn("9.9.9", out)
+            self.assertIn("No session has a version or plugin restart pending.", out)    # both sides are cleaned
+        out = self.run_it("--json")
+        data = json.loads(out)
+        self.assertEqual((self.controls(out), re.findall(r"\\[^nt]", out)), ([], []))
+        self.assertEqual([data[k] for k in ("newest_installed", "released", "active_account", "plugins")],
+                         ["1.0.0", None, f"An{left}n", {f"pl{left}ug@m": f"1.{left}2"}])
+        self.assertEqual({x["session_id"]: [x[k] for k in ("cwd", "title", "last_prompt", "summary", "account", "email", "plugins")] for x in data["sessions"]}, {
+            "told": ["/x/api", f"T{left}\n\tt", f"P{left}\n\tp", f"S{left}\n\ts", f"wo{left}rk", None, data["plugins"]],
+            f"{left}id": [f"/x/a{left}\n\tpi", "Found", None, None, None, f"a{left}@x", data["plugins"]]})
+
+    def test_a_valid_session_shows_as_always(self):
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        at, usual = int(time.time()) - 7300, {"procStart": cs.proc_table()[p.pid][2], "sessionId": "2685810d-aaaa", "cwd": "/x/api/a\tb\nc"}
+        self.write(".claude/projects/-x-api-a-b-c/2685810d-aaaa.jsonl", '{"type":"ai-title","aiTitle":"One\\ntwo"}\n'
+                   '{"type":"api-request","params":{"model":"claude-opus-5-6","output_config":{"effort":"high"}}}\n')
+        self.write(".claude/projects/-x-api-a-b-c/2685810d-aaaa/subagents/agent-1.meta.json", {"description": "Looks\nat it"})
+        for name in ("2.1.99", "2.1.347"):
+            (self.home / ".local/share/claude/versions" / name).mkdir(parents=True)
+        self.write(".cache/claude-sessions/release.json", {"checked": at, "channel": "latest", "version": "2.1.1000"})
+        for pid in (p.pid, str(p.pid)):
+            self.session("valid", **{**usual, "pid": pid}, name="Fix  it", nameSource="user", kind="interactive", entrypoint="cli", status="busy",
+                         statusUpdatedAt=at * 1000 + 500, startedAt=at * 1000, version="2.1.346")
+            self.assertEqual(self.run_it().splitlines()[:4], [
+                "Claude sessions · 2 open · 1 busy · 1 background · v2.1.347 · offline · ↑ 2.1.1000 available · claude update",
+                "  ⟳v 1 version restart",
+                f"{'  ● ⟳v a b c · Fix it busy':98}{p.pid:>7} 2685810d   2h",
+                "    /x/api/a b c · Opus 5.6 high · - · ⟳ 2.1.346 · agents 1/1 running"])
+            data = json.loads(self.run_it("--json"))
+            self.assertEqual(next(x for x in data["sessions"] if x["session_id"] != "told"), {
+                "pid": p.pid, "session_id": "2685810d-aaaa", "name": "Fix it", "name_source": "user", "title": "One\ntwo", "project": "a b c",
+                "cwd": "/x/api/a\tb\nc", "kind": "interactive", "entrypoint": "cli", "status": "busy", "raw_status": "busy", "waiting_for": None,
+                "status_since": at + 0.5, "started": at, "version": "2.1.346", "restart_needed": True, "plugins": {}, "plugins_held": {},
+                "model": "claude-opus-5-6", "effort": "high", "mode": None, "account": None, "email": None, "owner_mismatch": False, "pr": None,
+                "pr_url": None, "summary": None, "last_prompt": None, "background": 0, "background_ids": [], "foreground": 0, "helpers": [],
+                "agents": 1, "agents_running": 1, "agents_active": ["Looks\nat it"], "current": False})
+            del data["generated"], data["sessions"]
+            self.assertEqual(data, {"newest_installed": "2.1.347", "released": "2.1.1000", "channel": "latest", "update_available": True,
+                                    "active_account": None, "usage": None, "offline": True, "plugins": {}})
+
+    def test_a_name_too_long_for_a_file(self):
+        for field, odd in (("cwd", "/x/" + "a" * 300), ("sessionId", "a" * 300)):
+            with self.subTest(field):
+                self.session("odd", **{field: odd})
+                self.assertIn(odd, [x[{"sessionId": "session_id"}.get(field, field)] for x in json.loads(self.run_it("--json"))["sessions"]])
 
     def test_a_path_that_no_file_can_have(self):
         for bad in ("\ud800", "\0"):
@@ -1201,6 +1354,30 @@ class AutoRefresh(unittest.TestCase):
             self.assertEqual(run(*args)[0], 2, args)
         self.assertEqual(run("--views", "list,outdated"), (0, []))
 
+    def test_a_closed_standard_output(self):
+        def start(*args):
+            p = subprocess.Popen(["sh", "-c", 'exec python3 -B "$@" >&-', "sh", str(SCRIPT), "--offline", *args], stderr=subprocess.PIPE, text=True,
+                                 env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            return p
+
+        def end(p):
+            return p.communicate(timeout=15)[1], p.returncode
+
+        for args in ([], ["--json"], ["-u"], ["-p", "--color", "always"], ["-V"], ["-h"]):    # the same as with > /dev/null
+            with self.subTest(args):
+                self.assertEqual(end(start(*args)), ("", 0))
+        with self.subTest("-a"):
+            self.assertEqual(end(start("-a")), ("claude-sessions: --auto-refresh needs a terminal\n", 1))
+        for color in ("auto", "always", "never"):
+            with self.subTest("--watch", color=color):
+                p = start("--watch", "0.5", "--color", color)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.wait(1.5)
+                p.terminate()
+                self.assertEqual(end(p), ("", -signal.SIGTERM))
+
 
 class Release(unittest.TestCase):
     def test_a_process_that_stays_open_asks_once_a_minute(self):
@@ -1214,6 +1391,41 @@ class Release(unittest.TestCase):
             clock.return_value = 500
             cs.released_version(True)
             self.assertEqual(fork.call_count, 2)
+
+    def test_a_cache_of_another_kind(self):
+        good, now = {"channel": "latest", "version": "9.9.9"}, time.time()
+        caches = (    # the version that each one shows, and whether the server is asked again
+            *((x, None, True) for x in ([1], "x", 7, True, None, {})),
+            *(({**good, "checked": x}, "9.9.9", True) for x in ("x", None, True, [1], {"a": 1}, float("nan"), 10 ** 400, now - 7 * 3600)),
+            *(({**good, "checked": now, "version": x}, None, False) for x in (
+                5, [1], {}, "", "9.9", "v9.9.9", "9.9.9\x1b[2J", "9.9.9\n", "٩.٩.٩", "9" * 5000 + ".9.9")),
+            ({**good, "checked": now}, "9.9.9", False), ({**good, "checked": now, "channel": "stable"}, None, True))
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.getsignal(signal.SIGCHLD))
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(cs, CACHE_DIR=Path(d), update_channel=lambda: "latest"), \
+                mock.patch("os.fork", return_value=1) as fork, mock.patch("urllib.request.urlopen") as ask:
+            for cache, version, asks in caches:
+                with self.subTest(str(cache)[:80]):
+                    file = Path(d) / "release.json"
+                    file.write_text(json.dumps(cache))
+                    fork.reset_mock()
+                    with mock.patch.object(cs, "release_asked", float("-inf")):
+                        self.assertEqual((cs.released_version(False), fork.called), (version, asks))
+                    for answer, kept in ((OSError(), version), ([io.BytesIO(b"9.9.9\x1b[2J")], version), ([io.BytesIO(b"9.9.10\n")], "9.9.10")):
+                        ask.side_effect = answer
+                        file.write_text(json.dumps(cache))
+                        cs.refresh_release("latest")
+                        new = json.loads(file.read_text())
+                        self.assertEqual((new["version"], new["ok"], new["channel"]), (kept, kept == "9.9.10", "latest"))
+                        self.assertGreaterEqual(new["checked"], now)
+
+    def test_a_folder_that_is_no_version(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cs, "VERSIONS_DIR", Path(d)):
+            for name in ("9.9.9\n", "9.9.9.tmp", "٩.٩.٩"):
+                (Path(d) / name).mkdir()
+            self.assertIsNone(cs.newest_installed())
+            for name in ("2.1.99", "2.1.347"):
+                (Path(d) / name).mkdir()
+            self.assertEqual(cs.newest_installed(), "2.1.347")
 
 
 class Version(unittest.TestCase):

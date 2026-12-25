@@ -1,7 +1,7 @@
 import type { On, SessionRateLimit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { CHANGED_NOTE, FORCED_RULE } from './quota'
-import { resume } from './register'
+import { register, resume } from './register'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
@@ -469,7 +469,8 @@ test('usage: each level is told once per session and window, to the model, and l
   await stop($)
   await stop($)
   expect(await call($)).toEqual([])
-  expect(w.logs).toEqual(['The 5-hour limit is 95% used: this session closes with a handoff. It resets in 1 h 44 min. To go on here anyway, say so in your next prompt.'])
+  expect(w.logs).toEqual(['The 5-hour limit is 95% used: this session starts nothing new, and closes with a handoff if it has work to pass on. ' +
+    'It resets in 1 h 44 min. To go on here anyway, say so in your next prompt.'])
   expect((await ask($, 's2'))[0]).toContain('95% used')
   w.context.rateLimits = used(96, inMinutes(425))
   expect((await call($))[0]).toContain('96% used')
@@ -709,6 +710,77 @@ test('usage: a prompt that forces the resume brings no note, though it comes bef
   expect((await enter('/handoff resume /h/1.md', 's1'))[0]).toContain('97% used')
   expect(await enter('/handoff resume /h/1.md --forced', 's2')).toEqual([])
   expect(await call($, 's2')).toEqual([])
+})
+
+/** What only a session of the person is told at level 2. */
+const LEAVE_IT = 'When all this session was asked is to resume a handoff and it has not claimed it yet, do not claim it nor write another'
+
+test('usage: the first prompt of a session of the person says to leave a handoff that it did not claim', async ($, on) => {
+  usageWorld(on, 96)
+  await arrive($)
+  const [note, ...rest] = await ask($)
+  expect(note).toContain(LEAVE_IT)
+  expect(rest).toEqual([])
+})
+
+/**
+ * The module on an engine made by hand: the simulated one lets no hook answer the id of a new session, so there the plugin never
+ * starts one. `fire` runs the module's hook of an event; `opened` is what the new session was started with, or why it was not.
+ */
+function byHand (options: Record<string, unknown>) {
+  const hooks: Record<string, (...args: unknown[]) => Promise<any>> = {}
+  register(((event: string, hook: never) => { hooks[event] = hook }) as never, options as never)
+  const files: Record<string, string> = { [LOGIN]: login('a-1'), [PATH]: HANDOFF }
+  const env: Record<string, string> = { HOME: '/home/me', XDG_STATE_HOME: '/state' }
+  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50), pause: () => {} }
+  let answer = (_: string) => {}
+  const opened = new Promise<string>(resolve => { answer = resolve })
+  const $ = {
+    clock: { now: async () => NOW, after: (_: number, run: () => void) => { world.pause = run } },
+    command: { run: async ({ args }: { args: string }) => answer(args) },
+    env: { get: async (name: string) => env[name] },
+    fs: {
+      exists: async () => false,
+      list: async (folder: string) => Object.keys(files).filter(path => path.startsWith(`${folder}/`))
+        .map(path => ({ name: path.slice(folder.length + 1), kind: 'file', mtimeMs: NOW })),
+      read: async (path: string) => files[path],
+      stat: async () => ({ mtimeMs: NOW })
+    },
+    prompt: { read: async () => ({ text: '' }) },
+    session: {
+      id: async () => world.id,
+      load: async () => ({ id: world.id = 'bbbbbbbb-0000' }),
+      root: async () => '/work/app',
+      usage: async () => ({ context: {}, rateLimits: world.rateLimits })
+    },
+    ui: { log: async (text: string) => answer(text), notify: async () => {}, toast: () => {} }
+  }
+  const fire = (event: string, e: object = {}) => hooks[event]!($, e, async () => ({}))
+  /** The notes at a prompt that enters the session, written by the person or by the plugin. */
+  const enter = async (kind: string): Promise<string[]> => {
+    await fire('prompt.submit', { origin: { kind } })
+    return (await fire('classic.UserPromptSubmit', { prompt: 'go', session_id: world.id })).additionalContext ?? []
+  }
+  return { world, opened, fire, enter }
+}
+
+test('usage: a session that the plugin started by itself is not told to leave its handoff, until the person writes there', async () => {
+  const { world, opened, fire, enter } = byHand(alone.options)
+  await enter('composer')
+  await fire('turn.start')
+  await fire('session.measure', { changed: ['rateLimits'] })
+  await fire('turn.complete', { reason: 'answer' })
+  await fire('session.state', { status: 'idle' })
+  world.pause()
+  expect(await opened).toBe(`resume ${PATH} unattended`)
+  world.rateLimits = used(96)
+  await fire('session.measure', { changed: ['rateLimits'] })
+  const [note, ...rest] = await enter('plugin')
+  expect(note).toContain('run the handoff skill without asking')
+  expect(note).not.toContain('claim')
+  expect(rest).toEqual([])
+  world.id = 'cccccccc-0000'
+  expect((await enter('composer'))[0]).toContain(LEAVE_IT)
 })
 
 test('usage: `--forced` silences its session, and not the next', async ($, on) => {

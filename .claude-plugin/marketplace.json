@@ -21,7 +21,7 @@
       "name": "handoff",
       "source": "./plugins/handoff",
       "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows, and a usage guard closes the session before the 5-hour or weekly limit cuts it.",
-      "version": "0.8.2",
+      "version": "0.8.3",
       "category": "productivity"
     },
     {

@@ -135,7 +135,7 @@ export const register: Register = (on, options) => {
       ? await carryOver($, guard, e.session_id).catch(err => [
         `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed.`])
       : []
-    const notes = [...carried, ...await notesForModel($, guard, quota, e, true)]
+    const notes = [...carried, ...await notesForModel($, guard, quota, alone, e, true)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
@@ -143,7 +143,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // The engine asks for the skill's text, where the word is read too, only after this: no note may say to close by then.
     if (isForcedResume(e.prompt)) quota.forced.add(e.session_id)
-    const notes = await notesForModel($, guard, quota, e, false)
+    const notes = await notesForModel($, guard, quota, alone, e, false)
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
@@ -259,7 +259,7 @@ function measure (guard: Guard, sessionId: string, tokens: number | undefined): 
  * the login is no longer of the account whose usage it was told.
  */
 async function notesForModel (
-  $: EngineInterface, guard: Guard, quota: QuotaGuard, e: { session_id: string; agent_id?: string }, isAfterResponse: boolean
+  $: EngineInterface, guard: Guard, quota: QuotaGuard, alone: Alone, e: { session_id: string; agent_id?: string }, isAfterResponse: boolean
 ): Promise<string[]> {
   if (e.agent_id) return [] // a subagent's context is not the session's
   const usage = await $.session.usage()
@@ -276,7 +276,7 @@ async function notesForModel (
   for (const mark of outdated) Object.assign(mark, { model: 0, person: false }) // told again if the login goes back
   if (near) {
     near.mark.model = near.level
-    notes.push(quotaNote(near, Boolean(await $.env.get('AGENT_BOX'))))
+    notes.push(quotaNote(near, Boolean(await $.env.get('AGENT_BOX')), alone.rotations > 0))
   } else if (outdated.length) notes.push(CHANGED_NOTE)
   return notes
 }

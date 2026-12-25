@@ -146,8 +146,12 @@ function spentOf (quota: Quota): string {
     `(${openOf(quota)})${reset ? `; it resets ${reset}` : ''}.`
 }
 
-/** The note for the model the first time its session reaches a level; `isBoxed` in a box of `agent-box`. */
-export function quotaNote (quota: Quota, isBoxed: boolean): string {
+/**
+ * The note for the model the first time its session reaches a level; `isBoxed` in a box of `agent-box`, `isAlone` in a session
+ * that the plugin started by itself. That one is not told to leave the handoff it was asked to resume: without one of its own
+ * the chain would stop, with nobody there to go on.
+ */
+export function quotaNote (quota: Quota, isBoxed: boolean, isAlone: boolean): string {
   if (quota.level < 2) {
     const pace = quota.pace >= 0.05 ? ` and grows ~${quota.pace.toFixed(1)} points a minute` : ''
     return `[quota-guard] The ${usedOf(quota)}${pace}, with ${openOf(quota)}. ${closingOf(quota)} this session has to close. ` +
@@ -159,7 +163,12 @@ export function quotaNote (quota: Quota, isBoxed: boolean): string {
       ? 'commit what is done on the branch, and end with a report of what is left. '
       : 'commit it if you are allowed to, and run the handoff skill without asking. Do not wait for a CI run: stop the ' +
         'command that watches it, and name the run in the handoff, as the first thing to check. A box you are running ' +
-        'gets this note too and ends soon: wait for it. ') +
+        'gets this note too and ends soon: wait for it. ' +
+        (isAlone
+          ? ''
+          : 'When all this session was asked is to resume a handoff and it has not claimed it yet, do not claim it nor write ' +
+            'another: it stays open as it is. Tell the user so, with the ways out: wait for the reset, change to another ' +
+            'account, or run `/handoff resume --forced` to go on anyway. ')) +
     'An explicit user instruction to go on in this session overrides this note.'
 }
 
@@ -171,8 +180,8 @@ export const CHANGED_NOTE = '[quota-guard] The login changed to another account.
 /** The line for the person at the end of a turn, at level 2. */
 export function quotaPersonNote (quota: Quota, isBoxed: boolean): string {
   const reset = quota.window.resetsAt === undefined ? '' : ` It resets in ${spell(quota.window.resetsAt - quota.at)}.`
-  return `The ${usedOf(quota)}: this session closes with a ${isBoxed ? 'report' : 'handoff'}.${reset} ` +
-    'To go on here anyway, say so in your next prompt.'
+  const closing = isBoxed ? 'closes with a report' : 'starts nothing new, and closes with a handoff if it has work to pass on'
+  return `The ${usedOf(quota)}: this session ${closing}.${reset} To go on here anyway, say so in your next prompt.`
 }
 
 /** What the skill says before it resumes a handoff; nothing at level 0. */
@@ -182,8 +191,10 @@ export function resumeRule (quota: Quota | undefined, isUnattended: boolean): st
     return `Usage: the ${usedOf(quota)}. ${quota.level === 1 ? closingOf(quota) : 'Soon'} this session has to close, so take ` +
       'from the next step only what fits before that, and leave the rest for the next handoff.\n\n'
   }
-  return `**Do not resume now**; to write a handoff (Mode 2) is still right. ${spentOf(quota)} Do not claim the handoff nor start its work. Tell the user these ` +
-    'figures and the ways out, and stop: wait for the reset, change to another account, or run ' +
+  return `**Do not resume now.** ${spentOf(quota)} Do not claim the handoff nor start its work. When this session has claimed no ` +
+    'handoff and did no work of its own, do not write one either, whatever a [quota-guard] note says: the one to resume stays open ' +
+    'as it is, and a new one would take its place. To write one (Mode 2) of work done here, or after a claim, is still right. Tell ' +
+    'the user these figures and the ways out, and stop: wait for the reset, change to another account, or run ' +
     '`/handoff resume --forced` to go on anyway, at their own risk.\n\n'
 }
 

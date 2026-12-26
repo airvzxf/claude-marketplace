@@ -108,6 +108,8 @@ class Hook(unittest.TestCase):
                      *(json.dumps({**good, name: value}) for name in good for value in (None, 5, [], {}, "x", {"command": None}, {"command": ["make"]}))):
             self.assertEqual(self.raw(text), "", text[:200])
         self.assertNotEqual(self.raw(json.dumps(good)), "")
+        got = subprocess.run([sys.executable, str(PLUGIN / "hooks/remind.py")], input=b"{", env=self.env, capture_output=True, timeout=20)    # without the shell that hides it
+        self.assertEqual((got.returncode, got.stdout, got.stderr), (0, b"", b""))
 
     def test_a_long_command_does_not_take_long(self):
         for command in ("make " + "x" * (1 << 20), "cat <<E\n" + "make\n" * 200_000 + "E", 'cargo "$(' * 2000, "make; " * 10_000):

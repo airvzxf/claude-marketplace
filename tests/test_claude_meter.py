@@ -1214,7 +1214,7 @@ class Report(Case):
         self.assertEqual(set(self.ingest()), {"schema", "read", "unchanged", "unreadable", "new", "updated", "lines_lost", "fields_ignored", "seconds"})
         text = (ROOT / "README.md").read_text().partition("### The JSON")[2].partition("\n## ")[0]
         parts = re.split(r"(?m)^\*\*(?=`|A row)", text)[1:]
-        parts = [*parts[:3], parts[-1]]    # those of `resources`, between them, have their own test
+        parts = [*parts[:3], next(x for x in parts if x.startswith("`claude-meter status"))]    # those of `resources` and `bench` have their own tests
         self.assertEqual([set(re.findall(r"(?m)^\| `(\w+)` \|", part)) for part in parts], [report, total, coverage, status])
 
     def test_every_key(self):

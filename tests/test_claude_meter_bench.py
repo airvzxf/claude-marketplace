@@ -323,6 +323,13 @@ class Real(Case):
     def setUp(self):
         super().setUp()
         self.mark = f"{random.randrange(10 ** 6, 10 ** 7)}"    # of the processes of this test: `sleep 300.<mark>`
+        self.addCleanup(self.sweep)
+
+    def sweep(self):
+        """What a test that failed left."""
+        for pid in self.alive():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
     def alive(self):
         found = []
@@ -345,6 +352,7 @@ class Real(Case):
     def test_a_signal_leaves_no_child(self):
         """Also one that does not listen, one in the background, and what the setup left."""
         line = f"sleep 300.{self.mark} & (trap '' TERM; sleep 300.{self.mark}; sleep 300.{self.mark}) & sleep 300.{self.mark}"
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))    # a shell's & leaves it ignored
         for number, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
             p = self.start("--a", line, "--setup", f"sleep 300.{self.mark} &", "--warmup", "0", "--reps", "2")
             self.addCleanup(p.kill)

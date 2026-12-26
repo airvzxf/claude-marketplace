@@ -861,7 +861,8 @@ class Heavy(Base):
 
     def test_one_that_cannot_be_stopped_is_said_once_and_tried_every_hour(self):
         self.answer = "systemctl: no"
-        self.slice(1, populated=0)
+        for n in (1, 2):    # after a no, the other one waits too: each can take some seconds
+            self.slice(n, populated=0)
         self.sampler.tick()
         self.hour(3 * 3600 + 120)
         self.assertEqual(len(self.stopped()), 3)

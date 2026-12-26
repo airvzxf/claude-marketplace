@@ -1,0 +1,17 @@
+{
+  "description": "After a heavy command, says once an hour that `claude-meter run` makes the next ones yield to the rest of the machine.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/remind.py\" 2>/dev/null || true", "timeout": 5 }]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/remind.py\" 2>/dev/null || true", "timeout": 5 }]
+      }
+    ]
+  }
+}

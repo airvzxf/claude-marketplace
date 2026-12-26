@@ -142,7 +142,7 @@ elif name == "systemd-run":
     except FileExistsError:
         end(1, f"Failed to start transient service unit: Unit {SERVICE} was already loaded or has a fragment file.")
     after, = [shlex.split(x.partition("=")[2]) for x in options if x.startswith("ExecStopPost=")]
-    expand = lambda x: re.sub(r"\$(\$|\{?\w+\}?)", lambda m: "$" if m[1] == "$" else os.environ.get(m[1].strip("{}"), ""), x)
+    expand = lambda x: re.sub(r"%\w", "", re.sub(r"\$(\$|\{?\w+\}?)", lambda m: "$" if m[1] == "$" else os.environ.get(m[1].strip("{}"), ""), x))
     if os.fork():
         while (service() or {"state": "activating"})["state"] == "activating" and os.path.exists(at("service")):
             time.sleep(0.005)
@@ -765,8 +765,8 @@ class Command(Base):
         (self.home / ".claude").rename(self.home / ".other")
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / ".other")    # which the service does not see
         self.assertEqual(self.reserve()["reserved"], False)
-        data = self.reserve("--for", "2h", "--why", "a $HOME game of $5", "--disk", "40M")
-        self.assertEqual((data["reserved"], data["dry_run"], data["why"], data["session"], data["project"], data["holder_pid"]), (True, False, "a $HOME game of $5", None, None, 70))
+        data = self.reserve("--for", "2h", "--why", "a $HOME game of $5, 100%d", "--disk", "40M")
+        self.assertEqual((data["reserved"], data["dry_run"], data["why"], data["session"], data["project"], data["holder_pid"]), (True, False, "a $HOME game of $5, 100%d", None, None, 70))
         self.assertEqual((data["disk_bytes_per_second"], data["disks"], data["run_capped"]), (40_000_000, [SDA, SDB], True))
         self.assertAlmostEqual(data["end"]["epoch"] - data["start"]["epoch"], 7200, 2)
         self.assertAlmostEqual(data["left_seconds"], 7200, delta=5)
@@ -774,7 +774,7 @@ class Command(Base):
         self.assertEqual([self.unit(name) for name in names], [{"CPUWeight": "idle", **capped(40_000_000, SDA, SDB)}] * 2)
         now = self.reserve()
         self.assertEqual({**now, "left_seconds": 0}, {**data, "left_seconds": 0})
-        self.assertRegex(self.run_it("reserve"), r'\AReserved until [\d :-]+ \(2h left\), "a \$HOME game of \$5", by a terminal \(pid 70\)\. It also ends if that terminal closes\.\n')
+        self.assertRegex(self.run_it("reserve"), r'\AReserved until [\d :-]+ \(2h left\), "a \$HOME game of \$5, 100%d", by a terminal \(pid 70\)\. It also ends if that terminal closes\.\n')
         ended = self.reserve("--end")
         self.assertEqual(ended, {"schema": 1, "version": cm.VERSION, "ended": True, "undone": True, "why_not": None, "units": [*names, "claudeheavy.slice"], "not_as_before": []})
         self.assertEqual([self.unit(name)["CPUWeight"] for name in (*names, "claudeheavy.slice")], ["300", "[not set]", "[not set]"])

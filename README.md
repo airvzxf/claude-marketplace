@@ -649,7 +649,7 @@ Also with `--for`, when it opens one, and with `--dry-run`.
 | `reserved` | true or false | whether the machine is reserved now; false with `--dry-run` |
 | `dry_run` | true or false | whether it only says what it would do |
 | `not_undone` | true or false | whether something that an earlier reservation changed is not given back yet |
-| `why` | text | what for; null when nothing is reserved, and so are the ones that follow until `run_why_not`, but for the lists, which are empty |
+| `why` | text | what for; null when nothing is reserved, or when a reservation is just starting or ending, and so are the ones that follow until `run_why_not`, but for the lists, which are empty |
 | `start` | time | when it opened |
 | `end` | time | when its time is over |
 | `left_seconds` | number | until then |

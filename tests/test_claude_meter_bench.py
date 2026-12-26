@@ -209,6 +209,7 @@ class Bench(Case):
         if there:
             path.write_text(json.dumps({"version": 1, "why": why, "start": now, "end": now + end, "holder": {"pid": 1, "start": "1"}, "session": None, "project": None, "disk": None, "disks": [],
                                         "only": [], "windows": [], "run": None, "left_alone": []}))
+        return cm.until_when(now + end)
 
     def test_it_waits_while_the_machine_is_reserved(self):
         """As it does for noise: that it is quiet is not enough."""
@@ -257,8 +258,7 @@ class Bench(Case):
         self.assertEqual(set(data["repetitions"][0]), {"name", "clean", "seconds", "outside_cores", "peak_outside_cores", "mhz", "celsius"})
 
     def test_a_reservation_longer_than_the_wait_ends_it(self):
-        self.reserve(end=7200)
-        until = cm.until_when(time.time() + 7200)
+        until = self.reserve(end=7200)
         data = self.bench("--a", "x", "--reps", "5", "--wait", "1m", code=3)
         self.assertEqual((data["why_not"], self.host.looks, self.host.ran), (f'the machine is reserved until {until}, "recording", for longer than --wait 60 seconds', 40, ["x"]))
         self.assertTrue(self.text.startswith(f'Not enough: 0 clean of the 5 asked for, the machine is reserved until {until}, "recording", for longer'), self.text)

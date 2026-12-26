@@ -3973,7 +3973,7 @@ def open_reservation(a: argparse.Namespace, places: Places) -> dict:
     holder, session = holder_of(places, sessions)
     disks, now, ours = real_disks(places) if a.disk else [], time.time(), False
     order = {"why": a.why or RECORDING, "start": now, "end": now + a.seconds, "holder": holder, "session": session and session.sid, "project": session and project_of(places, session),
-             "disk": a.disk, "disks": disks, "only": a.only, "spared": [w for w in map(window_of, (cgroup_of(places, holder["pid"]), cgroup_of(places, "self"))) if w],
+             "disk": a.disk, "disks": disks, "only": a.only, "spared": sorted({w for w in map(window_of, (cgroup_of(places, holder["pid"]), cgroup_of(places, "self"))) if w}),
              "records": places.records, "runtime": places.runtime}
     windows, alone = sharing(places, sessions, order)
     spared, chosen = {s for s, why in alone if why.startswith("same_")}, set()
@@ -3999,9 +3999,10 @@ def open_reservation(a: argparse.Namespace, places: Places) -> dict:
                     raise Problem(f"nothing was reserved: what an earlier reservation changed could not be undone ({why})")
             now, ours = time.time(), True
             order.update(start=now, end=now + a.seconds, until=Clock().boot() + a.seconds)
+            text = json.dumps(order).replace("$", "\\u0024").replace("%", "\\u0025")    # for systemd these could be more than themselves
             why = ask(ASKING, "systemd-run", "--user", "--collect", "--quiet", f"--unit={SERVICE}", "--description=The owner reserved the machine (claude-meter reserve)",
                       "-p", f"ExecStopPost=/bin/sh {shlex.quote(files_of(places)[1])}", "-p", "TimeoutStopSec=5min",
-                      sys.executable, "-I", os.path.abspath(__file__), KEEPER, json.dumps(order).replace("$", "\\u0024"))    # systemd would take a $ for a variable
+                      sys.executable, "-I", os.path.abspath(__file__), KEEPER, text)
             ours = why is None
         state = first_look(places, now if ours else None)
         ours = ours or bool(state) and state["start"] == now    # systemd did it, and was late to say so

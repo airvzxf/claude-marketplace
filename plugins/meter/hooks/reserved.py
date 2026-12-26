@@ -10,7 +10,7 @@ import sys
 import time
 
 PROC, CGROUPS = "/proc", "/sys/fs/cgroup"
-STATE, LONGEST_WHY = 1, 60          # version of its file, and the most characters of what it is for: as in claude-meter
+STATE, LONGEST_WHY = 1, 60    # version of its file, and the most characters of what it is for: as in claude-meter
 LONGEST = 12 * 3600 + 60      # seconds: no reservation is longer
 MOST = 1 << 18                # characters of its file: a real one has some thousands
 

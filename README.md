@@ -321,7 +321,7 @@ The last 2 days by session, if you ask nothing else. `--live` leaves only the se
 
 **What is kept.** The intervals of 10 seconds for 7 days, the minutes for 90 days, and the sums, averages and maximums of each hour for good. Of what is older than the minutes there is no `p50`, `p95`, class, nor active, intense or hard on the disk time: these come only from the part of the range that has them, and the answer says it.
 
-**What it costs.** About 1 to 3 milliseconds of CPU each 10 seconds, some 28 MB of memory, a write to the ledger once a minute, and up to 80 MB of ledger in 90 days with 5 sessions open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit. To see it before you turn it on: `claude-meter sample --for 60`.
+**What it costs.** About 1 to 3 milliseconds of CPU each 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs), a write to the ledger once a minute, and up to 80 MB of ledger in 90 days with 5 sessions open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit. To see it before you turn it on: `claude-meter sample --for 60`.
 
 After the link in your `PATH` of the next part, turn it on with:
 

@@ -1096,6 +1096,7 @@ class Command(Base):
 
     def test_a_signal_writes_what_it_has_and_ends_well(self):
         self.m.session(1, 10)
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))    # a shell's & leaves it ignored
         folders = {name: self.home / name for name in ("SIGTERM", "SIGINT")}
         ps = {name: self.start("sample", "--every", "1", CLAUDE_METER_DIR=str(folder)) for name, folder in folders.items()}
         for p in ps.values():

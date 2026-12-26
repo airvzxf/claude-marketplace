@@ -1612,7 +1612,6 @@ def sample(places: Places, every: int, seconds: int | None) -> str | None:
     turn = lock(places, 1, "sampler.lock")    # a moment, for a `status` that is looking at it
     if turn is None:
         raise Problem(f"another `claude-meter sample` is writing in {places.folder}: one is enough")
-    give_back_memory()
     with turn, Clock() as clock:
         sampler = Sampler(places, every, clock, __file__)
         sampler.run(seconds)
@@ -1621,13 +1620,6 @@ def sample(places: Places, every: int, seconds: int | None) -> str | None:
     held = re.search(r"^VmRSS:\s+(\d+) kB$", small("/proc/self/status") or "", re.M | re.A)
     return (f"{sampler.count:,} samples in {seconds:,} s, {len(sampler.sids)} session{'' if len(sampler.sids) == 1 else 's'} seen; "
             f"this program used {time.process_time():.2f} s of CPU and holds {size(int(held.group(1)) * 1024 if held else None)} of memory")
-
-
-def give_back_memory() -> None:
-    """A service has it all day: a quarter of it is what reading this file took, and Python keeps it for itself."""
-    import ctypes    # only here
-    with contextlib.suppress(OSError, AttributeError):    # a libc without it
-        ctypes.CDLL(None).malloc_trim(0)
 
 
 def sampler_runs(places: Places) -> bool:

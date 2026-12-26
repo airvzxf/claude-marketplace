@@ -3,6 +3,7 @@ import {
   bind, type Binding, type Book, bookRef, bookText, boundNote, fillBack, gather, hasCatalog, readBook, type Reader, unbound
 } from './book'
 import { carriedNote } from './facts'
+import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, shelfOf, startRequest } from './gate'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
   isForcedResume, type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
@@ -23,7 +24,8 @@ import { type Decision, decide, isPerson } from './rotate'
 // skill's text, so the skill writes where the next session looks. Once a tool call leaves this session's
 // handoff written, the mod adds to it the "Lasting facts" of the one it goes on from, and names to the model the
 // open questions of that one that it no longer asks. With `factBook` on, the handoff holds only the facts that its next
-// step needs, and a book beside it (`facts/`) has them all; `book.ts` holds the rules. With `autoContinue`
+// step needs, and a book beside it (`facts/`) has them all; `book.ts` holds the rules. The mod hands over the others before the
+// first action that touches their topic, and `gate.ts` holds the rules of that. With `autoContinue`
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
 // the session and resumes the handoff in the new one; `rotate.ts` holds the rules. With `useAgentBox` on, the skill's
 // text also says when the resumed step goes to a box of the `agent-box` plugin.
@@ -135,6 +137,7 @@ export const register: Register = (on, options) => {
   }
   const useBoxes = options?.useAgentBox === true
   const useBook = options?.factBook === true
+  const gate = newGate()
   // The session this Claude Code process ran last: after a /clear, the one whose handoff to point at.
   let lastSession: string | undefined
 
@@ -151,9 +154,26 @@ export const register: Register = (on, options) => {
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
-  // Without books nothing hands over what a claimed handoff left in one. Here and not after the tool's own event, which a
-  // command that claims it and then fails does not raise.
-  if (!useBook) {
+  // A handoff is claimed with a command: it is looked for here and not after the tool's own event, which a command that claims
+  // it and then fails does not raise.
+  if (useBook) {
+    on('turn.step', async function * ($, e, next) {
+      if (e.agentId === undefined) await lookAtRequest($, gate)
+      return yield * next(e)
+    })
+    on('tool.call', async ($, e, next) => {
+      if (e.agentId !== undefined) return next(e)
+      const { deny, tell } = isReading(e.tool) || ((e.tool === 'Write' || e.tool === 'Edit') && isHandoff(e)) ? {} : await askGate($, gate, e)
+      if (tell) await $.ui.log(tell, { to: 'transcript' })
+      if (deny) return { deny }
+      const ran = await next(e)
+      if (e.tool === 'Bash') await findShelves($, gate).catch(() => { gate.shelves = undefined }) // looked for again at the next call
+      return ran
+    }).catch(($, e, next) => {
+      const deny = next.called || e.agentId !== undefined ? undefined : failNote(gate, next.error.message ?? next.error.kind)
+      return deny ? { deny } : next(e)
+    })
+  } else { // nothing hands over what a claimed handoff left in its book
     on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
       const ran = await next(e)
       if (e.agentId !== undefined || ran.deny !== undefined) return ran
@@ -167,7 +187,8 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // The engine asks for the skill's text, where the word is read too, only after this: no note may say to close by then.
     if (isForcedResume(e.prompt)) quota.forced.add(e.session_id)
-    const notes = await notesForModel($, guard, quota, alone, e, false)
+    const facts = useBook && gate.isPerson && !e.agent_id ? await factsForPrompt($, gate, e.prompt) : []
+    const notes = [...facts, ...await notesForModel($, guard, quota, alone, e, false)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
@@ -193,7 +214,10 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     const previous = lastSession !== e.session_id ? lastSession : undefined
     lastSession = e.session_id
-    if (previous && !e.agent_id) endHold(alone) // another session took this terminal
+    if (previous && !e.agent_id) { // another session took this terminal
+      endHold(alone)
+      Object.assign(gate, newGate())
+    }
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [boundaryRule(alone.enabled)]
     if (e.source === 'startup' || e.source === 'clear') {
@@ -222,6 +246,7 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     alone.moves++
+    gate.isPerson = isPerson(e.origin.kind)
     if (isPerson(e.origin.kind)) {
       alone.rotations = 0
       alone.previousStep = undefined
@@ -250,7 +275,7 @@ export const register: Register = (on, options) => {
     // Inside a box the step is done there: a box opens no other.
     const boxes = useBoxes && !(await $.env.get('AGENT_BOX'))
     const usage = await usageRule($, quota, resumeWords(result.text))
-    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage) }
+    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage, useBook) }
   })
 }
 
@@ -560,6 +585,53 @@ async function readerOf ($: EngineInterface, folder: string): Promise<{ read: Re
   return {
     read: async ref => there.has(ref) ? await $.fs.read(`${folder}/${ref}`).catch(() => '') : undefined,
     claimedBy: sid => archive!.filter(name => name.endsWith(`.claimed-${sid}.md`))
+  }
+}
+
+/** Reads the books of the handoffs that this session claimed and nobody read yet. */
+async function findShelves ($: EngineInterface, gate: Gate): Promise<void> {
+  const found = new Map(gate.shelves)
+  const folder = await sessionFolder($)
+  if (folder) {
+    const id = (await $.session.id()).slice(0, 8)
+    const { read, claimedBy } = await readerOf($, folder)
+    for (const name of claimedBy(id).filter(name => !found.has(name))) {
+      const path = `${folder}/archive/${name}`
+      found.set(name, shelfOf(path, await gather(name, await $.fs.read(path), folder, read)))
+    }
+    const root = await $.session.root()
+    const real = (await $.fs.stat(root, { resolve: true }).catch(() => undefined))?.realPath ?? root
+    gate.places = [folder, folder.slice(folder.lastIndexOf('/') + 1), real, root].filter(place => place.length > 1).sort((a, b) => b.length - a.length)
+  }
+  gate.shelves = found
+}
+
+/** Keeps the conversation as a request starts with it. The response waits for this, so the calls are the ones to read it. */
+async function lookAtRequest ($: EngineInterface, gate: Gate): Promise<void> {
+  // With no book there is nothing to look for; one claimed by a call of this response is news to it.
+  const isIdle = gate.shelves !== undefined && !hasBooks(gate)
+  startRequest(gate, isIdle ? [] : await $.session.messages({ as: 'api' }).catch(() => undefined))
+}
+
+/** Whether a call has to wait for facts. An error of ours stops one call, to say it, and no more. */
+async function askGate ($: EngineInterface, gate: Gate, input: object): Promise<{ deny?: string; tell?: string }> {
+  try {
+    if (!gate.shelves) await findShelves($, gate)
+    return hasBooks(gate) ? await judgeCall(gate, input as Record<string, unknown>, () => $.session.messages({ as: 'api' })) : {}
+  } catch (err) {
+    const deny = failNote(gate, String(err))
+    return deny ? { deny } : {}
+  }
+}
+
+/** The facts that what a person wrote needs; an error is for the next call to tell. */
+async function factsForPrompt ($: EngineInterface, gate: Gate, prompt: string): Promise<string[]> {
+  try {
+    if (!gate.shelves) await findShelves($, gate)
+    const note = hasBooks(gate) ? noteForPrompt(gate, prompt, await $.session.messages({ as: 'api' })) : undefined
+    return note ? [note] : []
+  } catch {
+    return []
   }
 }
 

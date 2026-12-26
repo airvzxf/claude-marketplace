@@ -403,6 +403,13 @@ test('a book that the text of a handoff names is one more source, without what w
   expect((await folder.book(THREE)).facts.map(({ text }) => text)).toEqual(
     ['La caja no tiene red.', 'En la caja faltan 2 pruebas.', 'Israel firma los commits.', 'De la segunda.', 'De otro trabajo.', 'De la tercera.'])
   expect(folder.problems).toEqual([])
+  // Two sessions later: what retired F2 is no longer in the handoff, but in its book.
+  folder.files.set(THREE, folder.files.get(THREE)!.replace('- none', `- ver ${FOLDER}/${bookRef(ONE)}`))
+  folder.claim(THREE, 'dddddddd')
+  const last = '20261220-130000-dddddddd.md'
+  folder.files.set(last, doc([]))
+  await folder.run(last)
+  expect((await folder.book(last)).facts.map(({ id }) => id)).toEqual([1, 3, 4, 5, 6, 7])
 })
 
 test('a claimed handoff is filled again as if there had been no book, and the topics come back after a while without them', async () => {

@@ -94,7 +94,7 @@ work:
    from the handoff. Report any mismatch (unexpected commits, dirty files,
    a failing check) before doing anything else.
    Its "Lasting facts" are the lasting facts of every earlier session of
-   this work.
+   this work.@HANDOFF_BOOK@
    A usage figure or a reset time written in it is of when it was written,
    maybe of another account: never wait for it nor ask about it. The plugin
    looks at the usage now, and says so in this text when it matters.
@@ -182,7 +182,7 @@ they want to work, what they allowed or forbade, limits, people, dates,
 equipment and places; a decision whose reason the code does not show;
 something tried and ruled out, with its result. Not: which task was asked for
 or done, how the code behaves, what `git log` or the code shows, an
-instruction meant for one session only, or what a line already says.
+instruction meant for one session only, or what a line already says.@HANDOFF_BOOK_MARKS@
 
 The section has no size limit. Never retire, shorten or merge lines to save
 space, however long it gets: a detail left out is lost for good.

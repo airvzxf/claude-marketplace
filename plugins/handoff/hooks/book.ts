@@ -303,7 +303,7 @@ export async function gather (
   const own: Book[] = []
   const before: Book[] = []
   const named: Book[] = []
-  const lost: (Lost & { ids: Set<number>; salvaged: Entry[]; isNamed: boolean })[] = []
+  const lost: (Lost & { ids: Set<number>; book: Book; of: Book[] })[] = []
   const seen = new Set<string>()
   const open = async (ref: string, into: Book[], isExpected: boolean): Promise<void> => {
     if (seen.has(ref)) return
@@ -321,7 +321,7 @@ export async function gather (
     }
     const pointer = pointers.get(ref)
     const refs = [...new Set([...pointer?.before ?? [], ...book.from])]
-    lost.push({ ref, isMissing: found === undefined, before: refs, ids: pointer?.ids ?? new Set(), salvaged: book.facts, isNamed: into === named })
+    lost.push({ ref, isMissing: found === undefined, before: refs, ids: pointer?.ids ?? new Set(), book, of: into })
     for (const earlier of refs) await open(earlier, into === named ? named : before, false)
   }
   await open(bookRef(name), own, pointers.has(bookRef(name)))
@@ -336,22 +336,31 @@ export async function gather (
   const refs = new Set(own.map(({ ref }) => ref))
   // The lines of a catalog go once its own book was read, never before: they are then the only way to it.
   const left = items.filter(item => !refs.has(pointerOf(item)?.ref ?? ''))
-  // The handoff is later than its books: what it retired is not alive in them, unless it has it alive too. A book that only
-  // its text names may be one of long ago, so what the others retired since is not alive in it either.
-  const alive = new Set(left.map(textOf).map(keyOf))
-  const texts = () => used.flatMap(({ facts }) => facts.map(({ text }) => text))
-  const gone = [...retiredTexts(items, texts())].filter(key => !alive.has(key))
-  const goneSince = named.length ? [...retiredTexts(own.flatMap(book => [...book.retired, ...book.retiredHere]).map(line => line.slice(2)), texts())] : []
+  // The handoff is later than its books: what it retired is not alive in them, unless it has it alive too. The same goes for
+  // the book that cannot be used, which may still say what it retired, and those before it. A book that only the text of the
+  // handoff names may be one of long ago, so what its own books retired since is not alive in it either.
+  const broken = lost.filter(({ of }) => of === own).map(({ book }) => book)
+  const retiredIn = (books: readonly Book[]) => books.flatMap(book => [...book.retired, ...book.retiredHere]).map(line => line.slice(2))
+  const deadIn = (lines: readonly string[], alive: readonly string[]) => {
+    const dead = retiredTexts(lines, [...used, ...lost.map(({ book }) => book)].flatMap(({ facts }) => facts.map(({ text }) => text)))
+    for (const text of dead.size ? alive : []) dead.delete(keyOf(text))
+    return dead
+  }
+  const alive = left.map(textOf)
+  const gone = deadIn(items, alive)
+  const goneBefore = deadIn([...items, ...retiredIn(broken)], [...alive, ...broken.flatMap(({ facts }) => facts.map(({ text }) => text))])
+  const goneSince = named.length ? new Set([...gone, ...deadIn(retiredIn(own), [])]) : gone
   const isRead = (line: string) => refs.has(pointerOf(line)?.ref ?? '')
   const list = (books: readonly Book[], dead: ReadonlySet<string>) => books.map(({ body }) =>
     listOf(dead.size || body.includes('(book ') ? linesOf(body).filter(line => !isRead(line) && !dead.has(keyOf(textOf(line)))) : [body]))
 
   const claimed = left.filter(item => !pointerOf(item)).map(item => entryOf(`- ${item}`)).filter(entry => entry !== undefined)
   const has = new Set([...own, ...before, { facts: claimed }].flatMap(({ facts }) => facts.map(({ id }) => id)))
-  const salvaged = new Map(lost.flatMap(book => book.salvaged).filter(({ id }) => !has.has(id)).map(entry => [entry.id, entry]))
-  const problems = lost.map(({ ref, isMissing, ids, isNamed, before: refs }) => {
+  const salvaged = new Map(lost.flatMap(({ book }) => book.facts).toReversed()
+    .filter(({ id, text }) => !has.has(id) && !goneBefore.has(keyOf(text))).map(entry => [entry.id, entry]))
+  const problems = lost.map(({ ref, isMissing, ids, of, before: refs }) => {
     const none = [...ids].filter(id => !has.has(id) && !salvaged.has(id))
-    return `the book ${folder}/${ref}${isNamed ? ', which the text of the handoff names,' : ''} ${isMissing ? 'is missing' : 'was cut or edited (it fails its check)'}. ` +
+    return `the book ${folder}/${ref}${of === named ? ', which the text of the handoff names,' : ''} ${isMissing ? 'is missing' : 'was cut or edited (it fails its check)'}. ` +
       (refs.length ? `Its facts were looked for in what comes before it: ${refs.map(earlier => `${folder}/${earlier}`).join(', ')}. ` : '') +
       (none.length ? `These have no text: ${rangesOf(none)}. ` : ids.size ? 'Every number it had has its text. ' : '') +
       'Tell the user before you go on'
@@ -377,15 +386,15 @@ export async function gather (
   return {
     name,
     texts: [
-      ...list([...own, ...before], new Set(gone)), ...list(named, new Set([...gone, ...goneSince])),
+      ...list(own, gone), ...list(before, goneBefore), ...list(named, goneSince),
       ...(salvaged.size ? [listOf([...salvaged.values()].map(({ line }) => line))] : []),
       left.length === all.length ? text : listOf(itemLines(left))
     ],
     own,
     books: topicBooks,
     claimed,
-    retired: itemLines(items).filter(line => line.startsWith('- retired F')),
-    lost: lost.filter(({ isNamed }) => !isNamed).map(({ ref, isMissing, before }) => ({ ref, isMissing, before })),
+    retired: itemLines(items.filter(item => !pointerOf(item))).filter(line => line.startsWith('- retired F')),
+    lost: lost.filter(({ of }) => of !== named).map(({ ref, isMissing, before }) => ({ ref, isMissing, before })),
     problems
   }
 }

@@ -26,6 +26,10 @@ export const BOX_PLACEHOLDER = '@HANDOFF_BOX@'
 export const WHO_PLACEHOLDER = '@HANDOFF_BOX_WHO@'
 /** Before the first step of a resume: what the usage left allows, or nothing. */
 export const QUOTA_PLACEHOLDER = '@HANDOFF_QUOTA@'
+/** After what the lasting facts of a resumed handoff are: with books, that they are not all there. */
+export const BOOK_PLACEHOLDER = '@HANDOFF_BOOK@'
+/** After what a lasting fact is: with books, how to give it its topics. */
+export const MARKS_PLACEHOLDER = '@HANDOFF_BOOK_MARKS@'
 
 /** Said before the work starts: a small model that only reads the rule forgets it by the time it does the step. */
 const WHO_RULE = `
@@ -52,16 +56,49 @@ const BOX_RULE = `
    Until the chain is closed (branch not published, pull request open, CI
    red), the handoff names the box, the branch and the id of its session.`
 
+/** What a session that resumes hears of the facts that are not in the handoff. */
+const BOOK_RULE = `
+   When its last lines say "Not here", the section has only the ones that
+   the next step needs; the others are in the book that those lines name.
+   The plugin hands them over before an action that touches their topic: a
+   call refused with facts did not run. Read them all, then repeat it, or
+   change it if one of them says so.`
+/** The marks of the model; `book.ts` reads them. */
+const MARKS_RULE = `
+
+Give each new fact the topics it belongs to, so that the plugin hands it over
+when an action touches one of them:
+
+    - {agent-box, tests} <new fact>
+    - topic agent-box: agent-box, caja, cajas, srt, podman*
+    - tag F12, F20-F25: agent-box, tests
+
+The first line is a new fact with its topics. The second one gives a topic all
+the words that tell it in a command, a path or a sentence, in every language
+you use here, and replaces the ones it had; a final \`*\` matches any ending.
+The third one replaces the topics of facts that exist; \`tag F12: always\` puts
+one in every handoff. The plugin takes these lines out of the handoff and into
+its book, \`"$d"/facts/<name of the handoff>.md\`; the one of the handoff this
+session resumed starts with the topics there are and their words. Leave
+without a topic only what holds for any task: how the user works, what they
+allow or forbid. A secret that got in is in the books too: delete its line in
+each file of \`"$d"/facts/\` that has it, and tell the user that the plugin
+does not trust a book edited by hand, and takes what it can from it and from
+the ones before.`
+
 /**
  * The skill's text with the session's folder, quoted for single quotes in a shell, its mode, the rule of the boxes
- * when they are on, and the one of the usage left; without a folder, its placeholder stays.
+ * when they are on, the one of the usage left, and those of the fact book when it is on; without a folder, its
+ * placeholder stays.
  */
-export const fillSkill = (text: string, folder: string | undefined, alone: boolean, boxes = false, quota = '') =>
+export const fillSkill = (text: string, folder: string | undefined, alone: boolean, boxes = false, quota = '', book = false) =>
   text.replaceAll(FOLDER_PLACEHOLDER, () => folder?.replaceAll("'", "'\\''") ?? FOLDER_PLACEHOLDER)
     .replaceAll(ALONE_PLACEHOLDER, alone ? 'on' : 'off')
     .replaceAll(WHO_PLACEHOLDER, boxes ? WHO_RULE : '')
     .replaceAll(BOX_PLACEHOLDER, () => boxes ? BOX_RULE : '')
     .replaceAll(QUOTA_PLACEHOLDER, () => quota)
+    .replaceAll(BOOK_PLACEHOLDER, () => book ? BOOK_RULE : '')
+    .replaceAll(MARKS_PLACEHOLDER, () => book ? MARKS_RULE : '')
 
 /** The words after `resume` in the skill's `Arguments:` line, none when it is empty; undefined when it asks for something else. */
 export function resumeWords (text: string): string[] | undefined {

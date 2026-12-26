@@ -290,7 +290,10 @@ test('with `factBook`, the handoff holds the facts of its next step, and its boo
   const files: Record<string, string> = {}
   const { writes } = bookWorld(on, files)
   await secondSession($, files, '# Go on\n\n## Lasting facts\n- Una nueva.\n')
+  writes.length = 0
   const [note] = await wrote($)
+  // The book is whole at its name before the handoff gets any shorter.
+  expect(writes).toEqual([`${BOOK}.tmp`, BOOK, `${FOLDER}/${MINE}.md`])
   expect(note).toContain(`2 carried, 1 new (F3), 0 retired. All of them are word for word in its book, ${BOOK}; the handoff holds the 2 that its next step needs.`)
   expect(files[`${FOLDER}/${MINE}.md`]).toContain('## Lasting facts\n- F2 [2026-12-20 aaaaaaaa] Israel firma los commits.\n- F3 [2026-12-21 bbbbbbbb] Una nueva.\n\n### Facts in the book\n')
   expect(files[BOOK]).toContain('## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] La caja no tiene red.\n- F2 [2026-12-20 aaaaaaaa] Israel firma los commits.\n- F3 [2026-12-21 bbbbbbbb] Una nueva.\n')
@@ -359,6 +362,218 @@ test('without `factBook`, the facts that a claimed handoff left in its book are 
   expect((await wrote($))[0]).toContain('4 carried, 0 new, 0 retired. Do not copy them yourself.')
   expect(files[`${FOLDER}/${MINE}.md`]).toContain('- F3 [2026-12-18 77777777] Dato 3.\n- F4 [2026-12-18 77777777] Israel firma.\n')
   expect(BOOK in files).toBe(false)
+})
+
+type Call = { tool: string; [input: string]: unknown }
+type Answer = { deny?: string; text?: string }
+const FACT = {
+  caja: '- F1 [2026-12-18 77777777] La caja no tiene red, ver F3.', red: '- F2 [2026-12-18 77777777] El puerto es 8417.', cited: '- F3 [2026-12-18 77777777] Sin IPv6.',
+  always: '- F4 [2026-12-18 77777777] Israel firma.'
+}
+
+/**
+ * The session `bbbbbbbb` resumes a handoff that leaves F1 (of the topic `caja`), F2 (`red`) and F3 (`v6`, cited by F1) in its
+ * book. `request` is a response of the model with its calls, one after the other; each result joins the conversation at once,
+ * a refusal too, as in the engine.
+ */
+async function talk ($: any, on: On, over: { isClaimed?: boolean; book?: (text: string) => string; deaf?: () => boolean } = {}) {
+  const name = `${OLD}.md`
+  const facts = [FACT.caja, FACT.red, FACT.cited, FACT.always].join('\n')
+  const source = await gather('20261219-100000-99999999.md', `# G\n\n## Lasting facts\n${facts}\n`, FOLDER, async () => undefined)
+  const marks = '# G\n\n## Lasting facts\n- topic caja: caja\n- topic red: red, puerto\n- topic v6: ipv6\n- tag F1: caja\n- tag F2: red\n- tag F3: v6\n'
+  const first = bind({ name: 'x-99999999.md', text: marks, folder: FOLDER, sources: [source], own: undefined, stamp: '2026-12-19 99999999' })
+  const again = await gather('x-99999999.md', first.text, FOLDER, async () => bookText(first.book!, FOLDER))
+  const bound = bind({ name, text: '# G\n', folder: FOLDER, sources: [again], own: undefined, stamp: '2026-12-20 aaaaaaaa' })
+  const claimed = `${FOLDER}/archive/${OLD}.claimed-bbbbbbbb.md`
+  const files: Record<string, string> = { [`${FOLDER}/facts/${name}`]: (over.book ?? (text => text))(await bookText(bound.book!, FOLDER)) }
+  const open = `${FOLDER}/${name}`
+  files[over.isClaimed === false ? open : claimed] = bound.text
+  const { logs } = bookWorld(on, files)
+  const messages: { role: string; content: unknown[] }[] = [{ role: 'user', content: [{ type: 'text', text: 'go' }] }]
+  let reads = 0
+  on('session.messages', () => {
+    reads++
+    return { value: JSON.parse(JSON.stringify(messages)) } as never
+  })
+  on('turn.step', async function * (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', usage: null }
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.call', (_, e) => {
+    const { tool, command, file_path: path } = e as unknown as Call
+    if (command === 'mv') {
+      files[claimed] = files[open]!
+      delete files[open]
+    }
+    return { result: '', text: tool === 'Read' ? files[String(path)]!.split('\n').map((line, i) => `${String(i + 1).padStart(6)}\t${line}`).join('\n') : 'ran' } as never
+  })
+  const say = (text: string) => { if (!over.deaf?.()) messages.push({ role: 'user', content: [{ type: 'tool_result', content: text }] }) }
+  const step = async (agentId?: string) => {
+    const stream = $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1, agentId })
+    for await (const _ of stream) { /* drained */ }
+    await stream.result
+  }
+  const call = async (input: Call): Promise<Answer> => {
+    const answer = await $.tool.call(input) as Answer
+    say(answer.deny ? `<tool_use_error>${answer.deny}</tool_use_error>` : answer.text ?? '') // as the engine wraps it
+    return answer
+  }
+  /** A response with these calls; the refusal of each one, undefined for those that ran. */
+  const request = async (...calls: Call[]) => {
+    await step()
+    const refusals: (string | undefined)[] = []
+    for (const input of calls) refusals.push((await call(input)).deny)
+    return refusals
+  }
+  return { files, logs, messages, request, step, call, claimed, reads: () => reads }
+}
+const bash = (command: string) => ({ tool: 'Bash', command })
+const read = (file_path: string) => ({ tool: 'Read', file_path })
+
+test('facts: the first call that acts brings those of any task, and one that touches a topic its own, word for word; the repeated call passes', books, async ($, on) => {
+  const w = await talk($, on)
+  const [any] = await w.request(bash('ls'))
+  expect(any).toBe('[handoff] This call did NOT run: it needs lasting facts of this work that you did not have. Read them all, then repeat the call as it is, or change it if a fact says so.\n\n' + `${FACT.always}\n\n(End of the facts.)`)
+  expect(await w.request(bash('ls'))).toEqual([undefined])
+  const [caja] = await w.request(bash('abrir la caja'))
+  expect(caja).toBe('[handoff] This call did NOT run: it needs lasting facts of this work that you did not have (topic: caja). Read them all, then repeat the call as it is, ' +
+    `or change it if a fact says so.\n\n${FACT.caja}\n${FACT.cited}\n\n(End of the facts.)`)
+  expect(await w.request(bash('abrir la caja'), bash('ls'))).toEqual([undefined, undefined])
+  expect(await w.request(read(w.claimed), { tool: 'Skill', skill: 'red' }, { tool: 'Write', file_path: `${FOLDER}/${MINE}.md`, content: 'red' })).toEqual([undefined, undefined, undefined])
+})
+
+for (const input of [{ tool: 'AskUserQuestion', questions: [{ question: '¿Qué puerto?' }] }, { tool: 'mcp__x__red' }, { tool: 'Write', file_path: '/work/app/red.md', content: '' }]) {
+  test(`facts: a call of ${input.tool} waits for those of its topic`, books, async ($, on) => {
+    const w = await talk($, on)
+    expect((await w.request(input))[0]).toContain('(topic: red)')
+    expect(await w.request(input)).toEqual([undefined])
+  })
+}
+
+test('facts: a prompt for a subagent, or a command that opens a box, hears that they do not get them', books, async ($, on) => {
+  const w = await talk($, on)
+  for (const input of [{ tool: 'Agent', prompt: 'mira la caja' }, bash('agent-box run x')]) {
+    expect((await w.request(input))[0]).toContain('A subagent or a box does not get these facts: its prompt must say the ones it needs.')
+    w.messages.pop()
+  }
+  expect((await w.request(bash('ls')))[0]).not.toContain('A subagent')
+})
+
+test('facts: what came beside a call, in the same response, was not read when it was written', books, async ($, on) => {
+  const w = await talk($, on)
+  const [first, second, third] = await w.request(bash('abrir la caja'), bash('cerrar la caja'), bash('la caja y el puerto'))
+  expect(first).toContain(FACT.caja)
+  expect(second).toBe('[handoff] This call did NOT run: the lasting facts that it needs (topic: caja) came beside it, in this same response, so it was written without them. ' +
+    'Read them, then repeat the call as it is, or change it if a fact says so.')
+  expect(third).toContain('Others that it needs came beside it, in this same response: read them too.\n\n' + FACT.red)
+  expect(third).not.toContain(FACT.caja)
+  expect(await w.request(bash('cerrar la caja'), bash('la caja y el puerto'))).toEqual([undefined, undefined])
+  // The handoff itself, read beside a command.
+  w.messages.length = 1
+  const [none, beside] = await w.request(read(w.claimed), bash('git status'))
+  expect([none, beside]).toEqual([undefined, expect.stringContaining('came beside it') as never])
+  expect(await w.request(bash('git status'))).toEqual([undefined])
+})
+
+test('facts: two calls that run at the same time bring them once', books, async ($, on) => {
+  const w = await talk($, on)
+  await w.step()
+  const answers: Answer[] = await Promise.all([$.tool.call(bash('abrir la caja') as never), $.tool.call(bash('cerrar la caja') as never)]) as never
+  expect(answers.filter(({ deny }) => deny?.includes(FACT.caja)).length).toBe(1)
+  expect(answers.filter(({ deny }) => deny?.includes('came beside it')).length).toBe(1)
+})
+
+test('facts: gone from the conversation, they are handed over again', books, async ($, on) => {
+  const w = await talk($, on)
+  await w.request(bash('la caja'))
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+  for (let i = 0; i < 3; i++) {
+    w.messages.length = 1 // compacted, or rewound
+    expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+    await w.request(read(w.claimed)) // it does not ask for them, but they did arrive
+  }
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+})
+
+test('facts: a subagent is never stopped, nor its requests looked at', books, async ($, on) => {
+  const w = await talk($, on)
+  await w.step('a1')
+  expect(w.reads()).toBe(0)
+  expect((await w.call({ ...bash('abrir la caja'), agentId: 'a1' })).deny).toBe(undefined)
+})
+
+test('facts: a session without books is not looked at once that is known, and the one it claims counts from then on', books, async ($, on) => {
+  const w = await talk($, on, { isClaimed: false })
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+  const reads = w.reads()
+  expect(await w.request(bash('la caja'), { tool: 'Edit', file_path: '/work/app/caja' })).toEqual([undefined, undefined])
+  expect(w.reads()).toBe(reads)
+  // Claimed by a command, with the handoff read and another command in the same response.
+  const [claim, whole, status] = await w.request(bash('mv'), read(w.claimed), bash('git status'))
+  expect([claim, whole]).toEqual([undefined, undefined])
+  expect(status).toContain('came beside it')
+  expect(await w.request(bash('git status'))).toEqual([undefined])
+  expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+})
+
+test('facts: a fact that never arrives as it is in the book stops two calls, and the person hears it once', books, async ($, on) => {
+  const w = await talk($, on, { deaf: () => true })
+  for (let i = 0; i < 2; i++) expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+  for (let i = 0; i < 2; i++) expect(await w.request(bash('la caja'))).toEqual([undefined])
+  expect(w.logs.length).toBe(1)
+  expect(w.logs[0]).toContain('3 lasting fact(s), such as "- F4 [2026-12-18 77777777] Israel firma.", were handed to Claude twice')
+})
+
+test('facts: a book that cannot be read stops one call, which names it', books, async ($, on) => {
+  const w = await talk($, on, { book: text => text.slice(0, -30) })
+  expect((await w.request(bash('ls')))[0]).toContain(`${FOLDER}/facts/${OLD}.md was cut or edited (it fails its check)`)
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+})
+
+test('facts: an error of the plugin stops one call, which says it', books, async ($, on) => {
+  const w = await talk($, on)
+  w.messages.push({ role: 'user', content: [{ type: 'tool_result', content: { not: 'a list' } }] })
+  const [deny] = await w.request(bash('ls'))
+  expect(deny).toContain('the plugin could not find out which lasting facts it needs (TypeError')
+  expect(deny).toContain(w.claimed)
+  expect(await w.request(bash('ls'))).toEqual([undefined])
+})
+
+test('facts: what a person writes brings those it touches, and what a program writes does not', books, async ($, on) => {
+  const w = await talk($, on)
+  const write = async (prompt: string, kind: string) => {
+    await $.prompt.submit({ text: prompt, wait: false, origin: { kind } } as never)
+    return (await $.classic.UserPromptSubmit({ prompt } as never)).additionalContext ?? []
+  }
+  expect(await write('¿Y la caja?', 'task-notification')).toEqual([])
+  const [note] = await write('¿Y la caja?', 'composer')
+  expect(note).toContain(`for what the user wrote (caja). Read them all before you answer or act:\n\n${FACT.always}\n${FACT.caja}\n${FACT.cited}`)
+  w.messages.push({ role: 'user', content: [{ type: 'text', text: `<system-reminder>\n${note}</system-reminder>` }] })
+  expect(await write('¿Y la caja?', 'composer')).toEqual([])
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+})
+
+test('facts: another session in the terminal starts from nothing', books, async ($, on) => {
+  const w = await talk($, on)
+  await $.classic.SessionStart({ source: 'startup', session_id: 'bbbbbbbb-0000', cwd: '/work/app' } as never)
+  expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+  delete w.files[w.claimed]
+  await $.classic.SessionStart({ source: 'clear', session_id: 'eeeeeeee-0000', cwd: '/work/app' } as never)
+  w.messages.length = 1
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+})
+
+test('without `factBook` no call is stopped, and no request looked at', async ($, on) => {
+  const w = await talk($, on)
+  expect(await w.request(bash('la caja'))).toEqual([undefined])
+  expect(w.reads()).toBe(0)
+})
+
+test('the skill speaks of books only with `factBook`', books, async ($, on) => {
+  world(on, {})
+  const text = (await $.skill.prompt({ skill: 'handoff', text: "d='@HANDOFF_FOLDER@'\nthis work.@HANDOFF_BOOK@\nsays.@HANDOFF_BOOK_MARKS@\n", pluginName: 'handoff' } as never)).text
+  expect(text).toContain('this work.\n   When its last lines say "Not here"')
+  expect(text).toContain('says.\n\nGive each new fact the topics it belongs to')
 })
 
 const alone = { options: { autoContinue: true, autoDelaySeconds: 3 } }

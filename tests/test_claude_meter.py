@@ -728,6 +728,15 @@ class Projects(Case):
         self.write(4, answer("msg_4", sid(4), 0, cwd=self.home / "alpha"))    # an older one comes later
         self.assertEqual(self.rows("project"), {str(self.home / "zeta"): 1, str(self.home / "alpha"): 3})
 
+    def test_a_box_cannot_take_a_session_of_the_owner(self):
+        """It writes its own transcripts, with any id in them."""
+        self.account("work", WORK)
+        self.write(1, owner(sid(1), WORK), answer("msg_1", sid(1), 5, cwd=self.api))
+        self.write(1, owner(sid(1), PERSONAL), answer("fake", sid(1), 0, cwd="/evil"), root=self.box() / "home/.claude/projects", folder="-0")
+        for _ in range(2):
+            self.assertEqual(self.rows("project,account"), {(str(self.api), "work"): 2})
+            (self.home / f".claude/projects/-p/{sid(1)}.jsonl").touch()
+
     def test_a_box_that_links_to_the_transcripts_of_the_owner_brings_nothing(self):
         self.write(1, answer("msg_1", sid(1), cwd=self.api))
         for kind, link in (("srt", ".claude"), ("podman", ".claude/projects/-p")):
@@ -759,6 +768,15 @@ class Handoffs(Case):
                          [(sid(6)[:8], 1, 1, None), (sid(4)[:8], 2, 2, "Not a link"), (sid(1)[:8], 3, 3, "Third: [31")])
         self.assertEqual((rows[2]["project"], rows[2]["start"]["iso"], rows[2]["end"]["iso"]),
                          (str(self.api), "2026-03-02T10:10:00+00:00", "2026-03-02T10:30:00+00:00"))
+
+    def test_a_chain_that_went_to_another_project_shows_the_one_with_most_of_the_row(self):
+        self.write(2, answer("msg_2", sid(2), 20, cwd="/new/home"), answer("msg_2b", sid(2), 21), answer("msg_2c", sid(2), 22))
+        first = sid(1)[:8]
+        for more, want in (((), "/new/home"), (("--project", self.api), str(self.api)), (("--session", sid(3)), str(self.api)),
+                           (("--until", "2026-03-02 10:15"), str(self.api))):
+            self.assertEqual(self.rows("chain", *more, value="project")[first], want, more)
+        self.assertEqual(self.rows("chain,day", value="project")[first, "2026-03-02"], "/new/home")
+        self.assertIn("  3 sessions · /new/home · ", self.run_it("report", "--since", "all", "--by", "chain"))
 
     def test_a_brief_that_is_a_link_has_no_title(self):
         """A box writes in its folder of briefs, and could make one lead to any file."""
@@ -957,6 +975,8 @@ class Weekly(Case):
         self.assertRegex(out, r"~/projects/api .* -\n/other .* ~10%\n")
         self.assertRegex(out, r"total .* -\n")
         self.assertIn("With under 3 days of its own around, the rate is that of all the accounts: personal.", out)
+        self.assertIn("only for rows of one account; to split the others: --by project,account.\n", out)
+        self.assertIn("only for rows of one account.\n", self.run_it("report", "--since", "2026-03-03", "--by", "project,account"))
 
     def test_the_median_goes_by_the_usd(self):
         for found, want in (([], None), ([(4, 9)], 4), ([(1, 10), (3, 10)], 2), ([(3, 11), (1, 10)], 3), ([(10, 3), (10, 3), (2, 30)], 2),
@@ -1015,10 +1035,19 @@ class Weekly(Case):
             self.assertEqual((data["rows"][0]["weekly_percent"], data["total"]["weekly_percent"]), (want, want))
             self.assertEqual(data["coverage"]["weekly_percent"],
                              {"estimated": True, "why_not": None, "days_without_rate": ["2026-03-25"], "rate_of_all_accounts": ["work"]})
-            self.assertIn("1 day has no rate: a row with more than 5% of its USD there has no percent.", self.run_it("report", "--since", "2026-03-01"))
+            self.assertIn("1 day has no rate: an account with more than 5% of its USD there has no percent.", self.run_it("report", "--since", "2026-03-01"))
         data = self.report(since="2026-03-20")
         self.assertIn("no day around has enough usage", data["coverage"]["weekly_percent"]["why_not"])
         self.assertFalse(data["coverage"]["weekly_percent"]["estimated"])
+
+    def test_each_account_answers_for_its_own_days_without_a_rate(self):
+        """20 of the 23 USD of one are of a day that nobody can tell, but that is little of the whole row."""
+        self.usage({3: 1000})
+        self.usage({3: 3, 25: 20}, name="personal", uuid=PERSONAL, n=2)
+        self.told({2: 0, 3: 100})
+        data = self.report(since="2026-03-01")
+        self.assertEqual(data["total"]["weekly_percent"], {"work": 100.0, "personal": None})
+        self.assertEqual(self.rows("account", value="weekly_percent", since="2026-03-01"), {"work": {"work": 100.0}, "personal": None})
 
     def test_none_under_24_hours_and_it_says_why(self):
         self.usage({3: 10, 4: 10})
@@ -1355,6 +1384,32 @@ class LedgerFile(Case):
             self.assertEqual((data["total"]["responses"], data["coverage"]["refreshed"]), (1, False))
             self.assertIn("Another claude-meter is reading the transcripts now", self.run_it("report", "--since", "all"))
         self.assertEqual(self.report()["total"]["responses"], 2)
+
+    def test_a_report_sees_one_moment_of_the_ledger(self):
+        """A run that ends while a report starts brings texts and sessions that the report does not know."""
+        self.write(1, answer("msg_1", sid(1), cwd=self.api))
+        self.ingest()
+        self.write(2, answer("msg_2", sid(2), cwd="/new", model="claude-new"))
+        opened = cm.Ledger.open
+
+        def late(ledger, create):
+            opened(ledger, create)
+            subprocess.run([sys.executable, SCRIPT, "ingest", "--quiet"], env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=True, timeout=30)
+
+        with mock.patch.object(cm.Ledger, "open", late):
+            self.assertEqual(self.rows("folder,model,session", "--no-refresh"), {(str(self.api), OPUS, sid(1)): 1})
+        self.assertEqual(self.rows("folder", "--no-refresh"), {str(self.api): 1, "/new": 1})
+
+    def test_a_read_that_did_not_end_is_told(self):
+        self.write(1, answer("msg_1", sid(1), cwd=self.api))
+        with mock.patch.object(cm.Ledger, "settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_it("ingest")
+        self.assertEqual(self.rows("project", "--no-refresh"), {None: 1})
+        self.assertIn("did not end yet", self.report("--no-refresh")["coverage"]["note"])
+        with open(self.ledger.parent / "meter.lock", "w") as f, mock.patch.object(cm, "LOCK_WAIT", 0.05):
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertRegex(self.report()["coverage"]["note"], "^another claude-meter is reading .*; a read of the transcripts did not end yet")
+        self.assertIsNone(self.report()["coverage"]["note"])
 
     def test_two_runs_at_once_both_end_well(self):
         self.write(1, *(answer(f"msg_{i}", sid(1), i) for i in range(500)))

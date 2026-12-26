@@ -6,7 +6,9 @@ description: Ask the local ledger of Claude Code usage (claude-meter) how many t
 # What was used, by whom and when
 
 `claude-meter report --json` first reads the transcripts that changed (a few seconds at most, except the first time) and
-then answers. If the shell does not find `claude-meter`, it is `"${CLAUDE_SKILL_DIR}/../../bin/claude-meter"`.
+then answers. Run it as it is, one command per call and nothing around it: Claude Code finds the commands of its plugins,
+and a command with `||`, `;` or `$(...)` can be refused. Only after a `command not found`, call it by its path,
+`${CLAUDE_SKILL_DIR}/../../bin/claude-meter`.
 Do not parse the transcripts yourself: they repeat each response several times, and the old ones are gone.
 
 | The user asks | Run `claude-meter report --json` with |
@@ -16,14 +18,15 @@ Do not parse the transcripts yourself: they repeat each response several times, 
 | how much this session used | `--since all --session ${CLAUDE_SESSION_ID}` |
 | how much this handoff chain cost, session by session | `--since all --chain ${CLAUDE_SESSION_ID} --by session --sort time --top 0` (any session of the chain will do, 8 characters are enough) |
 | which handoff chain cost the most | `--since 30d --by chain` |
-| what this project used between two dates | `--project . --since 2026-12-01 --until 2026-12-15` |
+| what this project used from the 1st to the 15th | `--project . --since 2026-12-01 --until 2026-12-15` |
 | what ran in exactly this folder | `--folder . --since 7d` |
 | which percent of the subscription each account or project used | `--since 7d --by account`, `--since 7d --by project,account` |
 | one week against another | `--by week --since 2026-12-14`, or one command per range |
 
 `--by` takes `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`, one or several with commas.
 `--since` and `--until` take `90m`, `2h`, `2d`, `1w`, `today`, `yesterday`, `monday`, a date, `"2026-12-20 18:00"`, and
-`--since all`. Without them it is the last 7 days. `claude-meter report --help` has the rest. An error of a filter (exit
+`--since all`. A day in `--until` counts whole: "until the 15th" is `--until 2026-12-15`, not the 16th. Without them it is
+the last 7 days. `claude-meter report --help` has the rest. An error of a filter (exit
 status 2) says on standard error what is wrong with it.
 
 ## How to tell it
@@ -33,7 +36,8 @@ status 2) says on standard error what is wrong with it.
   rows `--top` cut.
 - `usd` is the **equivalent at API prices**, not what the user paid: they have a subscription.
 - `weekly_percent` is an estimate: write it with `~`. It has one figure per account, and those of two accounts are of two
-  different limits: never add them. When it is null, `coverage.weekly_percent` says why: `why_not`, or too much of the row
+  different limits: never add them. Over 100% is no error: the limit starts again at each reset, and a range can hold
+  several. When it is null, `coverage.weekly_percent` says why: `why_not`, or too much of its USD
   is in `days_without_rate`. An account in `rate_of_all_accounts` has a rougher estimate: say so.
 - `coverage.usd_by_account_basis` says how much of the cost is of an account that is measured, inferred from the rest of its
   session, or unknown. When most of it is inferred, say so before you compare accounts.

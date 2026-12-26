@@ -258,7 +258,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 ```
 
 - **Ask Claude**: "which project used the most this week?", "how much did this session use?". The plugin's skill runs the command with the right filters.
-- **`claude-meter`** (`claude-meter report`): the last 7 days by project. `--by` takes one or several of `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`; a session and a chain have a second line with their project, when they started and, for a chain, the title of its newest handoff.
+- **`claude-meter`** (`claude-meter report`): the last 7 days by project. `--by` takes one or several of `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`; a session and a chain have a second line with their project, when they started and, for a chain, which can go from one project to another, the project with most of its USD and the title of its newest handoff.
 - **The range**: `--since` and `--until`, in local time: `2h`, `2d` or `1w` ago, `today`, `yesterday`, `monday`, `2026-12-20`, `"2026-12-20 18:00"`, or `--since all`. A day in `--until` counts whole.
 - **The filters**: `--account`, `--project` (a path, or the name of its folder), `--folder`, `--session`, `--chain` (any of its sessions) and `--model`. `--sort`, `--top` and `--json` do the rest.
 - **`claude-meter status`** says since when there is data, how big the ledger is, when it was last read and whether the timer is on; **`claude-meter ingest`** only reads what changed. A report does that first by itself.
@@ -269,7 +269,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 - **USD** is the equivalent at API prices, never what you paid: a subscription is not billed by the token. The ledger keeps the tokens and works the price out each time, so a corrected price list corrects the past. A model that is not in the list has no price: its tokens count, its cost does not, and the report says so.
 - **The account** is *measured* when the request itself says it, *inferred* when it comes from the nearest response of the session that does, or from the account that opened the session, and *unknown* otherwise. Subagents, `claude -p` and older versions of Claude Code do not say it. An account you save later with [`claude-account`](#command-line-tools) corrects the past too.
 - **The project** is the top of the git repository where the session started (the main one, for a linked worktree), or that folder outside a repository. An [`agent-box`](#agent-box) box counts for the project it works on. It is kept, so it stays after you move or delete the folder.
-- **`~W%`** is an estimate of the points of the weekly limit, and it needs the history that [`claude-usage`](#command-line-tools) keeps. Each day has a rate, how many points the account used per USD in the week before and the week after: the median of its days by their USD or, when fewer than three of them can tell, that of all the accounts. It shows for 24 hours or more, and for rows of one account: the percents of two accounts are of two limits, and do not add up. A row with more than 5% of its USD in days without a rate has no percent. When an account really used many more points than the ledger explains (another machine, claude.ai), a line says so, and no project takes the blame.
+- **`~W%`** is an estimate of the points of the weekly limit, and it needs the history that [`claude-usage`](#command-line-tools) keeps. Each day has a rate, how many points the account used per USD in the week before and the week after: the median of its days by their USD or, when fewer than three of them can tell, that of all the accounts. It shows for 24 hours or more, and for rows of one account: the percents of two accounts are of two limits, and do not add up. It can go over 100%: each reset starts the limit again, and a range can hold several. An account with more than 5% of the USD of a row in days without a rate has no percent there. When an account really used many more points than the ledger explains (another machine, claude.ai), a line says so, and no project takes the blame.
 
 ### Where it comes from and where it is kept
 
@@ -315,7 +315,7 @@ systemctl --user enable --now claude-meter.timer
 | `total` | object | the figures of a row, of all the rows, also those left out |
 | `coverage` | object | below |
 
-**A row** has a field for each key in `by`: `project` and `folder` (the whole path, or `<owner>/<repo>` for a box whose project is not known), `session` (the whole id), `chain` (the first 8 characters of its first session), `account`, `model`, `day` and `week` (`2026-12-21`, the Monday). `project`, `folder`, `account` and `model` are null when nobody knows. With `session`, it also has `project`, `chain`, `start` and `end`; with `chain`, `project`, `sessions` (how many), `start`, `end` and `title` (of its newest handoff; null without one): these are of the whole session or chain, whatever the range. Then come its figures, which `total` has too:
+**A row** has a field for each key in `by`: `project` and `folder` (the whole path, or `<owner>/<repo>` for a box whose project is not known), `session` (the whole id), `chain` (the first 8 characters of its first session), `account`, `model`, `day` and `week` (`2026-12-21`, the Monday). `project`, `folder`, `account` and `model` are null when nobody knows. With `session`, it also has `project`, `chain`, `start` and `end`; with `chain`, `project` (the one with most of the USD of the row), `sessions` (how many), `start`, `end` and `title` (of its newest handoff; null without one): these are of the whole session or chain, whatever the range. Then come its figures, which `total` has too:
 
 | Field | Type | What it is, and when it is null |
 |---|---|---|
@@ -330,7 +330,7 @@ systemctl --user enable --now claude-meter.timer
 | `share` | number | percent of the USD of `total`; null without `usd`, or when the total is 0 |
 | `responses_without_price` | number | how many, whose cost is not in `usd` |
 | `accounts` | list | the names of its accounts, and a null when some is unknown |
-| `weekly_percent` | object | account → estimated points of its weekly limit, null for one without a rate; the whole of it is null without an estimate (`coverage.weekly_percent.why_not`), or with more than 5% of the USD in days without a rate |
+| `weekly_percent` | object | account → estimated points of its weekly limit, null for one with more than 5% of its USD of the row in days without a rate; the whole of it is null without any (`coverage.weekly_percent` says why) |
 
 **`coverage`**
 
@@ -348,7 +348,7 @@ systemctl --user enable --now claude-meter.timer
 | `fields_ignored` | number | fields of the transcripts that were not of their type |
 | `last_read` | time | when the transcripts were read; null if never |
 | `refreshed` | true or false | whether this command read them |
-| `note` | text | why it did not, when it was asked to; null otherwise |
+| `note` | text | why it did not, when it was asked to, or that a read did not end and some usage has no account or project yet; null otherwise |
 
 **`claude-meter status --json`**
 

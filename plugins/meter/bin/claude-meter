@@ -565,6 +565,8 @@ class Ledger:
                     db.execute(sql)
                 db.execute(f"PRAGMA user_version = {SCHEMA}")
         db.execute("PRAGMA synchronous = NORMAL")
+        if not create:
+            db.execute("BEGIN")    # one moment of the ledger for the whole answer, with the texts that its rows name
         self.texts: dict[int | None, str] = {None: "", **dict(db.execute("SELECT n, text FROM texts"))}
         self.numbers = {text: n for n, text in self.texts.items() if n is not None}
         self.sids: dict[int, str] = dict(db.execute("SELECT n, id FROM sessions"))
@@ -720,10 +722,12 @@ class Ledger:
     def gather_sessions(self) -> None:
         """What the files say of each session that changed. The owner comes from the first path: the session's own file
         sorts before those of its subagents. The box too, from where the files are; its first folder tells the box only of
-        transcripts that the owner has, when the box itself is gone."""
+        transcripts that the owner has, when the box itself is gone. What a box says of a session that the owner's own files
+        have does not count: it could take any session for its project."""
         for n, was_cwd, was_box in self.db.execute("SELECT n, cwd, box FROM sessions WHERE settled = 0").fetchall():
             rows = self.db.execute("SELECT s.owner, s.first, s.cwd_at, s.cwd, f.box FROM seen s JOIN files f ON f.n = s.file "
                                    "WHERE s.session = ? ORDER BY f.path", (n,)).fetchall()
+            rows = [row for row in rows if not row[4]] or rows
             start = min(((at, self.texts[cwd]) for _, _, at, cwd, _ in rows if cwd), default=(0, ""))[1]
             box = next((row[4] for row in rows if row[4]), "") or box_in(start)
             cwd = self.text(start)
@@ -1092,19 +1096,17 @@ class Weekly:
             self.rates[key] = middle(found)
         return self.rates[key]
 
-    def estimate(self, spent: dict[tuple[int, date], float], usd: float) -> dict[int, float | None] | None:
-        """account -> points, None for the one with no rate at all. None when what the days without a rate hold, which is not
-        in the estimate, is more than a twentieth of the USD of the row."""
-        out: dict[int, float | None] = {}
-        blind = 0.0
+    def estimate(self, spent: dict[tuple[int, date], float]) -> dict[int, float | None] | None:
+        """account -> points, None for one with more than a twentieth of its USD in days without a rate, which are not in the
+        estimate. None when that is all of them."""
+        sums: dict[int, list[float]] = {}    # account -> [points, USD, USD of the days without a rate]
         for (account, day), part in spent.items():
-            rate = self.rate(account, day)
-            out.setdefault(account, None)
-            if rate is None:
-                blind += part
-            else:
-                out[account] = (out[account] or 0) + part * rate
-        return None if blind > 0.05 * usd or not any(v is not None for v in out.values()) else out
+            rate, mine = self.rate(account, day), sums.setdefault(account, [0.0, 0.0, 0.0])
+            mine[0] += part * (rate or 0)
+            mine[1] += part
+            mine[2] += part if rate is None else 0
+        out = {account: None if blind > 0.05 * usd else points for account, (points, usd, blind) in sums.items()}
+        return out if any(v is not None for v in out.values()) else None
 
     def outside(self, spent: dict[tuple[int, date], float], account: int, since: float, until: float) -> tuple[int, float, float]:
         """Of the days of a range with a reading and a rate: how many they are, the points that the account really used in
@@ -1189,7 +1191,7 @@ def title_of(path: str) -> str | None:
 
 class Sum:
     """What a row adds up."""
-    __slots__ = ("responses", "input", "write_5m", "write_1h", "read", "output", "searches", "usd", "unpriced", "spent", "accounts", "last")
+    __slots__ = ("responses", "input", "write_5m", "write_1h", "read", "output", "searches", "usd", "unpriced", "spent", "accounts", "last", "projects")
 
     def __init__(self) -> None:
         self.responses = self.input = self.write_5m = self.write_1h = self.read = self.output = self.searches = 0
@@ -1197,6 +1199,7 @@ class Sum:
         self.usd = 0.0
         self.spent: dict[tuple[int, date], float] = {}
         self.accounts: set[int | None] = set()
+        self.projects: dict[str | None, float] = {}    # only for a chain: the USD of each
 
     def add(self, at, day, account, into, five, hour, read, output, searches, usd) -> None:
         self.responses += 1
@@ -1221,7 +1224,7 @@ class Sum:
 
     def facts(self, total: float, names: dict[int, str], weekly: Weekly | None) -> dict:
         usd = None if self.responses and self.unpriced == self.responses else self.usd    # no price is not a price of 0
-        points = weekly.estimate(self.spent, self.usd) if weekly else None
+        points = weekly.estimate(self.spent) if weekly else None
         return {"responses": self.responses, "input": self.input, "cache_write_5m": self.write_5m, "cache_write_1h": self.write_1h,
                 "cache_read": self.read, "output": self.output, "web_searches": self.searches,
                 "usd": None if usd is None else round(usd, 6), "share": None if usd is None or not total else round(100 * usd / total, 2),
@@ -1263,6 +1266,9 @@ def find_project(ledger: Ledger, projects: dict[int, str], value: str) -> str:
         return row[0] if row else box.partition("/")[2]
     name, sure = locate(places, path)
     return storable(name) if sure else holder(storable(name), ledger.known_folders()) or storable(name)
+
+
+UNSETTLED = "a read of the transcripts did not end yet: what it added can be without its account or its project"
 
 
 def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
@@ -1325,6 +1331,7 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
               "account": lambda r, day: names.get(r[3]), "model": lambda r, day: texts[r[5]] or None,
               "day": lambda r, day: day.isoformat(), "week": lambda r, day: (day - timedelta(day.weekday())).isoformat()}
     make = [makers[key] for key in a.by]
+    by_chain = "chain" in a.by and "session" not in a.by
     days: dict[int, date] = {}      # by quarters of an hour: no zone changes its day between two of them
     rows: dict[tuple, Sum] = {}
     total, spent = Sum(), {}        # spent: in the range, whatever the filters
@@ -1350,6 +1357,9 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             rows[key] = Sum()
         rows[key].add(at, day, who, *used, usd)
         total.add(at, day, who, *used, usd)
+        if by_chain:
+            name = projects.get(session)
+            rows[key].projects[name] = rows[key].projects.get(name, 0) + (usd or 0)
         if usd is None:
             unpriced[texts[model]] = unpriced.get(texts[model], 0) + 1
         else:
@@ -1359,7 +1369,7 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     rank = {"usd": lambda s: s.usd, "tokens": lambda s: s.tokens, "output": lambda s: s.output, "time": lambda s: s.last}[sort]
     order = sorted(rows, key=lambda key: (-rank(rows[key]), [str(x) for x in key]))
     shown = order[:a.top] if a.top else order
-    written = newest_briefs(places) if "chain" in a.by and "session" not in a.by else {}
+    written = newest_briefs(places) if by_chain else {}
     first_of = {chain.sids[0]: chain for chain in chains.values()}    # two of them can have the same id
     out = []
     for key in shown:
@@ -1372,7 +1382,8 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             chain = first_of[row["chain"]]
             row["chain"] = chain.id
             brief = max((written[sid[:8]] for sid in chain.sids if sid[:8] in written and sid[:8] not in twice), default=None)
-            row = {**row, "project": projects.get(chain.sessions[0]), "sessions": len(chain.sessions), "start": stamp(chain.start),
+            mine = rows[key].projects    # a chain can go from one project to another
+            row = {**row, "project": max(mine, key=lambda name: (mine[name], name or "")), "sessions": len(chain.sessions), "start": stamp(chain.start),
                    "end": stamp(chain.end), "title": title_of(brief[1]) if brief else None, **row}
         out.append({**row, **rows[key].facts(total.usd, names, weekly)})
 
@@ -1389,6 +1400,7 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             if count:
                 checked.append({"account": names[n], "days": count, "points_measured": round(real, 1), "points_explained": round(explained, 1),
                                 "outside": real > explained * 1.25 and real > explained + 5})
+    unsettled = db.execute("SELECT 1 FROM sessions WHERE settled = 0 LIMIT 1").fetchone()
     lost, ignored = db.execute("SELECT ifnull(sum(lost), 0), ifnull(sum(ignored), 0) FROM files").fetchone()
     return {
         "schema": 1, "version": VERSION, "usd_is": "the equivalent at API prices, not what was paid",
@@ -1401,7 +1413,7 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             "models_without_price": dict(sorted(((model or UNKNOWN, n) for model, n in unpriced.items()), key=lambda x: (-x[1], x[0]))),
             "weekly_percent": {"estimated": why is None, "why_not": why, "days_without_rate": blind, "rate_of_all_accounts": borrowed},
             "outside_the_ledger": checked, "ambiguous_handoff_ids": len(twice), "lines_lost": lost, "fields_ignored": ignored,
-            "last_read": stamp(ledger.meta("last_read")), "refreshed": True, "note": None}}
+            "last_read": stamp(ledger.meta("last_read")), "refreshed": True, "note": UNSETTLED if unsettled else None}}
 
 
 # ---------------------------------------------------------------- text
@@ -1549,9 +1561,11 @@ def coverage_lines(data: dict, now: float) -> list[tuple[str, bool]]:
         out.append((f"No percent of the weekly limit: {weekly['why_not']}.", False))
     else:
         blind, borrowed = len(weekly["days_without_rate"]), weekly["rate_of_all_accounts"]
-        out.append(("~W% is an estimate of the points of the weekly limit, only for rows of one account.", False))
+        mixed = any(len(row["weekly_percent"] or ()) > 1 for row in data["rows"])
+        split = f"; to split the others: --by {','.join([*data['by'], 'account'])}" if mixed else ""
+        out.append((f"~W% is an estimate of the points of the weekly limit, only for rows of one account{split}.", False))
         if blind:
-            out.append((f"{blind} day{' has' if blind == 1 else 's have'} no rate: a row with more than 5% of its USD there has no percent.", True))
+            out.append((f"{blind} day{' has' if blind == 1 else 's have'} no rate: an account with more than 5% of its USD there has no percent.", True))
         if borrowed:
             who = ", ".join(map(plain, borrowed))
             out.append((f"With under {Weekly.OWN} days of its own around, the rate is that of all the accounts: {who}.", False))
@@ -1737,14 +1751,14 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
     now = time.time()
     ledger = Ledger(places)
     try:
-        ledger.db.execute("BEGIN")    # one moment of the ledger for the whole answer
         data = status(ledger, now) if a.command == "status" else report(ledger, a, now)
     finally:
         ledger.close()
     if a.command == "report":
         data["coverage"]["refreshed"] = refreshed
         if not refreshed and not a.no_refresh:
-            data["coverage"]["note"] = "another claude-meter is reading the transcripts now: this is what was stored until now"
+            note = "another claude-meter is reading the transcripts now: this is what was stored until now"
+            data["coverage"]["note"] = "; ".join(filter(None, (note, data["coverage"]["note"])))
     if a.json:
         return dumps(data)
     if a.command == "status":

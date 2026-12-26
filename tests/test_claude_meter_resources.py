@@ -109,7 +109,7 @@ class Machine:
 
     def cgroup(self, path, **counters):
         """Make a cgroup, or change its counters: cpu and wait in seconds."""
-        self.groups.setdefault(path, {"cpu": 100, "wait": 1, "disks": {SDA: (1000, 2000)}, "anon": 0, "shmem": 0, "swap": 0}).update(counters)
+        self.groups.setdefault(path, {"cpu": 100, "wait": 1, "disks": {SDA: (1000, 2000)}, "anon": 0, "shmem": 0, "swap": 0, "populated": 1}).update(counters)
         folder, x = Path(f"{self.cgroups}{path}"), self.groups[path]
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "cpu.stat").write_text(f"usage_usec {round(x['cpu'] * 1e6)}\nuser_usec 5\nsystem_usec 5\n")
@@ -118,6 +118,7 @@ class Machine:
         (folder / "memory.stat").write_text(f"anon {x['anon']}\nfile 3700000000\nkernel 1\nshmem {x['shmem']}\n")
         if path:
             (folder / "memory.swap.current").write_text(f"{x['swap']}\n")
+            (folder / "cgroup.events").write_text(f"populated {x['populated']}\nfrozen 0\n")
         return folder
 
     def use(self, path, cpu=0.0, wait=0.0, **disks):
@@ -620,6 +621,263 @@ class Records(Base):
         kept = b"".join(p.read_bytes() for p in self.ledger.parent.iterdir())
         self.assertNotIn(b"private", kept)
         self.assertEqual(self.query("SELECT id, cwd FROM watched"), [(sid(1), "/work/api"), (sid(2), "/work/?x")])
+
+
+class Heavy(Base):
+    """The slices that `claude-meter run` makes for the sessions."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.answer = [], None
+        self.enterContext_(mock.patch.object(cm, "ask", lambda wait, *command: self.calls.append(command) or self.answer))
+        self.runtime = self.home / "runtime"
+        self.runtime.mkdir()
+        os.environ["XDG_RUNTIME_DIR"] = str(self.runtime)
+        self.sampler = self.new_sampler()
+
+    def enterContext_(self, patch):    # unittest has one since Python 3.11
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def name(n):
+        return f"claudeheavy-{sid(n).replace('-', '')}.slice"
+
+    def slice(self, name, **counters):
+        """Make a slice, as `run` leaves it: without anything used. A number is that of its session."""
+        path = f"{cm.outer_slice()}/{self.name(name) if isinstance(name, int) else name}"
+        self.m.cgroup(path, **{"cpu": 0, "wait": 0, "disks": {}, **counters})
+        return path
+
+    def rows(self, *argv):
+        return {r["session"]: r for r in self.ask("--by", "session", *argv)["rows"]}
+
+    def test_a_tab_and_a_slice_are_one_row(self):
+        self.m.session(1, 10)
+        self.m.cgroup(TAB, anon=100 * MB, swap=GB)
+        self.sampler.tick()
+        self.m.use(TAB, cpu=2, wait=1, sda=(MB, 2 * MB))
+        self.m.use(self.slice(1, anon=300 * MB, shmem=MB, swap=MB), cpu=30, wait=4, sda=(5 * MB, 7 * MB))
+        self.tick()
+        self.assertEqual(self.last(), (32 * MB, 6 * MB, 9 * MB, 5 * MB, 401 * MB, GB + MB))
+        self.assertEqual(self.totals(), {1: 32, "machine": 32})
+        self.assertTrue(self.sampler.write())
+        self.assertEqual(self.sampler.db.execute("SELECT count(*), sum(ms), sum(cpu) FROM minutes WHERE owner = (SELECT n FROM owners WHERE key = ?)", (sid(1),)).fetchone(), (1, 10_000, 32 * MB))
+        row, = self.ask("--by", "session")["rows"]
+        self.assertEqual((row["session"], row["cpu_seconds"], row["observed_seconds"], row["average_cores"], row["live"]), (sid(1), 32, 10, 3.2, True))
+
+    def test_a_build_in_the_background_outlives_a_clear_and_the_session(self):
+        self.m.session(1, 10)
+        path = self.slice(1)
+        self.sampler.tick()
+        self.m.session(2, 10)    # /clear: the same process
+        self.m.use(path, cpu=5)
+        self.tick()
+        self.m.use(TAB, cpu=1)
+        self.m.use(path, cpu=6)
+        self.tick()
+        self.assertEqual(self.totals(), {1: 11, 2: 1, "machine": 12})
+        self.m.end(10)
+        self.m.use(path, cpu=7)
+        self.tick()
+        self.assertEqual(self.totals(), {1: 18, 2: 1, "machine": 19})
+        self.sampler.write()
+        self.assertEqual({s: (r["cpu_seconds"], r["live"], r["project"]) for s, r in self.rows().items()}, {sid(1): (18, False, "/work/api"), sid(2): (1, False, "/work/api")})
+
+    def test_a_session_that_never_had_a_sample(self):
+        """Its project is that of the ledger, or of the folder in a record that it left, or unknown as any other."""
+        self.write(1, answer("m1", sid(1), cwd=self.api))
+        self.m.record(1, 71, cwd="/other")
+        self.m.record(2, 72, cwd="/work/web")    # no process has it any more
+        self.sampler.tick()
+        for n in (1, 2, 3):
+            self.m.use(self.slice(n), cpu=n)
+        self.tick()
+        self.sampler.write()
+        self.ingest()
+        self.assertEqual({s: (r["cpu_seconds"], r["project"], r["live"]) for s, r in self.rows().items()},
+                         {sid(1): (1, str(self.api), False), sid(2): (2, "/work/web", False), sid(3): (3, None, False)})
+        self.assertEqual(self.values("project"), {str(self.api): 1, "/work/web": 2, None: 3})
+        for content in ("", "[]", "7", "{", '{"sessionId": 5}', json.dumps({"sessionId": sid(4), "cwd": ["x"]})):
+            (self.m.records / "74.json").write_text(content)
+            self.assertEqual(self.sampler.recorded(sid(4)), "", content)
+
+    def test_one_that_was_there_before_the_sampler_starts_from_its_counters(self):
+        old = self.slice(1, cpu=500, disks={SDA: (GB, GB)})
+        self.sampler.tick()
+        self.m.use(old, cpu=1, sda=(MB, 0))
+        self.m.use(self.slice(2, cpu=20, disks={SDA: (3 * MB, 4 * MB)}), cpu=2)    # born since
+        self.tick()
+        self.assertEqual({n: self.last(n)[:3] for n in (1, 2)}, {1: (MB, MB, 0), 2: (22 * MB, 3 * MB, 4 * MB)})
+
+    def test_a_counter_that_goes_back_is_of_a_slice_made_again(self):
+        path = self.slice(1, cpu=50, wait=9, disks={SDA: (GB, GB)})
+        self.sampler.tick()
+        for counters, want in (({"cpu": 3, "wait": 1, "disks": {SDA: (MB, 0)}}, (3 * MB, MB, 0)), ({"cpu": 4, "wait": 0.5, "disks": {SDA: (2 * MB, 0)}}, (4 * MB, 2 * MB, 0)),
+                               ({"cpu": 5, "wait": 2, "disks": {SDA: (MB, MB)}}, (5 * MB, MB, MB)), ({"cpu": 6, "wait": 3, "disks": {SDA: (MB, 2 * MB)}}, (MB, 0, MB))):
+            self.m.cgroup(path, **counters)
+            self.tick()
+            self.assertEqual(self.last()[:3], want, counters)
+
+    def test_a_figure_that_is_missing_is_no_counter_that_goes_back(self):
+        path = self.slice(1, cpu=50, wait=9, disks={SDA: (GB, GB)})
+        self.sampler.tick()
+        self.m.use(path, cpu=1)
+        for name in ("cpu.pressure", "io.stat"):
+            Path(f"{self.m.cgroups}{path}/{name}").unlink()
+        self.tick()
+        self.assertEqual(self.last()[:4], (MB, None, None, None))
+
+    def test_after_a_long_gap_nothing_is_counted(self):
+        path = self.slice(1)
+        self.sampler.tick()
+        self.m.use(path, cpu=100)
+        self.m.use(self.slice(2, populated=0), cpu=100)
+        self.tick(500)
+        self.m.use(path, cpu=1)
+        self.tick()
+        self.assertEqual(self.totals(), {1: 1, "machine": 1})
+
+    def test_one_without_use_and_without_a_process_is_not_observed(self):
+        """What a build left in a tmpfs is still memory of its slice."""
+        self.m.session(2, 10)
+        path = self.slice(1, anon=GB)
+        self.slice(2, populated=0, anon=GB, swap=GB)
+        self.sampler.tick()
+        self.tick()
+        self.assertEqual((self.last(1)[0], self.last(1).ram, self.last(2)), (0, GB, (0, 0, 0, 0, 0, 0)))    # it only waits, but it is there
+        self.m.use(path, cpu=1)
+        self.m.cgroup(path, populated=0, shmem=GB)
+        self.tick()
+        self.assertEqual((self.last(1).ram, self.last(1).swap), (0, 0))
+        self.tick()
+        self.assertEqual(set(self.sampler.ticks[-1].used), {"", sid(2)})
+
+    def test_the_slice_of_the_others_is_only_of_the_machine(self):
+        self.m.session(1, 10)
+        self.sampler.tick()
+        self.m.use(TAB, cpu=1)
+        self.m.use(self.slice("claudeheavy-other.slice"), cpu=9)
+        self.tick()
+        self.assertEqual(self.totals(), {1: 1, "machine": 10})
+        self.sampler.write()
+        self.assertEqual(self.ask()["machine"]["other_programs_percent"], 90)
+
+    def test_names_that_look_like_ours_and_are_not(self):
+        id_ = sid(1).replace("-", "")
+        for name in (f"claudeheavy-{id_[:-1]}.slice", f"claudeheavy-{id_}0.slice", f"claudeheavy-{id_[:-1]}A.slice", f"claudeheavy-{sid(1)}.slice", f"claudeheavy-{id_}.scope", f"claudeheavy-{id_}.slice\n",
+                     f"xclaudeheavy-{id_}.slice", f"claudeheavy-{id_}-x.slice", f"claude-{id_}.slice", f"claudeheavy-{id_[:-1]}\u0661.slice"):
+            self.slice(name, populated=0)
+        self.m.cgroup(f"/user.slice/{self.name(1)}", populated=0)    # the right name, and another place
+        self.m.cgroup(f"{self.slice(2)}/{self.name(1)}", populated=0)
+        (self.m.cgroups / f"{cm.outer_slice()[1:]}/{self.name(3)}").symlink_to(self.m.cgroups)
+        self.assertEqual(cm.session_slices(cm.Places()), {f"{cm.outer_slice()}/{self.name(2)}": sid(2)})
+        self.sampler.tick()
+        for _ in range(61):
+            self.tick(60)
+        self.assertEqual((set(self.totals()), self.calls), ({2, "machine"}, []))
+
+    def test_a_session_that_runs_in_the_slice_of_another(self):
+        """`claude-meter run -- claude -p`, in a scope of the slice."""
+        path = self.slice(1)
+        scope = f"{path}/claudeheavy-run-20-0a1b2c3d.scope"
+        self.m.session(1, 10)
+        self.m.session(2, 20, scope)
+        self.sampler.tick()
+        self.m.use(scope, cpu=4)
+        self.m.use(path, cpu=3)
+        self.tick()
+        self.assertEqual(self.totals(), {1: 3, 2: 4, "machine": 7})
+        self.assertFalse(self.sampler.watched[sid(2)][1])    # nothing else is in that scope
+
+    # ---- the only thing that the sampler does apart from reading
+
+    def hour(self, seconds=3600):
+        for _ in range(seconds // 60):
+            self.tick(60)
+
+    def stopped(self):
+        out, self.calls = [c for c in self.calls], []
+        self.assertEqual({c[:3] for c in out} - {("systemctl", "--user", "stop")}, set())
+        return [c[3] for c in out if len(c) == 4]
+
+    def test_an_old_and_empty_one_is_stopped(self):
+        path = self.slice(1, cpu=5, populated=0)
+        self.slice("claudeheavy-other.slice", populated=0)
+        self.slice(3)    # a process that only waits
+        self.sampler.tick()
+        self.hour(3540)
+        self.assertEqual(self.stopped(), [])
+        self.m.use(self.slice(2, populated=0), cpu=1)
+        self.tick(60)
+        self.assertEqual(self.stopped(), [self.name(1)])
+        self.m.remove(path)
+        self.hour(3000)    # the second one was used less than an hour ago
+        self.assertEqual(self.stopped(), [])
+        self.hour(600)
+        self.assertEqual(self.stopped(), [self.name(2)])
+        self.assertEqual(self.log, [])
+        self.assertEqual(self.totals()[2], 1)
+
+    def test_one_that_was_used_ten_minutes_ago_stays(self):
+        path = self.slice(1, populated=0)
+        self.sampler.tick()
+        self.hour(3000)
+        self.m.use(path, sda=(0, 1))    # only the disk
+        self.hour(600)
+        self.assertEqual(self.stopped(), [])
+        self.hour(3060)
+        self.assertEqual(self.stopped(), [self.name(1)])
+
+    def test_with_the_lock_taken_it_is_for_the_next_time(self):
+        self.slice(1, populated=0)
+        self.sampler.tick()
+        self.hour(3540)
+        with contextlib.closing(cm.slices_lock(cm.Places(), fcntl.LOCK_SH, 0)):    # as `run` holds it
+            self.tick(60)
+            self.assertEqual(self.stopped(), [])
+        self.tick()
+        self.assertEqual(self.stopped(), [self.name(1)])
+        with contextlib.closing(cm.slices_lock(cm.Places(), fcntl.LOCK_SH, 0)) as f:    # it let go
+            self.assertIsNotNone(f)
+        self.assertEqual((self.runtime / "claude-meter").stat().st_mode & 0o777, 0o700)
+
+    def test_it_looks_again_with_the_lock_in_its_hand(self):
+        real = cm.slices_lock
+        for change in ({"populated": 1}, {"populated": 0, "cpu": 9}):    # a `run` that came, or that came and went, between the two looks
+            path = self.slice(1, populated=0)
+            self.sampler = self.new_sampler()
+            self.sampler.tick()
+            self.hour(3540)
+            with mock.patch.object(cm, "slices_lock", lambda *args: self.m.cgroup(path, **change) and real(*args)):
+                self.tick(60)
+            self.assertEqual(self.stopped(), [], change)
+
+    def test_one_that_is_still_there_is_stopped_again_in_an_hour(self):
+        self.slice(1, populated=0)
+        self.sampler.tick()
+        self.hour(2 * 3600 + 60)
+        self.assertEqual(len(self.stopped()), 2)
+
+    def test_one_that_cannot_be_stopped_is_said_once_and_tried_every_hour(self):
+        self.answer = "systemctl: no"
+        self.slice(1, populated=0)
+        self.sampler.tick()
+        self.hour(3 * 3600 + 120)
+        self.assertEqual(len(self.stopped()), 3)
+        self.assertEqual(self.log, [f"{self.name(1)}, which nobody uses, could not be stopped: systemctl: no"])
+
+    def test_without_a_place_for_the_lock_nothing_is_stopped(self):
+        self.slice(1, populated=0)
+        for runtime in (None, str(self.home / "gone")):
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            if runtime:
+                os.environ["XDG_RUNTIME_DIR"] = runtime
+            self.sampler = self.new_sampler()
+            self.sampler.tick()
+            self.hour(3660)
+            self.assertEqual((self.calls, self.log), ([], []))
+        self.assertFalse((self.home / "gone").exists())
 
 
 class Time(Base):

@@ -1662,9 +1662,10 @@ class Sampler:
                 if now and empty(self.places, path) and (now.cpu, now.disks) == unused[path][0]:
                     name = path.rpartition("/")[2]
                     why = ask(5, "systemctl", "--user", "stop", name)
+                    del unused[path]    # if it is still there, again in an hour
                     if why:
                         self.once(f"{name}, which nobody uses, could not be stopped: {why}", "stop")
-                        self.unused = {}    # again in an hour: systemd can be slow to say no, and the samples do not wait
+                        unused.clear()    # and so the rest: systemd can be slow to say no, and the samples do not wait
                         return
 
     # ---- the ledger

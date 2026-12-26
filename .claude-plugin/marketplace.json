@@ -35,14 +35,14 @@
       "name": "agent-box",
       "source": "./plugins/agent-box",
       "description": "Claude Code inside a box (Anthropic's sandbox runtime srt, or a Podman container with the project's tools), on its own clone of a project: no signing key, no GitHub access, none of your other files. From outside, read the branch it leaves, then sign it, push it and open its pull request with one command.",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "category": "productivity"
     },
     {
       "name": "meter",
       "source": "./plugins/meter",
       "description": "A ledger of what Claude Code uses, kept for good: the tokens of each project, folder, session, handoff chain, account or model between two dates, their equivalent at API prices and an estimate of their share of the weekly limit; and, with its sampler on (Linux), the CPU, memory and disk of each session: which ones work the machine hard, their peaks, and which project used it the most. It also runs a build or a long test so that it yields to the rest of the machine, and compares how fast two programs are, noise of the neighbours included. For you in a terminal, and for Claude through a skill.",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "category": "productivity"
     }
   ]

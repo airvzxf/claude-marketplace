@@ -45,8 +45,9 @@ need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which i
 # A command that does not inherit our locks, which stay ours. What it leaves running, such as the daemon that git starts
 # for `credential.helper=cache`, would hold them for as long as it lives.
 turn='' lock=''
-# Of `run`: the file with the task, the session, what ends it in time, the process of the box and how that ended.
-TASK='' SID='' LIMIT=() CHILD='' ENDED=0
+# Of `run`: the file with the task, the session, what ends the box in time, what makes it yield the CPU, its process and how
+# that ended. The limit goes first: behind the other it would yield too, and be late to end a box on a full machine.
+TASK='' SID='' LIMIT=() YIELD=() CHILD='' ENDED=0
 unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
 # before git returns: left in the background, it would still write there after this command ends.
@@ -167,7 +168,7 @@ build_image() {
 
 # Give a task to a box with nobody at the terminal, and print its report.
 run_task() {
-  local file=${1:-} more=()
+  local file=${1:-} more=() meter about
   [[ -n $file && $file != -* ]] || die "which task? a file with its text"
   if [ ! -f "$file" ] || [ ! -s "$file" ]; then die "$file is not a file with a task"; fi
   TASK=$(readlink -e -- "$file"); shift
@@ -180,6 +181,11 @@ run_task() {
   if [ -n "$SID" ]; then [[ $SID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "$SID is not the id of a session"; more=(--resume "$SID" "${more[@]}")
   else SID=$(cat /proc/sys/kernel/random/uuid); more=(--session-id "$SID" "${more[@]}"); fi
   LIMIT=(timeout -k 15 "${minutes}m")
+  # With the plugin `meter`, the box gets only the CPU that nobody else wants. A claude-meter older than `run` answers
+  # this without an error, with the help of another command. By its whole path, or none: later the current folder is the
+  # clone, where the box writes.
+  if meter=$(command -v claude-meter) && [[ $meter == /* ]] && about=$("$meter" run --help 2>/dev/null < /dev/null) &&
+    [[ $about == *'claude-meter run '* ]]; then YIELD=("$meter" run --); fi
   # The two plugins of this marketplace that would do in the box what is done outside, on its branch. Of an option given
   # twice claude takes the last, so these come after those of the caller.
   open_box "${more[@]}" -p --output-format json --settings '{"enabledPlugins": {"handoff@airvzxf": false, "second-opinion@airvzxf": false}}'
@@ -413,10 +419,17 @@ run_srt() {
 
 # shellcheck disable=SC2317,SC2329  # launch calls it
 srt_box() {
+  local host=("HOME=$HOME")
+  for x in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS CLAUDE_CODE_SESSION_ID; do [ -z "${!x:-}" ] || host+=("$x=${!x}"); done
   # Like `env -i`, but without a key on a command line, where every user of the machine could read it.
   while IFS= read -r x; do unset "$x" 2>/dev/null || true; done < <(compgen -e)
   for x in "${VARS[@]}"; do export "${x?}"; done
-  exec "${LIMIT[@]}" "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")"
+  if [ ${#YIELD[@]} -gt 0 ]; then
+    # With these of the host it finds systemd and its session. `env` takes them back, and the PWD of the shell it starts in.
+    for x in "${host[@]}"; do export "${x?}"; done
+    YIELD+=(/usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS -u CLAUDE_CODE_SESSION_ID -u PWD "HOME=$HOME_IN")
+  fi
+  exec "${LIMIT[@]}" "${YIELD[@]}" "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")"
 }
 
 run_podman() {
@@ -434,8 +447,8 @@ run_podman() {
 
 # shellcheck disable=SC2317,SC2329  # launch calls it
 podman_box() {
-  exec "${LIMIT[@]}" podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
-    --name "agent-box-$BOX" -w "$REPO" "${args[@]}" "$IMAGE" "${COMMAND[@]}"
+  exec "${LIMIT[@]}" "${YIELD[@]}" podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL \
+    --security-opt=no-new-privileges --name "agent-box-$BOX" -w "$REPO" "${args[@]}" "$IMAGE" "${COMMAND[@]}"
 }
 
 # The text comes from the box: a control or invisible character could hide a line of the diff in the terminal.

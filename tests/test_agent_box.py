@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -19,11 +20,13 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout, suppress
+from itertools import product
 from pathlib import Path
 from unittest import mock
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/agent-box"
 COMMAND = PLUGIN / "bin/agent-box"
+METER = PLUGIN.parent / "meter/bin/claude-meter"
 SID = "96e613c0-fc8d-442d-9169-37f40f00a48f"
 HINT = "agent-box open podman --resume <its id>"
 LATER = int(time.time() * 1000) + 8 * 3_600_000      # a login that nobody needs to renew yet
@@ -721,12 +724,14 @@ class Command(CommandCase):
     def test_a_task_has_a_time(self):
         self.task_boxes("exec sleep 50")
         self.fake("timeout", f'echo "$*" > "{self.tmp}/limit"; shift 3; exec /usr/bin/timeout -k 1 1 "$@"')
-        for kind in ("srt", "podman"):
-            with self.subTest(kind):
+        for yields, kind in product((False, True), ("srt", "podman")):
+            with self.subTest(kind, yields=yields):
+                self.meter(yields)
                 r = self.run_box("run", kind, str(self.task), "--minutes", "7")
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("its 7 minutes were over", r.stderr)
                 self.assertTrue((self.tmp / "limit").read_text().startswith("-k 15 7m "))
+                self.assertEqual(len(self.meter_calls()), 2 * yields)
         self.fake("inside", "trap '' TERM; sleep 50")
         self.assertIn("maybe because its 7 minutes were over", self.run_box("run", "srt", str(self.task), "--minutes", "7").stderr)
 
@@ -735,11 +740,16 @@ class Command(CommandCase):
         self.fake("timeout", 'shift 3; exec /usr/bin/timeout -k 1 50 "$@"')
         podman = self.bin / "podman"
         podman.write_text(podman.read_text().replace("\n", '\necho "$*" >> "$FLAGS.all"\n', 1))
-        for kind in ("srt", "podman"):
-            with self.subTest(kind):
+        calls = self.tmp / "flags.all"
+        for yields, kind in product((False, True), ("srt", "podman")):
+            with self.subTest(kind, yields=yields):
+                self.meter(yields)
+                started = self.box.parent.parent / kind / "home/open"
+                started.unlink(missing_ok=True)
+                calls.write_text("")
                 p = subprocess.Popen([str(COMMAND), "run", kind, str(self.task)], cwd=self.clone, env=self.env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                self.assertTrue(self.wait_for((self.box.parent.parent / kind / "home/open").exists), "it did not start")
+                self.assertTrue(self.wait_for(started.exists), "it did not start")
                 p.terminate()
                 time.sleep(0.3)
                 p.terminate()      # while it cleans up
@@ -750,7 +760,119 @@ class Command(CommandCase):
                 lock = self.box.parent.parent / kind / "lock"
                 self.assertEqual(subprocess.run(["flock", "-n", lock, "true"]).returncode, 0, "the box goes on")
                 self.assertTrue(self.wait_for(lambda: not self.running("/lib/bridge.py")), "the bridge goes on")
-        self.assertRegex((self.tmp / "flags.all").read_text(), r"(?m)^rm --force --time 0 --ignore agent-box-podman-\d+$")
+                self.assertEqual(self.running("/bin/inside"), [])
+                self.assertEqual(len(self.meter_calls()), 2 * yields)
+                removed = re.findall(r"(?m)^rm --force --time 0 --ignore agent-box-podman-\d+$", calls.read_text())
+                self.assertEqual(len(removed), kind == "podman")
+
+    def meter(self, there=True, old=False):
+        """A `claude-meter` that writes down its calls and becomes the command. It starts in a shell, as the real one,
+        and gives the help of that one. An old one has no `run`: it shows the help of `report`, without an error."""
+        path = self.bin / "claude-meter"
+        path.unlink(missing_ok=True)
+        (self.tmp / "meter").unlink(missing_ok=True)
+        if there:
+            path.write_text(f"""#!/bin/sh
+''':'
+exec python3 "$0" "$@"
+'''
+import json, os, sys
+with open({str(self.tmp / "meter")!r}, "a") as f:
+    print(json.dumps([sys.argv[1:], dict(os.environ), os.getpid()]), file=f)
+if "--help" in sys.argv[:4]:
+    os.execv({str(METER)!r}, ["claude-meter", {"report" if old else "run"!r}, "--help"])
+if {old} or sys.argv[1:3] != ["run", "--"]:
+    sys.exit("claude-meter: error: unrecognized arguments")
+os.execvp(sys.argv[3], sys.argv[3:])
+""")
+            path.chmod(0o755)
+
+    def meter_calls(self):
+        """The arguments, the variables and the pid of each call."""
+        log = self.tmp / "meter"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def yielding_boxes(self):
+        """Boxes with a task, whose program writes down its arguments, its variables as the kernel has them, its pid and
+        the name of its parent; and what a session has in its environment, with two keys."""
+        self.task_boxes("""echo '{"result": "ok", "is_error": false}'""")
+        note = (f'printf "%s\\0" "$@" > "{self.tmp}/got.args"; cat "/proc/$$/environ" > "{self.tmp}/got.env"; '
+                f'echo "$$ $(cat "/proc/$PPID/comm")" > "{self.tmp}/got.process"\n')
+        for name, first in (("srt", ""), ("podman", '[ "$1" = run ] || exit 0\n')):
+            path = (self.bin / name).resolve()
+            path.write_text(path.read_text().replace("\n", f"\n{first}{note}", 1))
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        self.host = {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+                     "CLAUDE_CODE_SESSION_ID": SID}
+        self.env |= self.host | {"MINIMAX_API_KEY": "key-1", "GITHUB_TOKEN": "token-1"}
+
+    def got(self, kind):
+        """Run a task: the arguments and the variables that the program of the box got, without what changes every time,
+        and what `agent-box` said."""
+        r = self.run_box("run", kind, str(self.task), "--resume", SID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        changes = rf"\b{kind}-\d+|\bagent-box\.\w{{6}}\b"
+        args, env = (re.sub(changes, "...", (self.tmp / f"got.{x}").read_text()).split("\0")[:-1] for x in ("args", "env"))
+        return args, dict(x.split("=", 1) for x in env), r.stderr
+
+    def test_a_task_yields_the_cpu_and_its_box_does_not_notice(self):
+        """`claude-meter run` needs, of the host, what the srt box never gets. Podman gets the variables of the host."""
+        self.yielding_boxes()
+        for kind in ("srt", "podman"):
+            with self.subTest(kind):
+                self.meter(False)
+                before = self.got(kind)
+                self.meter()
+                args, env, said = self.got(kind)
+                self.assertEqual((args, env, said), before)
+                self.assertEqual(said, "")
+                _, (words, given, pid) = self.meter_calls()
+                self.assertEqual(words[:2], ["run", "--"])
+                self.assertEqual({x: given.get(x) for x in ("HOME", *self.host)}, {"HOME": str(self.home), **self.host})
+                # It became the box, below a `timeout` that does not yield.
+                self.assertEqual((self.tmp / "got.process").read_text(), f"{pid} timeout\n")
+                self.assertEqual([x for x in words if "key-1" in x or "token-1" in x], [])
+                if kind == "srt":
+                    self.assertEqual(env["HOME"], str(self.box.parent / "home"))
+                    self.assertEqual([x for x in (*self.host, "GITHUB_TOKEN") if x in env], [])
+                    self.assertEqual(set(given) - set(env) - {"PWD"}, set(self.host))
+
+    def test_the_claude_meter_of_this_repository_leaves_no_trace_in_the_box(self):
+        """It cannot reach a systemd here: the box starts all the same."""
+        self.yielding_boxes()
+        for kind in ("srt", "podman"):
+            with self.subTest(kind):
+                (self.bin / "claude-meter").unlink(missing_ok=True)
+                before = self.got(kind)
+                (self.bin / "claude-meter").symlink_to(METER)
+                self.assertEqual(self.got(kind)[:2], before[:2])
+
+    def test_without_a_claude_meter_that_has_run_a_task_is_as_always(self):
+        self.yielding_boxes()
+        self.meter(False)
+        before = self.got("srt")
+        with self.subTest("an old one"):
+            self.meter(old=True)
+            self.assertEqual(self.got("srt"), before)
+            self.assertEqual([words for words, _, _ in self.meter_calls()], [["run", "--help"]])
+        with self.subTest("one that fails"):
+            self.fake("claude-meter", "echo 'usage: claude-meter run [--] COMMAND [ARG...]'; exit 1")
+            self.assertEqual(self.got("srt"), before)
+        with self.subTest("one of the current folder, which is later the clone of the box"):
+            self.meter()
+            (self.bin / "claude-meter").rename(self.clone / "claude-meter")
+            self.env["PATH"] += ":."
+            self.assertEqual((self.got("srt")[0], self.meter_calls()), (before[0], []))
+
+    def test_only_a_task_yields_the_cpu(self):
+        self.open_boxes()
+        self.meter()
+        for kind in ("srt", "podman"):
+            with self.subTest(kind):
+                self.assertEqual(self.run_box("open", kind, "--", "true").returncode, 0)
+                self.assertIn("see ~/.ssh of the owner", self.run_box("check", kind).stdout)
+        self.assertEqual(self.meter_calls(), [])
 
     def test_a_task_needs_what_it_needs(self):
         self.claude()

@@ -115,7 +115,7 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SCHEMA = 2                    # PRAGMA user_version of the ledger
 MAX_LINE = 64 << 20           # real ones reach some MB
 MAX_COUNT = 10 ** 12          # tokens in one response: far above any real number
@@ -3178,8 +3178,10 @@ def step_aside(places: Places) -> None:
             do("systemctl", "--user", "set-property", "--runtime", OUTER, "CPUWeight=idle", "IOAccounting=yes")
         if not os.path.exists(f"{places.cgroups}{outer}/{inner}/io.stat"):    # without its own properties, nothing counts its disk
             do("systemctl", "--user", "set-property", "--runtime", inner, "IOAccounting=yes", "CPUWeight=100")
+        # The scope asks for its disk too: a session that runs in it, as that of a box, is counted there and not in the slice.
         do("busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
-           "ssa(sv)a(sa(sv))", scope, "fail", "3", "PIDs", "au", "1", str(os.getpid()), "Slice", "s", inner, "CollectMode", "s", "inactive-or-failed", "0")
+           "ssa(sv)a(sa(sv))", scope, "fail", "4", "PIDs", "au", "1", str(os.getpid()), "Slice", "s", inner, "CollectMode", "s", "inactive-or-failed",
+           "IOAccounting", "b", "true", "0")
         until = time.monotonic() + MOVING    # systemd answers before it does it
         while not (cgroup_of(places, "self") or "").endswith(f"/{inner}/{scope}"):
             if time.monotonic() >= until:

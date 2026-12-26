@@ -1603,7 +1603,7 @@ class Sampler:
         ms = 0 if before is None else round((clock - before.clock) * 1000)
         if before and ms < 1:
             return
-        self.count, self.last = self.count + 1, Before(clock, owners, readings)
+        self.count, self.last = self.count + 1, Before(clock, owners, dict(readings))    # its own: `tidy` takes some away
         self.tidy({path: readings[path] for path in slices}, idle, clock)
         if before is None:
             return
@@ -1667,6 +1667,7 @@ class Sampler:
                         self.once(f"{name}, which nobody uses, could not be stopped: {why}", "stop")
                         unused.clear()    # and so the rest: systemd can be slow to say no, and the samples do not wait
                         return
+                    self.last.readings.pop(path, None)    # one that is made again before the next sample starts from zero
 
     # ---- the ledger
 
@@ -3337,15 +3338,15 @@ class Host:
         out, tail, files, again = child.stdout.fileno(), b"", [child.stdout.fileno()], self.steady() + LOOK
         os.set_blocking(out, False)
 
-        def read() -> bool:
-            """Whether there can be more."""
+        def read() -> bytes | None:
+            """What came: nothing at the end of the output, and None when there is nothing yet."""
             nonlocal tail
             try:
                 data = os.read(out, 1 << 16)
             except BlockingIOError:
-                return False
+                return None
             tail = (tail + data)[-TAIL:]
-            return bool(data)
+            return data
 
         while True:
             # It stays unreaped: until then its number is of nobody else, and `stop` can trust it.
@@ -3358,7 +3359,7 @@ class Host:
                 return Ran(end.si_status if end.si_code == os.CLD_EXITED else 128 + end.si_status, clock, used, tail)
             if self.ended:
                 raise Stopped(self.ended)
-            if out in self.wait(again - self.steady(), *files) and not read():
+            if out in self.wait(again - self.steady(), *files) and read() == b"":
                 files = []
             if self.steady() >= again:
                 if look:
@@ -3393,8 +3394,7 @@ class Host:
 
 # ---------------------------------------------------------------- bench: what can be believed
 
-PAIRS = 6                     # with fewer, an interval would say more than they know
-SEED, RESAMPLES = 1, 4000     # the same pairs give always the same interval
+PAIRS = 6                     # with fewer, no interval is of 95%
 
 
 class Rep(NamedTuple):
@@ -3461,17 +3461,25 @@ def summary(name: str, line: str, reps: list[Rep]) -> dict:
             "outside_cores": statistics.median(r.outside for r in clean) if clean else None}
 
 
+def edge(n: int) -> int:
+    """Of n values in order, which one, from each end, their median is between with a certainty of 95% or more: the greatest
+    k with 2 * P(Binomial(n, 1/2) < k) <= 0.05, as in the sign test. 0 with too few of them."""
+    k, under = 0, 1    # under: how many of the 2^n ways to be over or under the median have k or fewer under it
+    while 40 * under <= 2 ** n:
+        k += 1
+        under += math.comb(n, k)
+    return k
+
+
 def compared(reps: list[Rep]) -> dict | None:
     """How B differs from A, pair by pair."""
     a, b = ([r.seconds for r in reps if r.name == name and r.clean] for name in "AB")
-    changes = [100 * (y - x) / x for x, y in zip(a, b)]
+    changes = sorted(100 * (y - x) / x for x, y in zip(a, b))
     if not changes:
         return None
-    middle, low, high, sentence = statistics.median(changes), None, None, None
-    if len(changes) >= PAIRS:
-        chance = random.Random(SEED)
-        medians = sorted(statistics.median(chance.choices(changes, k=len(changes))) for _ in range(RESAMPLES))
-        low, high = medians[RESAMPLES // 40], medians[-1 - RESAMPLES // 40]    # 2.5% on each side
+    middle, low, high, sentence, k = statistics.median(changes), None, None, None, edge(len(changes))
+    if k:
+        low, high = changes[k - 1], changes[-k]
         if low <= 0 <= high:
             sentence = f"no difference that this can tell: it would have to be over about {f'{max(-low, high):.1f}'.removesuffix('.0')}%"
         else:
@@ -3529,14 +3537,14 @@ def render_bench(data: dict, width: int) -> str:
     under = []
     if change and change["sentence"]:
         out += [C.w("1", clip(change["sentence"][0].upper() + change["sentence"][1:] + ".", width))]
-        under.append((f"Of {change['pairs']} pairs; between brackets, the interval of 95%.", False))
+        under.append((f"Of {change['pairs']} pairs; between brackets, the interval of 95% or more.", False))
     elif change:
         under.append((f"In the middle of {change['pairs']} pair{'s' * (change['pairs'] > 1)} B took {change['median_percent']:+.1f}%: with fewer than {PAIRS} clean ones, that says "
                       "nothing of a difference.", True))
     clean = [r for r in data["repetitions"] if r["clean"]]
     if clean:
         under.append((f"Outside: the cores that the rest of the machine used meanwhile, up to {number(max(r['peak_outside_cores'] for r in clean))} in half a second. "
-                      f"Over {limit:g}, a repetition is dirty and is done again{', with the other one of its pair' if change else ''}.", False))
+                      f"The limit is for the average of the whole line: over {limit:g}, the repetition is dirty and is done again{', with the other one of its pair' if change else ''}.", False))
     for name, what, unit in (("mhz", "The fastest core", "MHz"), ("celsius", "The package", "°C")):
         seen = [r[name] for r in clean if r[name] is not None]
         if seen:
@@ -3626,23 +3634,25 @@ they take. With --a and --b they go in pairs, one right after the other and in a
 random order, so that a machine that gets slower does it to both.
 
 Every repetition waits for a quiet machine: two looks of 1.5 seconds in a row with
-the rest of it under --max-outside cores. One during which it used more is dirty:
-it is told, not used, and done again, with the other one of its pair.
+the rest of it under --max-outside cores. One during which it used more, on average,
+is dirty: it is told, not used, and done again, with the other one of its pair.
 
   outside     the cores that the rest of the machine used while a line ran
   variation   the standard deviation by the mean
   the answer  the median of the differences of the pairs, with an interval of 95%
-              (bootstrap); with fewer than 6 clean pairs there is none
+              or more (that of the sign test); with fewer than 6 clean pairs there
+              is none
 
 It sees the CPU, and not the memory bandwidth, the cache or the disk that a
 neighbour takes: those spoil a time and nobody tells. What a line leaves running
 counts as outside, and is stopped at its end (what --setup leaves, at the end of
-the repetition). /proc counts hundredths of a second: a line that takes less than
+the repetition). What leaves its session (setsid, a daemon) is never stopped, not
+even by a Ctrl-C. /proc counts hundredths of a second: a line that takes less than
 a tenth or two has no outside to trust.
 
 It writes no file and throws away what the lines print, unless one fails. Exit
 status: 1 when a line fails, 3 when there were not enough clean repetitions, and
-130 after a Ctrl-C, which stops all that it launched and shows what there is."""
+130 after a Ctrl-C, which stops what it launched and shows what there is."""
 
 
 def after_run(argv: list[str]) -> list[str]:
@@ -3709,7 +3719,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     b.add_argument("--reps", type=from_(1), default=10, metavar="N", help="clean repetitions of each (10)")
     b.add_argument("--warmup", type=natural, default=1, metavar="N", help="repetitions before those, thrown away (1)")
     b.add_argument("--retries", type=natural, default=3, metavar="N", help="how many times a dirty one is done again (3)")
-    b.add_argument("--max-outside", type=cores_of, default=2.0, metavar="CORES", help="what the rest of the machine may use (2)")
+    b.add_argument("--max-outside", type=cores_of, default=2.0, metavar="CORES", help="what the rest of the machine may use, on average (2)")
     b.add_argument("--wait", type=patience_of, default=600, metavar="T", help="the most to wait for a quiet machine, in all: 90s, 10m or 1h (10m)")
     b.add_argument("--json", action="store_true", help="print JSON instead of text")
     if argv[:1] == ["run"]:

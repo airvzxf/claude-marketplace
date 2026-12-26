@@ -350,10 +350,10 @@ claude-meter run -- bash -c 'make && make test'
 - It takes a program and its arguments, not a line of shell. The exit status is that of the command: 127 when there is no such command, and 126 when it cannot be run. Nothing of `claude-meter` stays between your shell and the command, and it adds some hundredths of a second.
 - `nice` does not do this: every tab of a terminal is a cgroup, and `nice` only orders the programs inside one. `run` moves itself into a scope of systemd, in a slice of its session inside `claudeheavy.slice`, which has `CPUWeight=idle`, and then becomes the command.
 - **The priority never costs the command.** Without systemd (macOS, a box of [`agent-box`](#agent-box)), or when it fails or does not answer, the command runs all the same, once, with the highest `nice`, and one line on standard error says why.
-- Only the CPU yields. The disk, the memory and its bandwidth do not. And it is not for a command with a time limit of its own, which it can now miss, nor to measure how long something takes.
+- Only the CPU yields. The disk, the memory and its bandwidth do not. Nor does what a service does for the command: the Docker daemon does the work of `docker build`, while `podman build` does its own, and yields. And it is not for a command with a time limit of its own, which it can now miss, nor to measure how long something takes.
 - With the sampler on, what it uses counts for its session.
 
-**The reminder.** After a command of Claude that was heavy (`cargo build`, `make`, `npm ci`, `pytest`, `docker build`, `ffmpeg` and others like these), a hook of the plugin tells it that the next ones can go through `run`. It changes and denies nothing. It says it once an hour in each session, and not for what goes through `claude-meter` or `timeout`, nor inside a box.
+**The reminder.** After a command of Claude that was heavy (`cargo build`, `make`, `npm ci`, `pytest`, `podman build`, `ffmpeg` and others like these), a hook of the plugin tells it that the next ones can go through `run`. It changes and denies nothing. It says it once an hour in each session, and not for what goes through `claude-meter` or `timeout`, nor inside a box.
 
 ### Benchmarks with neighbours
 
@@ -366,18 +366,18 @@ A  ./grade-old     10      2  1.31 s   1.27 s   1.38 s       2.6%     0.74
 B  ./grade-new     10      2  1.35 s   1.30 s   1.41 s       2.4%     0.81
 
 B is 3.1% slower than A (1.2% to 5.0%).
-Of 10 pairs; between brackets, the interval of 95%.
-Outside: the cores that the rest of the machine used meanwhile, up to 1.92 in half a second. Over 2, a repetition is
-dirty and is done again, with the other one of its pair.
+Of 10 pairs; between brackets, the interval of 95% or more.
+Outside: the cores that the rest of the machine used meanwhile, up to 3.10 in half a second. The limit is for the
+average of the whole line: over 2, the repetition is dirty and is done again, with the other one of its pair.
 The fastest core, after each clean one: 2900 to 3900 MHz.
 The package, after each clean one: 58 to 71 °C.
 ```
 
-- **In pairs.** With `--a` and `--b`, one of each goes right after the other, in a random order: a machine that gets hot or busy little by little does it to both. The answer is the median of the differences of the pairs, with an interval of 95% (bootstrap). When that holds zero it says `no difference that this can tell`, and how big one would have to be. With fewer than 6 clean pairs it says neither.
-- **Outside** is the cores that the machine used without those of the line. A repetition with more than `--max-outside` (2) is *dirty*: it is told, not used, and done again up to `--retries` times (3), with the other one of its pair. Before each one it waits for two quiet looks of 1.5 seconds in a row, and up to `--wait` (10m) in all.
-- **What it does not see**: the bandwidth of the memory, the cache and the disk that a neighbour takes. A repetition can be clean and slow because of them. What a line leaves running counts as outside, and is stopped at its end. `/proc` counts hundredths of a second, so a line should take some tenths at least.
+- **In pairs.** With `--a` and `--b`, one of each goes right after the other, in a random order: a machine that gets hot or busy little by little does it to both. The answer is the median of the differences of the pairs, with an interval of 95% or more: the exact one of the median, by the order of the differences, as in the sign test. When that holds zero it says `no difference that this can tell`, and how big one would have to be. With fewer than 6 clean pairs it says neither.
+- **Outside** is the cores that the machine used without those of the line. A repetition with more than `--max-outside` (2) on average is *dirty*: it is told, not used, and done again up to `--retries` times (3), with the other one of its pair. Before each one it waits for two quiet looks of 1.5 seconds in a row, and up to `--wait` (10m) in all.
+- **What it does not see**: the bandwidth of the memory, the cache and the disk that a neighbour takes. A repetition can be clean and slow because of them. What a line leaves running counts as outside, and is stopped at its end, but not what leaves its session (`setsid`, a daemon). `/proc` counts hundredths of a second, so a line should take some tenths at least.
 - **The options**: `--reps` (10 clean ones of each), `--warmup` (1, thrown away), `--setup` (a line before every repetition, not measured) and `--json`.
-- **The exit status** is 1 when a line fails (it shows the end of its output), 3 when there were not enough clean ones, which the first line says too, and 130 after a Ctrl-C, which stops all that it launched and shows what there is.
+- **The exit status** is 1 when a line fails (it shows the end of its output), 3 when there were not enough clean ones, which the first line says too, and 130 after a Ctrl-C, which stops what it launched, again without what left its session, and shows what there is.
 
 It needs Linux, and neither systemd nor the ledger, so it works in a box too. It writes no file.
 
@@ -570,7 +570,7 @@ It also prints this with exit status 3 or 130, when there were not enough clean 
 | `enough` | true or false | whether there were as many clean repetitions as were asked for |
 | `why_not` | text | why there were not; null when there were |
 | `asked` | number | the clean repetitions of each line that were asked for |
-| `max_outside_cores` | number | over how many cores of the rest of the machine a repetition is dirty |
+| `max_outside_cores` | number | over how many cores of the rest of the machine, on average, a repetition is dirty |
 | `lines` | list | one for each line |
 | `difference` | object | how B differs from A; null without `--b`, or without a clean pair |
 | `repetitions` | list | each one, in the order that they ran, without the warm-up |
@@ -595,7 +595,7 @@ It also prints this with exit status 3 or 130, when there were not enough clean 
 |---|---|---|
 | `pairs` | number | how many clean ones |
 | `median_percent` | number | the median of the differences of the pairs; over 0, B takes longer |
-| `low_percent` | number | where the interval of 95% starts; null with fewer than 6 pairs |
+| `low_percent` | number | where the interval of 95% or more starts; null with fewer than 6 pairs |
 | `high_percent` | number | where it ends; null with fewer than 6 pairs |
 | `sentence` | text | the same in words; null with fewer than 6 pairs |
 

@@ -144,7 +144,7 @@ class Bench(Case):
         self.assertTrue(rep["clean"])    # the mean is what counts
         self.assertAlmostEqual(rep["outside_cores"], 0.6, 1)
         self.assertAlmostEqual(rep["peak_outside_cores"], 6, 1)
-        self.assertRegex(self.text, r"up to (6\.0|5\.9)\d? in half a second")
+        self.assertRegex(self.text, r"up to (6\.0|5\.9)\d? in half a second\. The limit is for the average of the whole line: over 2, the repetition is dirty")
 
     def test_the_setup_goes_before_each_one_and_is_not_measured(self):
         data = self.bench("--a", "x", "--b", "y", "--setup", "prepare", "--reps", "2", "--warmup", "1", lines=lambda text: {"seconds": 100, "rest": 50, "cores": 8} if text == "prepare" else {})
@@ -215,12 +215,24 @@ class Bench(Case):
         self.assertIn("No difference that this can tell: it would have to be over about ", self.text)
 
     def test_how_often_it_says_a_difference_that_is_not_there(self):
-        said = 0
-        for seed in range(100):
-            chance = random.Random(seed)
-            reps = [cm.Rep(name, chance.gauss(1, 0.03), 0, 0, None, None) for _ in range(10) for name in "AB"]
-            said += "than" in cm.compared(reps)["sentence"]
-        self.assertLessEqual(said, 10)    # 5 of 100, more or less
+        """At most in 5% of the experiments, and what chance explains: two standard deviations of so many of them."""
+        chance, many = random.Random(1), 1500
+        for pairs, real in ((6, 0.031), (7, 0.016), (10, 0.021)):    # real: 2 * P(Binomial(n, 1/2) < k)
+            said = 0
+            for _ in range(many):
+                reps = [cm.Rep(name, chance.gauss(1, 0.03), 0, 0, None, None) for _ in range(pairs) for name in "AB"]
+                said += "than" in cm.compared(reps)["sentence"]
+            self.assertLessEqual(said / many, 0.05 + 2 * (0.05 * 0.95 / many) ** 0.5, pairs)
+            self.assertAlmostEqual(said / many, real, delta=3 * (real * (1 - real) / many) ** 0.5, msg=str(pairs))
+
+    def test_which_values_are_the_ends_of_the_interval(self):
+        self.assertEqual({n: cm.edge(n) for n in (0, 1, 5, 6, 8, 9, 10, 11, 12, 15, 20, 30, 100)},
+                         {0: 0, 1: 0, 5: 0, 6: 1, 8: 1, 9: 2, 10: 2, 11: 2, 12: 3, 15: 4, 20: 6, 30: 10, 100: 40})    # those of the tables of the sign test
+        self.assertEqual([n for n in range(50) if cm.edge(n)][0], cm.PAIRS)
+        for changes, low, high in ((range(1, 7), 1, 6), (range(1, 10), 2, 8), (range(1, 11), 2, 9), (range(1, 21), 6, 15), (range(1, 31), 10, 21), ([50, 3, 1, 2, 4, 5, 6, 7, 8, -40], 1, 8)):
+            changes = random.Random(3).sample(list(changes), len(changes))    # in any order
+            got = cm.compared([cm.Rep(name, 1 + (c / 100 if name == "B" else 0), 0, 0, None, None) for c in changes for name in "AB"])
+            self.assertEqual((round(got["low_percent"], 6), round(got["high_percent"], 6), got["pairs"]), (low, high, len(changes)))
 
     def test_a_clear_difference(self):
         got = self.pairs(1.05, 0.01, 7)
@@ -235,9 +247,6 @@ class Bench(Case):
         for changes in ([0] * 10, [0, 0, 0, 0, 0, 0, 5, 5, 5, 5], [0] * 5 + [-9] * 5):
             reps = [cm.Rep(name, 1 + (c / 100 if name == "B" else 0), 0, 0, None, None) for c in changes for name in "AB"]
             self.assertIn("no difference", cm.compared(reps)["sentence"], changes)
-
-    def test_the_same_pairs_give_the_same_interval(self):
-        self.assertEqual(self.pairs(1.02, 0.02, 11), self.pairs(1.02, 0.02, 11))
 
     def test_with_few_pairs_there_is_no_sentence(self):
         got = self.pairs(2, 0.001, 7, reps=5)
@@ -284,7 +293,7 @@ class Bench(Case):
 
     def test_bad_options(self):
         for argv, text in (((), "--a"), (("--a", ""), "it is empty"), (("--a", "x", "--reps", "0"), "1 or more"), (("--a", "x", "--reps", "x"), "not a whole number"),
-                           (("--a", "x", "--wait", "10"), "is not a time"), (("--a", "x", "--wait", "-5m"), "is not a time"), (("--a", "x", "--max-outside", "nan"), "not a number of cores"), (("--a", "x", "y"), "unrecognized")):
+                           (("--a", "x", "--wait", "10"), "is not a time"), (("--a", "x", "--wait=-5m"), "is not a time"), (("--a", "x", "--max-outside", "nan"), "not a number of cores"), (("--a", "x", "y"), "unrecognized")):
             self.run_it("bench", *argv, code=2)
             self.assertIn(text, self.stderr)
         a = cm.arguments(["bench", "--a", "x"])
@@ -293,7 +302,8 @@ class Bench(Case):
 
     def test_the_help_says_what_it_does_not_see(self):
         text = " ".join(self.run_it("bench", "--help").split())
-        for words in ("not the memory bandwidth, the cache or the disk", "What a line leaves running counts as outside", "with fewer than 6 clean pairs there is none"):
+        for words in ("not the memory bandwidth, the cache or the disk", "What a line leaves running counts as outside", "with fewer than 6 clean pairs there is none", "an interval of 95% or more",
+                      "used more, on average, is dirty", "What leaves its session (setsid, a daemon) is never stopped, not even by a Ctrl-C"):
             self.assertIn(words, text)
 
     def test_without_the_proc_of_linux(self):
@@ -382,6 +392,24 @@ class Real(Case):
         ran = self.line("i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done")
         self.assertEqual((ran.status, len(ran.tail)), (0, cm.TAIL))
         self.assertTrue(ran.tail.endswith(b"line 19999\n"))
+
+    def test_a_wake_up_without_output_does_not_end_the_reading(self):
+        """The line writes more than its pipe holds: when nobody reads, it waits for good (here, until `timeout`)."""
+        real, failed = os.read, []
+
+        def read(file, size):
+            if size == 1 << 16 and not failed:    # that of the output, and not the others of this process
+                failed.append(file)
+                raise BlockingIOError
+            return real(file, size)
+
+        with mock.patch.object(cm.os, "read", read):
+            ran = self.line("timeout 5 head -c 1000000 /dev/zero && echo end")
+        self.assertEqual((ran.status, ran.tail[-5:], len(failed)), (0, b"\0end\n", 1))
+
+    def test_a_line_that_closes_its_output_goes_on(self):
+        ran = self.line("exec >&- 2>&-; sleep 0.3; exit 4")
+        self.assertEqual((ran.status, ran.tail), (4, b""))
 
     def test_its_times_and_its_cpu(self):
         with cm.Host(cm.Places()) as host:

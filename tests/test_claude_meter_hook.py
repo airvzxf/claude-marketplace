@@ -21,7 +21,7 @@ HEAVY = [
     "cargo build", "cargo test", "cargo clippy --all", "cargo nextest run", "cargo install x", "cargo +nightly --locked test -p x", "make", "make -j8 all", "ninja -C out", "cmake --build build -j",
     "npm ci", "npm install", "npm run build", "npm test", "npm run test", "pnpm install", "pnpm run build", "yarn install", "yarn run test", "bun install", "bun test",
     "pytest", "pytest -q tests", "python3 -m pytest", "python -m unittest discover -s tests", "python3.12 -m unittest discover", "go build ./...", "go test ./...", "gradle build", "./gradlew build", "mvn package",
-    "podman build .", "docker build -t x .", "ffmpeg -i a.mp4 b.webm", "/usr/bin/make",
+    "podman build .", "ffmpeg -i a.mp4 b.webm", "/usr/bin/make",
     # after something else, or with something before
     "cd x && make", "cd x && cargo test 2>&1 | tail -5", "VAR=1 make", "A='x y' B=2 cargo test", "env A=1 make", "nice -n 10 make", "echo a; make", "true || make", "ls\nmake", "make > log 2>&1 &", "2>&1 make", "! make",
     "(make)", "{ make; }", "if make; then echo ok; fi", "for i in 1 2; do make; done", "x=$(make 2>&1)", 'echo "$(make all)"', "make \\\n  -j8", "echo $((1 + 2)); make", "cat <<EOF > f\ntext\nEOF\nmake", "cat <<< text; make",
@@ -32,7 +32,7 @@ LIGHT = [
     "cat <<EOF > f\ncargo test\nmake\nEOF", "cat <<'EOF'\nmake\nEOF\nls", "cat <<-EOF\n\tmake\n\tEOF\nls", "cat <<A <<B\nmake\nA\nmake\nB\nls", "cat <<EOF\nmake", 'git commit -m "$(cat <<\'EOF\'\nfix: it\'s "x\n\nmake test; cargo build\nEOF\n)"', "bash <<< make",
     "timeout 60 cargo test", "timeout -k 5 60 make", "A=1 timeout 60 make", "time make", "claude-meter run -- cargo build", "cd x && claude-meter run make -j8", "claude-meter bench --a 'make' --b 'make x'", "~/.local/bin/claude-meter run -- make",
     "claude-meter run -- make && make test",
-    "ls", "cargo fmt", "cargo --version", "make --help", "which make", "cd make", "ls > make", "ls make; cat ninja", "# make", "ls # make", "FILES=(make x)", "npm run lint", "npm run build-docs", "npm view test", "docker ps", "docker run build", "cmake -S . -B build",
+    "ls", "cargo fmt", "cargo --version", "make --help", "which make", "cd make", "ls > make", "ls make; cat ninja", "# make", "ls # make", "FILES=(make x)", "npm run lint", "npm run build-docs", "npm view test", "docker ps", "docker run build", "docker build -t x .", "cmake -S . -B build",
     "python -m unittest tests.x", "python3 make", "go vet", "makefile", "", "   ", "'", '"', "$(", "((", "<<", "\\",
 ]
 

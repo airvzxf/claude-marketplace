@@ -853,6 +853,19 @@ class Heavy(Base):
                 self.tick(60)
             self.assertEqual(self.stopped(), [], change)
 
+    def test_one_that_is_made_again_before_the_next_sample_starts_from_zero(self):
+        """Its new counters are over the old ones, so they cannot tell. When it could not be stopped, it is the old one."""
+        for answer_, cpu, disk in ((None, 9, 9), ("systemctl: no", 4, 8)):
+            path, self.answer = self.slice(1, cpu=5, disks={SDA: (MB, MB)}, populated=0), answer_
+            self.sampler = self.new_sampler()
+            self.sampler.tick()
+            self.hour()
+            self.assertEqual(self.stopped(), [self.name(1)])
+            self.assertEqual(self.totals(), {"machine": 0})
+            self.m.cgroup(path, cpu=9, disks={SDA: (9 * MB, 9 * MB)})
+            self.tick()
+            self.assertEqual(self.last()[:3], (cpu * MB, disk * MB, disk * MB), answer_)
+
     def test_one_that_is_still_there_is_stopped_again_in_an_hour(self):
         self.slice(1, populated=0)
         self.sampler.tick()

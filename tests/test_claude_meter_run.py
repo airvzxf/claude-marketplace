@@ -210,7 +210,8 @@ class Run(Case):
         self.assertEqual(self.command(sys.executable, "-c", show), direct)
         self.assertEqual(self.command("env"), subprocess.run(["env"], capture_output=True, text=True, check=True).stdout)
         ignored = int(self.command("grep", "SigIgn", "/proc/self/status").split()[1], 16)
-        self.assertEqual([x.name for x in (signal.SIGPIPE, signal.SIGXFSZ, signal.SIGINT) if ignored >> x - 1 & 1], [])    # Python ignores the first two
+        self.assertEqual([x.name for x in (signal.SIGPIPE, signal.SIGXFSZ) if ignored >> x - 1 & 1], [])    # Python ignores these
+        self.assertEqual(bool(ignored >> signal.SIGINT - 1 & 1), signal.getsignal(signal.SIGINT) == signal.SIG_IGN)    # as in this test: a shell's & leaves it ignored
 
     # ---- without systemd, or with one that does not do it
 

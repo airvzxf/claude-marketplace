@@ -22,7 +22,7 @@ KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}    #
 BEFORE = {"env", "nice", "ionice", "nohup", "setsid", "exec", "command", "builtin"}    # programs that run the one after them
 ANY = {"make", "ninja", "pytest", "gradle", "gradlew", "mvn", "mvnw", "ffmpeg"}
 NODE = ("npm", "pnpm", "yarn", "bun")
-ONLY = {"cargo": {"build", "test", "clippy", "nextest", "install"}, "go": {"build", "test"}, "podman": {"build"}, "docker": {"build"},
+ONLY = {"cargo": {"build", "test", "clippy", "nextest", "install"}, "go": {"build", "test"}, "podman": {"build"},    # not docker: its daemon does the work
         **dict.fromkeys(NODE, {"ci", "install", "test"})}
 NAMES = re.compile("|".join(sorted({*ANY, *ONLY, "cmake", "unittest"})))
 

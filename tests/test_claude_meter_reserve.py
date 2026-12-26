@@ -784,7 +784,7 @@ class Keeping(Base):
         clock = self.keeper().clock
         steady = time.monotonic
         with mock.patch.object(Clock, "steady", lambda _: steady()), mock.patch.object(cm, "AGAIN", 0.1):
-            self.assertEqual(self.run_keeper({3: lambda: self.breaks(), 12: lambda: True}, until=steady() + 60), "it was stopped")
+            self.assertEqual(self.run_keeper({3: lambda: self.breaks(), 12: lambda: True}), "it was stopped")
         self.assertIsNot(self.clock, clock)
         self.assertEqual([w["lowered"] for w in self.said()["windows"]], [False, True, True, True])
         self.assertEqual(self.said()["windows"][0]["why_not"], "systemctl did not answer in time")

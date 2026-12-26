@@ -1135,6 +1135,37 @@ class Report(Case):
         self.assertEqual((row["session"], row["project"], row["chain"], row["start"]["iso"], row["end"]["iso"]),
                          (sid(1), str(self.api), sid(1)[:8], "2026-03-02T10:00:00+00:00", "2026-03-02T10:05:00+00:00"))
 
+    def test_the_fields_of_the_json_are_those_of_the_readme(self):
+        """Other programs read them: one that goes away or changes its name breaks them."""
+        total = {"responses", "input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "web_searches", "usd", "share",
+                 "responses_without_price", "accounts", "weekly_percent"}
+        coverage = {"first_response", "starts_before_data", "usd_by_account_basis", "responses_without_price", "models_without_price", "weekly_percent",
+                    "outside_the_ledger", "ambiguous_handoff_ids", "lines_lost", "fields_ignored", "last_read", "refreshed", "note"}
+        report = {"schema", "version", "usd_is", "range", "by", "filters", "sort", "rows", "more", "total", "coverage"}
+        status = {"schema", "version", "ledger", "bytes", "responses", "first_response", "last_response", "sessions", "projects", "accounts",
+                  "last_read", "timer", "cleanup_days", "late"}
+        start = int(START.timestamp())
+        self.readings("work", *((start + day * 86400 + 3600, day + 2, start + 60 * 86400) for day in (-1, 0, 1, 2)))
+        for by, more in (("project", ()), ("folder", ()), ("account", ()), ("model", ()), ("day", ()), ("week", ()), ("session", ("project", "chain", "start", "end")),
+                         ("chain", ("project", "sessions", "start", "end", "title")), ("chain,session", ("project", "start", "end")), ("project,account", ())):
+            data = self.report("--by", by)
+            self.assertEqual(set(data), report)
+            for row in data["rows"]:
+                self.assertEqual(set(row), {*total, *by.split(","), *more}, by)
+            self.assertEqual((set(data["total"]), set(data["coverage"])), (total, coverage))
+        facts = data["coverage"]
+        self.assertEqual(set(facts["weekly_percent"]), {"estimated", "why_not", "days_without_rate", "rate_of_all_accounts"})
+        self.assertEqual(set(facts["outside_the_ledger"][0]), {"account", "days", "points_measured", "points_explained", "outside"})
+        self.assertEqual(set(facts["usd_by_account_basis"]), {"measured", "inferred", "unknown"})
+        self.assertEqual([set(x) for x in (*data["range"].values(), facts["first_response"])], [{"epoch", "iso"}] * 3)
+        got = json.loads(self.run_it("status", "--json"))
+        self.assertEqual(set(got), status)
+        self.assertEqual(set(got["accounts"][0]), {"account", "responses", "measured", "inferred", "unknown"})
+        self.assertEqual(set(self.ingest()), {"schema", "read", "unchanged", "unreadable", "new", "updated", "lines_lost", "fields_ignored", "seconds"})
+        text = (ROOT / "README.md").read_text().partition("### The JSON")[2].partition("\n## ")[0]
+        parts = re.split(r"(?m)^\*\*(?=`|A row)", text)[1:]
+        self.assertEqual([set(re.findall(r"(?m)^\| `(\w+)` \|", part)) for part in parts], [report, total, coverage, status])
+
     def test_every_key(self):
         self.assertEqual(self.rows("folder"), {str(self.api): 1, str(self.api / "src"): 1, str(self.web): 2})
         self.assertEqual(self.rows("account"), {"work": 2, "personal": 1, None: 1})

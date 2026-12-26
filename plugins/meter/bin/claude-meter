@@ -542,7 +542,15 @@ class Ledger:
         for path, mode in ((places.folder, 0o700), (places.ledger, 0o600)):
             if os.stat(path).st_mode & 0o777 != mode:
                 os.chmod(path, mode)
-        self.db = db = sqlite3.connect(places.ledger, timeout=30, isolation_level=None)
+        self.db = sqlite3.connect(places.ledger, timeout=30, isolation_level=None)
+        try:
+            self.open(create)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def open(self, create: bool) -> None:
+        db, places = self.db, self.places
         version = db.execute("PRAGMA user_version").fetchone()[0]
         check_version(places.ledger, version)
         if version == 0:

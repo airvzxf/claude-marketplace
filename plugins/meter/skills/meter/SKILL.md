@@ -29,13 +29,15 @@ status 2) says on standard error what is wrong with it.
 ## How to tell it
 
 - Always say the range, and what `coverage` says that limits the answer: since when there is data
-  (`starts_before_data`), responses with no price, usage outside the ledger, a `note`. `more` is how many rows `--top` cut.
+  (`starts_before_data`), responses with no price, usage outside the ledger, `lines_lost`, a `note`. `more` is how many
+  rows `--top` cut.
 - `usd` is the **equivalent at API prices**, not what the user paid: they have a subscription.
 - `weekly_percent` is an estimate: write it with `~`. It has one figure per account, and those of two accounts are of two
-  different limits: never add them. When it is null, `coverage.weekly_percent.why_not` says why.
+  different limits: never add them. When it is null, `coverage.weekly_percent` says why: `why_not`, or too much of the row
+  is in `days_without_rate`. An account in `rate_of_all_accounts` has a rougher estimate: say so.
 - `coverage.usd_by_account_basis` says how much of the cost is of an account that is measured, inferred from the rest of its
   session, or unknown. When most of it is inferred, say so before you compare accounts.
-- `outside_the_ledger` is usage of an account that no project explains (another machine, claude.ai): tell it apart, never
-  share it out. An empty list is no sign of any; null is that nobody knows.
+- In `outside_the_ledger`, an account with `outside: true` used points that no project explains (another machine,
+  claude.ai): tell it apart, with how many `days` it was worked out over, and never share it out. Null is that nobody knows.
 - The numbers count every request of a session, its subagents too, and most of the tokens are cache reads, which cost far
   less than the rest: compare by `usd` or by `output`, not by the sum of the tokens.

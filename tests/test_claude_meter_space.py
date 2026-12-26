@@ -432,6 +432,33 @@ class Projects(Base):
         self.assertEqual((self.space("boxes_bytes", "--since", "1d"), self.space("gone")), ({"a": 0, "api": 0, "me/api": size}, {"a": False, "api": True, "me/api": False}))
         self.assertEqual(self.ask()["total"]["boxes_bytes"], size)
 
+    def test_the_boxes_of_a_project_that_cannot_be_looked_at_now(self):
+        """Its row of before is still there, with them: another one would count them twice."""
+        api = self.repository(self.home / "api", "https://github.com/me/api")
+        self.project(api, "one")
+        self.box()
+        self.measure()
+        before, real, walk = self.space("boxes_bytes"), os.lstat, cm.walk
+
+        def no(path, *more, **others):
+            if str(path) == str(api):
+                raise PermissionError(errno.EACCES, "no")
+            return real(path, *more, **others)
+
+        for patch in (mock.patch.object(cm.os, "lstat", no), mock.patch.object(cm, "walk", lambda top, *more: None if top == str(api) else walk(top, *more))):
+            with patch:
+                self.measure(1)
+            self.assertEqual((self.space("boxes_bytes"), self.space("gone")), (before, {"api": False}))
+        self.assertGreater(before["api"], 0)
+
+    def test_a_folder_of_boxes_that_cannot_be_opened(self):
+        self.project("a", "one")
+        self.box("github.com/me/other")
+        real = cm.walk
+        with mock.patch.object(cm, "walk", lambda top, *more: None if top.endswith("/me/other") else real(top, *more)):
+            self.measure()
+        self.assertEqual((self.space("unreadable_box_folders"), self.ask()["total"]["boxes_at_least"]), ({"a": 0, "me/other": 1}, True))
+
     def test_a_project_that_holds_the_folder_of_the_boxes(self):
         self.box("github.com/me/other")
         state = self.project(self.state, "one")
@@ -524,6 +551,18 @@ class Time(Base):
         self.assertEqual([self.ask()["total"][f"{x}_at_least"] for x in ("own", "boxes")], [False, True])
         self.measure(1)
         self.assertEqual(self.space("change_bytes", "--since", "1d"), {"a": 0, "b": 0, "me/other": 0})    # with the last whole one before
+
+    def test_two_boxes_with_the_same_name_and_time_for_one(self):
+        self.project("a", "one")
+        for host in ("github.com", "gitlab.com"):
+            (self.box(f"{host}/me/x") / "home").mkdir(parents=True)
+            (self.box(f"{host}/me/x") / "home/x").write_bytes(b"x" * 5000)
+        self.measure()
+        whole = self.space("boxes_bytes")["me/x"]
+        self.assertEqual(whole, blocks(*(path for host in ("github.com", "gitlab.com") for path in every(self.state / f"agent-box/{host}/me/x"))))
+        with self.reach("a", ".local/state/agent-box/github.com/me/x"):
+            self.measure(1)
+        self.assertEqual((self.space("boxes_bytes")["me/x"], self.space("gone")["me/x"], self.ask()["not_reached"]), (whole, False, 1))
 
     def test_a_long_folder_does_not_hold_it(self):
         """One with many files is looked at as it goes, and not only at its end."""

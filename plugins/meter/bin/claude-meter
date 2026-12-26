@@ -3306,7 +3306,7 @@ def measure_space(places: Places) -> dict:
             for path in sorted(found):    # the order says whose is a file with several names
                 own[path] = walk(path, skip, links, pause)
             for box in boxes or ():
-                held[box] = walk(f"{places.boxes}/{box}", skip, links, pause) or Took()
+                held[box] = walk(f"{places.boxes}/{box}", skip, links, pause) or Took(unread=1)
         except Cut as e:
             if e.args:
                 return {"reserved": e.args[0]}
@@ -3315,6 +3315,8 @@ def measure_space(places: Places) -> dict:
         for box in boxes or ():
             name, took = owners.get(box.lower()), held.get(box)
             if name not in rows:
+                if name and took and left_out(places, path_of(name)) in (None, "unreachable"):
+                    continue    # its project is there and could not be looked at: the row that it had has them too
                 name = box.partition("/")[2]
             was = rows.get(name, (Took(), Took()))
             both = None if took is None or was[1] is None else Took(*map(sum, zip(was[1], took)))
@@ -3322,6 +3324,8 @@ def measure_space(places: Places) -> dict:
                 rows[name] = was[0], both
             if took is None:
                 unsure.add(box.partition("/")[2])
+        for name in unsure:                        # two hosts can have the same one: a part of its boxes is no measure of it
+            rows.pop(name, None)
         disks = {}
         for path in (*found, places.real_home, os.path.realpath(places.folder)):
             with contextlib.suppress(OSError):

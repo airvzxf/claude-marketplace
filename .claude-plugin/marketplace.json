@@ -41,8 +41,8 @@
     {
       "name": "meter",
       "source": "./plugins/meter",
-      "description": "A ledger of the tokens Claude Code uses, kept after it deletes its transcripts: what each project, folder, session, handoff chain, account or model used between two dates, its equivalent at API prices, and an estimate of its share of the weekly limit. For you in a terminal, and for Claude through a skill.",
-      "version": "0.1.0",
+      "description": "A ledger of what Claude Code uses, kept for good: the tokens of each project, folder, session, handoff chain, account or model between two dates, their equivalent at API prices and an estimate of their share of the weekly limit; and, with its sampler on (Linux), the CPU, memory and disk of each session: which ones work the machine hard, their peaks, and which project used it the most. For you in a terminal, and for Claude through a skill.",
+      "version": "0.2.0",
       "category": "productivity"
     }
   ]

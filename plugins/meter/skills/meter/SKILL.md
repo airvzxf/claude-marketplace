@@ -1,13 +1,14 @@
 ---
 name: meter
-description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; and the CPU, RAM, disk and network of each session. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; and when they ask which sessions use the CPU, the disk or the network hard, whether a session is usually relaxed or intense, its peaks, how much RAM or swap it takes, or which project used the most of this laptop. Also before a build, a long test run or other heavy work, so that it yields to the other sessions, to tell which of two programs or versions is faster, and to reserve the machine when the user is going to record a game. Not for what is left of the limits right now.
+description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; the CPU, RAM, disk and network of each session; and the space on disk of each project. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; which sessions use the CPU, the disk or the network hard, whether one is usually relaxed or intense, its peaks, its RAM or swap, or which project used the most of this laptop; or which project fills the disk, or grew. Also before a build, a long test run or other heavy work, so that it yields to the other sessions, to tell which of two programs or versions is faster, and to reserve the machine when the user is going to record a game. Not for what is left of the limits right now.
 ---
 
 # What was used, by whom and when
 
-Two commands answer: `claude-meter report --json` for tokens, money and percent of the limit, and `claude-meter
-resources --json` for CPU, RAM, swap, disk and network. The first one reads the transcripts that changed (a few seconds at most,
-except the first time) and then answers; the second one only answers. Run it as it is, one command per call and nothing
+Three commands answer: `claude-meter report --json` for tokens, money and percent of the limit, `claude-meter
+resources --json` for CPU, RAM, swap, disk and network, and `claude-meter space --json` for what each project takes on
+disk. The first one reads the transcripts that changed (a few seconds at most, except the first time) and then answers;
+the others only answer. Run it as it is, one command per call and nothing
 around it: Claude Code finds the commands of its plugins, and a command with `||`, `;` or `$(...)` can be refused. Only
 after a `command not found`, call it by its path, `${CLAUDE_SKILL_DIR}/../../bin/claude-meter`.
 Do not parse the transcripts yourself: they repeat each response several times, and the old ones are gone.
@@ -48,6 +49,23 @@ Here `--by` takes `session`, `project`, `chain`, `hour`, `day`, `week`, `minute`
 an account, a model or a folder. The times are written as above, and without them it is the last 2 days. `--sort` is
 `cpu`, `peak`, `intense`, `ram`, `disk`, `net` or `time`. A session that opened less than a minute ago is not there yet.
 `claude-meter resources --help` has the rest.
+
+## Space on disk
+
+| The user asks | Run `claude-meter space --json` with |
+|---|---|
+| which project takes the most | nothing more |
+| what grew this week, or this month | `--sort change`, or `--sort change --since 30d` |
+| how much this project takes | `--project .` |
+
+- It answers from the last measure, which the timer makes every day: say when that was (`measured`), and since when the change is
+  (`compared_with`; with `starts_before_data` there was none as old as what was asked).
+- `own_bytes` is the folder of the project without the projects inside, which have their own row (`inside_own_bytes` is what they
+  have together), and `boxes_bytes` the one of its agent-box boxes. With `unreadable_folders`, say "at least".
+- `new` is that there was no measure of it then, not that its folder is new. `gone` is that its folder is not there any more.
+- Exit status 1 with "never measured": `claude-meter space --measure` does it, in less than a minute. When `measured` is of days
+  ago, say so, and offer it.
+- These figures are to tell the user. Never delete, move or compress anything because of them, unless the user says exactly what.
 
 ## Heavy work
 

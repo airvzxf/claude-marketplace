@@ -41,7 +41,7 @@
     {
       "name": "meter",
       "source": "./plugins/meter",
-      "description": "A ledger of what Claude Code uses, kept for good: the tokens of each project, folder, session, handoff chain, account or model between two dates, their equivalent at API prices and an estimate of their share of the weekly limit; and, with its sampler on (Linux), the CPU, memory, disk and network of each session: which ones work the machine hard, their peaks, and which project used it the most. It also runs a build or a long test so that it yields to the rest of the machine, and compares how fast two programs are, noise of the neighbours included; and it reserves the machine for you for a while, to record a game for example: meanwhile the other sessions yield. For you in a terminal, and for Claude through a skill.",
+      "description": "A ledger of what Claude Code uses, kept for good: the tokens of each project, folder, session, handoff chain, account or model between two dates, their equivalent at API prices and an estimate of their share of the weekly limit; and, with its sampler on (Linux), the CPU, memory, disk and network of each session: which ones work the machine hard, their peaks, and which project used it the most. Once a day it measures the space that each project takes on disk, and tells how much it grew. It also runs a build or a long test so that it yields to the rest of the machine, and compares how fast two programs are, noise of the neighbours included; and it reserves the machine for you for a while, to record a game for example: meanwhile the other sessions yield. For you in a terminal, and for Claude through a skill.",
       "version": "0.5.0",
       "category": "productivity"
     }

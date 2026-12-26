@@ -10,10 +10,11 @@ exec(importlib.machinery.SourceFileLoader("__main__", os.path.realpath(__file__)
 '''
 from __future__ import annotations
 
-__doc__ = """claude-meter: a ledger of what Claude Code uses, kept for good: the tokens and,
-with its sampler on, the CPU, memory, disk and network. It also runs heavy work so
-that it yields to the rest of the machine, tells how fast a program is, and reserves
-the machine for its owner for a while.
+__doc__ = """claude-meter: a ledger of what Claude Code uses, kept for good: the tokens, the
+space that each project takes in the disk and, with its sampler on, the CPU, memory,
+disk and network. It also runs heavy work so that it yields to the rest of the
+machine, tells how fast a program is, and reserves the machine for its owner for a
+while.
 
 Claude Code deletes its transcripts after about 30 days. This keeps their numbers
 in a local SQLite file and tells what each project, folder, session, handoff
@@ -28,6 +29,8 @@ sessions used of this machine: that is known only from the day the sampler is on
   claude-meter resources           CPU, memory, disk, network of each session, 2 days
   claude-meter resources --live --since 2h     only of the ones that are open now
   claude-meter resources --by project --since monday --sort disk
+  claude-meter space               what each project takes in the disk, and its change
+  claude-meter space --measure     measure it now, which the timer does every day
   claude-meter ingest              only read the transcripts that changed
   claude-meter sample              the sampler: a service, until it is stopped
   claude-meter status              the ledger itself: how big, since when, last read
@@ -44,6 +47,9 @@ equivalent at API prices, never what a subscription paid. An account is measured
 (the request says it), inferred (from the rest of its session) or unknown. ~W% is
 an estimate of the points of the weekly limit, from the history that claude-usage
 keeps; without that history there is none.
+
+In the table of space, a project inside another one has its own row, and is not in the
+size of that one. Projects in a temporary folder and the home itself are not there.
 
 In the table of resources, all the times are of observed time:
   cores     of a minute: its CPU time by the seconds of it that were observed
@@ -70,8 +76,10 @@ Claude Code's transcripts (also those of the agent-box plugin's boxes), the
 accounts of claude-account, the names of the handoff plugin's briefs, the
 history of claude-usage and, for the sampler, Claude Code's records of its open
 sessions, /proc, /sys and the list of TCP connections that the kernel gives to
-anybody (netlink), of which only sums are kept: no address, no port. The first and
-these records are undocumented internals, so every field is read defensively.
+anybody (netlink), of which only sums are kept: no address, no port. Of the folders
+of the projects and of their boxes, `space` looks at the sizes: it opens no file and
+keeps no name. The transcripts and the records are undocumented internals, so every
+field is read defensively.
 
 Apart from reading, and from its ledger, the sampler does one thing: it stops the
 slices of systemd that `run` made for a session (claudeheavy-<its id>.slice) when
@@ -81,13 +89,18 @@ or a unit that this program did not make, nor its priority or its limits. Only
 the windows of the other sessions and, with --disk, a cap on the disk of those and
 of the slice of `run`. Then each one gets back what it had.
 
-To read them every day, so that no transcript goes before it is read (Linux):
+To read them every day, so that no transcript goes before it is read, and to measure
+the space then (Linux):
   d=~/.claude/plugins/marketplaces/airvzxf/plugins/meter
   mkdir -p ~/.local/bin ~/.config/systemd/user
   ln -s $d/bin/claude-meter ~/.local/bin/
   cp $d/systemd/claude-meter.* ~/.config/systemd/user/
   systemctl --user daemon-reload
   systemctl --user enable --now claude-meter.timer
+An update of the plugin does not change these copies. From 0.4.0 or older, the
+space is measured every day only after the unit is copied again:
+  cp $d/systemd/claude-meter.service ~/.config/systemd/user/
+  systemctl --user daemon-reload
 To record the CPU, memory, disk and network too (Linux with cgroup v2), after these:
   cp $d/systemd/claude-meter-sampler.service ~/.config/systemd/user/
   systemctl --user daemon-reload
@@ -167,6 +180,7 @@ class Places:
         self.folder = os.path.abspath(env.get("CLAUDE_METER_DIR") or f"{data}/claude-meter")
         self.ledger = f"{self.folder}/meter.db"
         self.real_home = os.path.realpath(self.home)
+        self.temporary = ["/tmp", "/var/tmp", "/dev/shm", "/run", *filter(None, [env.get("TMPDIR")])]
 
     def holds_home(self, folder: str) -> bool:
         return within(self.real_home, folder)
@@ -996,9 +1010,9 @@ class Ledger:
         return {name for name, in self.db.execute("SELECT DISTINCT p.name FROM projects p JOIN sessions s ON s.project = p.n "
                                                   "WHERE s.placed = 1") if name.startswith("/") and not self.places.holds_home(name)}
 
-    def origins(self) -> dict[str, str]:
+    def origins(self, keep: bool = True) -> dict[str, str]:
         """origin -> the project that has it or, if none does now, that had it. Of several clones, the one with the earliest
-        response."""
+        response. `keep`: write the ones that they have now."""
         has: dict[str, str] = {}
         had: dict[str, str] = {}
         for n, name in self.db.execute(
@@ -1007,6 +1021,7 @@ class Ledger:
             origin = None if within(name, self.places.boxes) else origin_of(name)
             if origin:
                 has.setdefault(origin, name)
+            if origin and keep:
                 self.db.execute("INSERT OR IGNORE INTO origins VALUES (?, ?)", (n, origin))
             for before, in self.db.execute("SELECT origin FROM origins WHERE project = ?", (n,)):
                 had.setdefault(before, name)
@@ -3081,6 +3096,368 @@ def counted_inside(db: sqlite3.Connection, owners: dict, sid: str | None, low: i
         "SELECT owner, first, last FROM inside WHERE id = ? AND last >= ? AND first < ? ORDER BY first", (sid, low, high))]
 
 
+# ---------------------------------------------------------------- space: the measure
+
+WALK = 600                    # seconds that a measure can take. What it did not reach then is for another day
+LEFT_OUT = ("missing", "no_folder", "unreachable", "home", "temporary", "in_boxes")    # why a project is not measured: columns of `measures`
+MOST_SPACE = 1 << 60          # bytes: no disk says more, and SQLite can add up some of them
+
+
+class Cut(Exception):
+    """The walk ends before its time: with why the machine is reserved, or without a text when it took too long."""
+
+
+class Took(NamedTuple):
+    """What a folder takes in the disk."""
+    size: int = 0
+    files: int = 0
+    unread: int = 0           # folders that could not be read, so there is more
+
+
+def path_of(name: str) -> str:
+    """The path of a project of the ledger: what `storable` made of it, back."""
+    if "\\x" in name and not os.path.lexists(name):
+        other = os.fsdecode(re.sub(rb"\\x([89a-f][0-9a-f])", lambda m: bytes([int(m.group(1), 16)]), name.encode()))
+        if storable(other) == name:
+            return other
+    return name
+
+
+def left_out(places: Places, path: str) -> str | None:
+    """Why the folder of a project is not measured, one of LEFT_OUT."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except (OSError, ValueError):
+        return "unreachable"
+    if not stat.S_ISDIR(st.st_mode) or os.path.realpath(path) != path:    # a link, also above it, leads to what can be another project
+        return "no_folder"
+    if places.holds_home(path):
+        return "home"
+    if within(path, places.boxes):
+        return "in_boxes"
+    real = [x for x in map(os.path.realpath, places.temporary) if not places.holds_home(x)]
+    return "temporary" if any(within(path, x) for x in real) else None
+
+
+def box_projects(top: str) -> list[str] | None:
+    """The folder of boxes of each project, <host>/<owner>/<repo>. None when nobody can tell which ones there are."""
+    try:
+        os.scandir(top).close()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    found, todo = [], [""]
+    while todo:
+        name = todo.pop()
+        inside = folders(f"{top}/{name}")
+        if "/" in name and ("mirror.git" in inside or any(os.path.isdir(f"{top}/{name}/{kind}/home") for kind in ("srt", "podman"))):
+            found.append(name)
+        elif name.count("/") < 8:
+            todo += [f"{name}/{x}".lstrip("/") for x in inside]
+    return sorted(found)
+
+
+def mounts(places: Places) -> list[tuple[str, str]]:
+    """The mount points, the oldest first, and the number of the file system of each one."""
+    try:
+        with open(f"{places.proc}/self/mountinfo", "rb") as f:
+            rows = [line.split() for line in f]
+    except OSError:
+        return []
+    return [(os.fsdecode(re.sub(rb"\\([0-3][0-7]{2})", lambda m: bytes([int(m.group(1), 8)]), row[4])), row[2].decode("latin-1")) for row in rows if len(row) > 4]
+
+
+def mount_of(points: list[tuple[str, str]], path: str) -> str:
+    """Where the file system of a path is mounted: always the same place, when there are several."""
+    system = max(((len(point), i, system) for i, (point, system) in enumerate(points) if within(path, point)), default=(0, 0, None))[2]
+    if system is not None:
+        return next(point for point, x in points if x == system)
+    while path != "/" and os.stat(os.path.dirname(path)).st_dev == os.stat(path).st_dev:
+        path = os.path.dirname(path)
+    return path
+
+
+def nested(paths) -> dict:
+    """Some paths as folders in folders. Each of them has something with an empty name inside, which no folder has."""
+    tree: dict = {}
+    for path in paths:
+        at = tree
+        for name in filter(None, path.split("/")):
+            at = at.setdefault(name, {})
+        at[""] = {}
+    return tree
+
+
+def walk(top: str, skip: dict, links: set[tuple[int, int]], pause) -> Took | None:
+    """What a folder takes in its disk, itself included, without what is in `skip` (see `nested`). None when it is not there.
+    `links`: the files with several names that counted already. `pause` is called all the time, and can end it with a Cut.
+    Each folder is opened from the one above and not by its path: a box can make a tree deeper than any path, or change a
+    folder for a link to another place. No file is opened."""
+    for name in filter(None, top.split("/")):
+        skip = skip.get(name, {})
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        st = os.lstat(top)
+        size, files, unread = st.st_blocks * 512, 0, 0
+        try:
+            stack = [(os.open(top, flags), skip, None)]
+        except PermissionError:
+            return Took(size, 0, 1)
+    except OSError:
+        return None
+    try:
+        while stack:
+            pause()
+            fd, skip, names = stack[-1]
+            if names is None:
+                names, seen, whole_ = [], 0, True
+                stack[-1] = fd, skip, names
+                try:
+                    with os.scandir(fd) as found:
+                        for e in found:
+                            seen += 1
+                            if not seen % 256:
+                                pause()
+                            if skip and "" in skip.get(e.name, ()):
+                                continue
+                            try:
+                                x = e.stat(follow_symlinks=False)
+                            except FileNotFoundError:    # it went away meanwhile
+                                continue
+                            except OSError:
+                                whole_ = False
+                                continue
+                            if x.st_dev != st.st_dev:
+                                continue
+                            if stat.S_ISDIR(x.st_mode):
+                                names.append(e.name)
+                            else:
+                                if x.st_nlink > 1:
+                                    if (x.st_dev, x.st_ino) in links:
+                                        continue
+                                    links.add((x.st_dev, x.st_ino))
+                                files += 1
+                            size += x.st_blocks * 512
+                except OSError:
+                    whole_ = False
+                unread += not whole_
+            elif names:
+                name = names.pop()
+                try:
+                    stack.append((os.open(name, flags, dir_fd=fd), skip.get(name, {}), None))
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError:    # also when it is deeper than the files that a program can have open
+                    unread += 1
+            else:
+                stack.pop()
+                os.close(fd)
+    finally:
+        for fd, _, _ in stack:
+            os.close(fd)
+    return Took(min(size, MOST_SPACE), files, unread)
+
+
+def measure_space(places: Places) -> dict:
+    """Measure what each project takes in the disk, and write it in the ledger: nothing is locked until then. What it says
+    of it, or why the machine is reserved: then it does nothing."""
+    why = reservation(places)
+    if why:
+        return {"reserved": why}
+    start, now = time.monotonic(), time.time()
+    looked = start
+
+    def pause():
+        nonlocal looked
+        at = time.monotonic()
+        if at - looked >= 1:
+            looked, why = at, reservation(places)
+            if why:
+                raise Cut(why)
+        if at - start >= WALK:
+            raise Cut
+
+    ledger = Ledger(places)
+    try:
+        names, owners = [name for name, in ledger.db.execute("SELECT name FROM projects")], ledger.origins(keep=False)
+    finally:
+        ledger.close()
+    turn = lock(places, 0, "space.lock")
+    if turn is None:
+        raise Problem("another `claude-meter space --measure` is at it")
+    with turn:
+        left, found = collections.Counter(), {}    # found: path -> its name in the ledger
+        for name in names:
+            if name.startswith("/"):
+                path = path_of(name)
+                why = left_out(places, path)
+                if why:
+                    left[why] += 1
+                else:
+                    found[path] = name
+        boxes, points = box_projects(places.boxes), mounts(places)
+        skip, links = nested([*found, places.boxes, *(point for point, _ in points)]), set()
+        own: dict[str, Took | None] = {}
+        held: dict[str, Took] = {}
+        try:
+            for path in sorted(found):    # the order says whose is a file with several names
+                own[path] = walk(path, skip, links, pause)
+            for box in boxes or ():
+                held[box] = walk(f"{places.boxes}/{box}", skip, links, pause) or Took()
+        except Cut as e:
+            if e.args:
+                return {"reserved": e.args[0]}
+        rows: dict[str, tuple[Took, Took | None]] = {found[path]: (took, None if boxes is None else Took()) for path, took in own.items() if took}
+        unsure = set()                             # the names of the boxes that were not reached
+        for box in boxes or ():
+            name, took = owners.get(box.lower()), held.get(box)
+            if name not in rows:
+                name = box.partition("/")[2]
+            was = rows.get(name, (Took(), Took()))
+            both = None if took is None or was[1] is None else Took(*map(sum, zip(was[1], took)))
+            if name.startswith("/") or both:
+                rows[name] = was[0], both
+            if took is None:
+                unsure.add(box.partition("/")[2])
+        disks = {}
+        for path in (*found, places.real_home, os.path.realpath(places.folder)):
+            with contextlib.suppress(OSError):
+                disk, mount = os.statvfs(path), mount_of(points, path)
+                figures = [min(blocks * disk.f_frsize, MOST_SPACE) for blocks in (disk.f_blocks, disk.f_blocks - disk.f_bfree, disk.f_bavail)]
+                disks.setdefault(storable(mount), figures)
+        missed = len(found) - len(own) + len(boxes or ()) - len(held)
+        seconds = time.monotonic() - start
+
+        def is_gone(name):
+            if name.startswith("/"):
+                return left_out(places, path_of(name)) in ("missing", "no_folder")
+            return boxes is not None and name not in unsure    # or its project is known now, and has them
+
+        gone = {name for name in names if name not in rows and is_gone(name)}
+        at, day = round(now * 1000), int(date.fromtimestamp(now).strftime("%Y%m%d"))
+        with lock(places, None):    # an ingest can be at it, and it knows the projects by heart
+            ledger = Ledger(places, create=True)
+            try:
+                with ledger.transaction():
+                    db, columns = ledger.db, "project, day, at, own, files, unread, boxes, box_files, box_unread, gone"
+                    for name, (mine, theirs) in rows.items():    # one without its boxes takes the place of none
+                        db.execute(f"{'REPLACE' if theirs else 'INSERT OR IGNORE'} INTO space ({columns}) VALUES ({marks(10)})",
+                                   (ledger.project(name), day, at, *mine, *(theirs or (None,) * 3), 0))
+                    for n, name, already, _ in db.execute("SELECT p.n, p.name, s.gone, max(s.day) FROM space s JOIN projects p ON p.n = s.project GROUP BY p.n").fetchall():
+                        if name in gone and not already:
+                            db.execute(f"REPLACE INTO space ({columns}) VALUES ({marks(10)})", (n, day, at, *[0] * 6, 1))
+                    db.execute(f"REPLACE INTO measures (day, at, ms, missed, {', '.join(LEFT_OUT)}) VALUES ({marks(4 + len(LEFT_OUT))})",
+                               (day, at, round(seconds * 1000), missed, *(left[why] for why in LEFT_OUT)))
+                    db.execute("DELETE FROM disks WHERE day = ?", (day,))
+                    db.executemany("INSERT INTO disks (day, mount, size, used, free) VALUES (?, ?, ?, ?, ?)", [(day, mount, *figures) for mount, figures in disks.items()])
+            finally:
+                ledger.close()
+    return {"reserved": None, "projects": sum(took is not None for took in own.values()), "boxes": len(held), "missed": missed, "left_out": sum(left.values()), "seconds": seconds,
+            "own": sum(mine.size for mine, _ in rows.values()), "held": sum(took.size for took in held.values())}
+
+
+def render_measure(data: dict) -> str:
+    if data["reserved"]:
+        return f"The machine is {plain(data['reserved'])}: the space was not measured."
+    missed = f" The {WALK // 60} minutes were over before {data['missed']:,} more: they keep what they had." if data["missed"] else ""
+    return (f"{data['projects']:,} projects ({size(data['own'])}) and {data['boxes']:,} folders of boxes ({size(data['held'])}) measured in {data['seconds']:.1f} s; "
+            f"{data['left_out']:,} projects left out.{missed} `claude-meter space` says the rest.")
+
+
+# ---------------------------------------------------------------- space: the answer
+
+STALE = 2 * DAY               # seconds: the timer measures every day
+NO_MEASURE = "the space was never measured: `claude-meter space --measure` does it, in less than a minute"
+SPACE_UNIT = "cp ~/.claude/plugins/marketplaces/airvzxf/plugins/meter/systemd/claude-meter.service ~/.config/systemd/user/ && systemctl --user daemon-reload"
+
+
+class Taken(NamedTuple):
+    """A row of `space`."""
+    day: int
+    at: int
+    own: int
+    files: int
+    unread: int
+    boxes: int | None
+    box_files: int | None
+    box_unread: int | None
+    gone: int
+
+    @property
+    def total(self) -> int | None:
+        return plus(self.own, self.boxes)
+
+
+def last_measure(db: sqlite3.Connection, now: float) -> tuple | None:
+    """The newest one: its day, its moment, how long it took, what it missed, and what it left out."""
+    return db.execute(f"SELECT day, at, ms, missed, {', '.join(LEFT_OUT)} FROM measures WHERE at <= ? ORDER BY at DESC LIMIT 1", (round(now * 1000),)).fetchone()
+
+
+def space(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
+    """The answer to a question about the space, as --json prints it."""
+    db, last, since = ledger.db, last_measure(ledger.db, now), moment(a.since or "7d", now)
+    if last is None:
+        raise Problem(NO_MEASURE)
+    day, at, ms, missed, *left = last
+    then = since is not None and db.execute("SELECT day, at FROM measures WHERE at <= ? ORDER BY at DESC LIMIT 1", (min(at, round(since * 1000)),)).fetchone()
+    then_day, then_at = then or db.execute("SELECT day, at FROM measures ORDER BY at LIMIT 1").fetchone()
+
+    def newest(where: str, *values) -> dict[int, Taken]:
+        """The newest row of each project, of some: SQLite gives the other columns of the row that has the max()."""
+        return {n: Taken(*row) for n, *row in db.execute(f"SELECT project, max(day), at, own, files, unread, boxes, box_files, box_unread, gone FROM space "
+                                                         f"WHERE {where} GROUP BY project", values)}
+
+    names, current = dict(db.execute("SELECT n, name FROM projects")), newest("at <= ?", at)
+    had, whole_then = newest("day <= ?", then_day), newest("day <= ? AND boxes IS NOT NULL", then_day)
+    alive = newest("at <= ? AND NOT gone", at)
+    rows, changes = [], {}    # changes: project -> what its change adds to that of the total
+    for n, x in current.items():
+        was, base = had.get(n), whole_then.get(n)
+        if x.gone:
+            seen = was if was and not was.gone else alive.get(n)
+            if seen is None or seen is not was and seen.day <= then_day:
+                continue    # it was gone before
+            change = -(seen.own + (seen.boxes or 0))
+            changes[names[n]] = change if seen is was else 0    # one that came and went leaves the total as it was
+        else:
+            change = None if base is None or x.total is None else x.total - base.total
+            changes[names[n]] = change or 0
+        rows.append({"project": names[n], "own_bytes": x.own, "files": x.files, "boxes_bytes": x.boxes, "box_files": x.box_files, "total_bytes": x.total, "change_bytes": change,
+                     "new": was is None, "gone": bool(x.gone), "unreadable_folders": x.unread, "unreadable_box_folders": x.box_unread, "measured": stamp(x.at)})
+    there = [row for row in rows if not row["gone"] and row["project"].startswith("/")]
+    filters = {"project": None}
+    if a.project is not None:
+        filters["project"] = find_project(ledger, {i: row["project"] for i, row in enumerate(rows)}, a.project)
+        rows = [row for row in rows if row["project"] == filters["project"]]
+    sort = a.sort or "size"
+
+    def weight(row):
+        if sort == "size" or row["new"] and not row["gone"]:
+            return row["own_bytes"] + (row["boxes_bytes"] or 0)
+        return -math.inf if row["change_bytes"] is None else row["change_bytes"]
+
+    rows.sort(key=lambda row: (-weight(row), row["project"]))
+    shown = rows[:a.top] if a.top else rows
+    for row in shown:
+        inside = [x for x in there if x is not row and within(x["project"], row["project"])] if row["project"].startswith("/") and not row["gone"] else []
+        row.update(projects_inside=len(inside), inside_own_bytes=sum(x["own_bytes"] for x in inside), inside_boxes_bytes=sum(x["boxes_bytes"] or 0 for x in inside))
+    before = {mount: used for mount, used, _ in db.execute("SELECT mount, used, max(day) FROM disks WHERE day <= ? GROUP BY mount", (then_day,))}
+    return {
+        "schema": 1, "version": VERSION, "measured": stamp(at), "measure_seconds": round(ms / 1000, 3), "stale": now - at / 1000 > STALE,
+        "since": stamp(None if since is None else since * 1000), "compared_with": stamp(then_at), "starts_before_data": since is not None and not then,
+        "filters": filters, "sort": sort, "rows": shown, "more": len(rows) - len(shown),
+        "total": {"projects": sum(not row["gone"] for row in rows), "own_bytes": sum(row["own_bytes"] for row in rows), "boxes_bytes": sum(row["boxes_bytes"] or 0 for row in rows),
+                  "change_bytes": sum(changes[row["project"]] for row in rows), "new_bytes": sum(row["own_bytes"] + (row["boxes_bytes"] or 0) for row in rows if row["new"]),
+                  "own_at_least": any(row["unreadable_folders"] for row in rows),
+                  "boxes_at_least": any(row["unreadable_box_folders"] or row["boxes_bytes"] is None for row in rows)},
+        "disks": [{"mount": mount, "size_bytes": size_, "used_bytes": used, "free_bytes": free, "change_bytes": used - before[mount] if mount in before else None}
+                  for mount, size_, used, free in db.execute("SELECT mount, size, used, free FROM disks WHERE day = ? ORDER BY mount", (day,))],
+        "not_reached": missed, "left_out": dict(zip(LEFT_OUT, left))}
+
+
 # ---------------------------------------------------------------- text
 
 class C:
@@ -3456,6 +3833,64 @@ def render_resources(data: dict, places: Places, width: int, now: float) -> str:
     return "\n".join([*out, "", *notes(resource_notes(data, now), width)])
 
 
+def grown(change: int | None) -> str:
+    return "-" if change is None else ("+" if change > 0 else "-" if change < 0 else "") + size(abs(change))
+
+
+def render_space(data: dict, places: Places, width: int, now: float) -> str:
+    rows, total, wanted = data["rows"], data["total"], data["filters"]["project"]
+    title = " · ".join([f"measured {clock(data['measured'])} ({ago(now - data['measured']['epoch'])})", f"change since {clock(data['compared_with'])}",
+                        *([f"project {tilde(places, wanted)}"] if wanted else [])])
+    out = [C.w("1", clip(title, width)), ""]
+
+    def cells(row):
+        at_least = ["≥ " if row[key] else "" for key in ("unreadable_folders", "unreadable_box_folders")]
+        name, change = tilde(places, row["project"]), grown(row["change_bytes"])
+        if row["gone"]:
+            return [name, "gone", "", change]
+        return [name, at_least[0] + size(row["own_bytes"]), at_least[1] + size(row["boxes_bytes"]), "new" if row["new"] else change]
+
+    if rows:
+        sums = [("≥ " if total[f"{name}_at_least"] else "") + size(total[f"{name}_bytes"]) for name in ("own", "boxes")]
+        head, *lines_, last = table(["project", "size", "boxes", "change"], [*map(cells, rows), ["total", *sums, grown(total["change_bytes"])]], 1, width, ("boxes",))
+        out.append(C.w("90", head))
+        for row, line in zip(rows, lines_):
+            out.append(line)
+            if row["measured"] != data["measured"]:
+                out.append(C.w("90", clip(f"  {'gone since' if row['gone'] else 'measured'} {clock(row['measured'])}", width)))
+        if data["more"]:
+            out.append(C.w("90", f"… and {data['more']} more"))
+        out.append(C.w("1", last))
+    else:
+        out.append(f"There is no measure of {tilde(places, wanted)}: it is no project of the ledger, or it was left out." if wanted else "No project was measured.")
+    lines_ = []
+    if data["stale"]:
+        lines_.append((f"The last measure is of {ago(now - data['measured']['epoch'])}: `claude-meter space --measure` makes another one, and `claude-meter status` says whether the timer is on.", True))
+    only = data["compared_with"] == data["measured"]
+    if only:
+        lines_.append((f"There is no older measure to compare with: the change is since this one, {clock(data['compared_with'])}.", True))
+    elif data["starts_before_data"]:
+        lines_.append((f"There is no measure as old as what was asked: the change is since the first one, {clock(data['compared_with'])}.", True))
+    if data["not_reached"]:
+        lines_.append((f"The last measure had no time for {data['not_reached']:,} projects or folders of boxes: they are not here, or are of an older one.", True))
+    if total["own_at_least"] or total["boxes_at_least"]:
+        lines_.append(("≥: a part of it could not be read or measured, so it is that or more.", True))
+    if any(row["new"] and not row["gone"] for row in rows):
+        lines_.append((f"New: without a measure then. The {size(total['new_bytes'])} of all the new ones are not in the change of the total.", False))
+    holders = [row for row in rows if row["projects_inside"]]
+    if holders:
+        text = "The projects inside another one have their own row, and are not in its size"
+        if wanted:
+            more = holders[0]
+            boxes = f", and {size(more['inside_boxes_bytes'])} of boxes" if more["inside_boxes_bytes"] else ""
+            text = f"It has {more['projects_inside']:,} project{'' if more['projects_inside'] == 1 else 's'} inside, with their own row and not in its size: {size(more['inside_own_bytes'])} together{boxes}"
+        lines_.append((f"{text}.", False))
+    for x in data["disks"]:
+        change = "" if only or x["change_bytes"] is None else f", {grown(x['change_bytes'])} since then" if x["change_bytes"] else ", the same as then"
+        lines_.append((f"Disk {tilde(places, x['mount'])}: {size(x['used_bytes'])} used of {size(x['size_bytes'])}, {size(x['free_bytes'])} free{change}.", False))
+    return "\n".join([*out, "", *notes(lines_, width)])
+
+
 # ---------------------------------------------------------------- status
 
 def timer_state() -> str | None:
@@ -3488,7 +3923,8 @@ def status(ledger: Ledger, now: float) -> dict:
             "accounts": sorted(accounts.values(), key=lambda row: -row["responses"]), "last_read": stamp(read_at),
             "timer": timer_state(), "cleanup_days": keeps, "late": late, "sampler_running": sampler_runs(places),
             "first_sample": stamp(first_sample(db, machine)), "last_sample": stamp(last_sample(db, now)),
-            "sample_rows": {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in ("raw", "minutes", "hours")}}
+            "sample_rows": {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in ("raw", "minutes", "hours")},
+            "last_measure": stamp((last_measure(db, now) or (None, None))[1])}
 
 
 def render_status(data: dict, places: Places, now: float) -> str:
@@ -3511,6 +3947,10 @@ def render_status(data: dict, places: Places, now: float) -> str:
         kept = data["sample_rows"]
         rows.append(("Samples", f"since {when(data['first_sample'])}: {kept['raw']:,} rows of samples ({RAW_DAYS} days), {kept['minutes']:,} of minutes "
                                 f"({MINUTE_DAYS} days) and {kept['hours']:,} of hours"))
+    measured = data["last_measure"]
+    rows.append(("Space", f"measured {when(measured)} ({ago(now - measured['epoch'])})" if measured else "never measured: `claude-meter space --measure` does it now"))
+    if not measured:
+        rows.append(("", f"for the timer to do it every day, copy its unit again: {SPACE_UNIT}"))
     out = [f"{name:<9}  {text}" for name, text in rows]
     if data["late"]:
         out.append(C.w("33", "The last read is older than half of that: run `claude-meter ingest`, or turn the timer on "
@@ -4644,6 +5084,21 @@ def reason_of(value: str) -> str:
     return value
 
 
+SPACE_HELP = """What each project takes in the disk, by the last measure, which the timer makes every
+day. A project is a folder where Claude Code worked, as in the report.
+
+  size      its folder. A project inside another one has its own row and is not in the
+            size of that one, so all of them can be added up
+  boxes     its folder in ~/.local/state/agent-box, of the agent-box plugin
+  change    of both together, since the measure that --since says; `new` when there was
+            no measure of it then, and `gone` when its folder is not there any more
+
+It is what the files take (as `du -x`), and one with several names counts once.
+Projects in a temporary folder and your home itself are left out. The measure only
+looks at sizes: it opens no file, and it waits for another day while the machine is
+reserved (claude-meter reserve)."""
+
+
 RUN = """Run a command with the lowest priority: it gets the CPU that nobody else wants, so
 a build or a long test run does not slow down the desktop, a game or the turn of
 another session. With the machine idle it takes about the same time.
@@ -4727,7 +5182,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="claude-meter", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
-    commands = ap.add_subparsers(dest="command", metavar="report | resources | ingest | sample | status | run | bench | reserve")
+    commands = ap.add_subparsers(dest="command", metavar="report | resources | space | ingest | sample | status | run | bench | reserve")
     r = commands.add_parser("report", help="what was used in a range (the default)", allow_abbrev=False)
     r.add_argument("--by", type=key_list, default=["project"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(KEYS)}")
     r.add_argument("--since", default="7d", metavar="T", help="from when (7d): see claude-meter --help")
@@ -4759,6 +5214,15 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     u.add_argument("--cores", type=filled, metavar="LOW,HIGH", help="relaxed is under LOW cores and intense over HIGH (1,4, or CLAUDE_METER_CORES)")
     u.add_argument("--disk", type=filled, metavar="MB", help="hard on the disk is over so many MB per second (50, or CLAUDE_METER_DISK)")
     u.add_argument("--json", action="store_true", help="print JSON instead of text")
+    p = commands.add_parser("space", help="what each project takes in the disk, and how much it grew", allow_abbrev=False, description=SPACE_HELP,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--project", type=filled, metavar="PATH|NAME", help="only the project of this folder, or whose last folder has this name")
+    p.add_argument("--since", metavar="T", help="the change since the last measure that is this old (7d): see claude-meter --help")
+    p.add_argument("--sort", choices=("size", "change"), help="the greatest first, by what it takes (size) or by what it grew")
+    p.add_argument("--top", type=natural, metavar="N", help="how many rows (20); 0 for all")
+    p.add_argument("--json", action="store_true", help="print JSON instead of text")
+    p.add_argument("--measure", action="store_true", help="measure now: the timer does it every day")
+    p.add_argument("--quiet", action="store_true", help="with --measure, print nothing but errors")
     m = commands.add_parser("sample", help="record the CPU, memory, disk and network of every open session, until it is stopped", allow_abbrev=False)
     m.add_argument("--every", type=seconds_of(1, 60), default=EVERY, metavar="SECONDS", help=f"how often, from 1 to 60 ({EVERY})")
     m.add_argument("--for", type=seconds_of(1, 10 ** 8), dest="seconds", metavar="SECONDS", help="end after this time, and say what it cost")
@@ -4796,6 +5260,12 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     if not argv or argv[0] not in (*commands.choices, "-h", "--help", "-V", "--version"):
         argv = ["report", *argv]
     a = ap.parse_args(argv)
+    if a.command == "space":
+        if a.measure and (a.json or any(x is not None for x in (a.project, a.since, a.sort, a.top))):
+            p.error("--measure goes alone, or with --quiet: without it, `claude-meter space` says what it measured")
+        if a.quiet and not a.measure:
+            p.error("--quiet is for --measure")
+        a.top = 20 if a.top is None else a.top
     if a.command == "reserve":
         more = [name for name, given in (("--why", a.why), ("--disk", a.disk), ("--only", a.only), ("--dry-run", a.dry_run)) if given]
         if a.end and (more or a.seconds):
@@ -4818,6 +5288,9 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
         lost = f", {done['unreadable']} could not be read" if done["unreadable"] else ""
         return (f"{done['read']:,} transcripts read, {done['unchanged']:,} unchanged{lost}; {done['new']:,} new responses, "
                 f"{done['updated']:,} updated; {done['lines_lost']:,} lines lost, {done['fields_ignored']:,} fields ignored; {done['seconds']} s")
+    if a.command == "space" and a.measure:
+        done = measure_space(places)
+        return None if a.quiet else render_measure(done)
     refreshed = False
     if a.command == "report" and not a.no_refresh:
         if sys.stderr.isatty() and not os.path.exists(places.ledger):
@@ -4825,9 +5298,9 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
         refreshed = ingest(places, LOCK_WAIT) is not None
     now = time.time()
     st = look(places.ledger)
-    ledger = Ledger(places, blank=a.command == "resources" and not (st and st.st_size))
+    ledger = Ledger(places, blank=a.command in ("resources", "space") and not (st and st.st_size))
     try:
-        data = status(ledger, now) if a.command == "status" else resources(ledger, a, now) if a.command == "resources" else report(ledger, a, now)
+        data = status(ledger, now) if a.command == "status" else {"resources": resources, "space": space, "report": report}[a.command](ledger, a, now)
     finally:
         ledger.close()
     if a.command == "report":
@@ -4839,7 +5312,7 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
         return dumps(data)
     if a.command == "status":
         return render_status(data, places, now)
-    return (render_resources if a.command == "resources" else render)(data, places, max(20, shutil.get_terminal_size((120, 40)).columns), now)
+    return {"resources": render_resources, "space": render_space, "report": render}[a.command](data, places, max(20, shutil.get_terminal_size((120, 40)).columns), now)
 
 
 def dumps(data: dict) -> str:

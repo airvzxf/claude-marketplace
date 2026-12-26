@@ -2208,7 +2208,7 @@ class Contract(MadeUp):
         self.assertEqual(set(data["coverage"]["unknown_figures"]), {"disk", "cpu_wait", "ram", "swap", "network"})
         self.assertIsNone(data["coverage"]["counted_inside"])
         self.assertEqual(self.ask("--session", sid(1))["coverage"]["counted_inside"], [])
-        text = (ROOT / "README.md").read_text().partition("**`claude-meter resources --json`**")[2].partition("\n**`claude-meter status --json`**")[0]
+        text = (ROOT / "README.md").read_text().partition("**`claude-meter resources --json`**")[2].partition("\n**`claude-meter space --json`**")[0]
         whole, rows, coverage_text = re.split(r"(?m)^\*\*(?=A row|`coverage)", text)
         self.assertEqual([set(re.findall(r"(?m)^\| `(\w+)` \|", part)) for part in (whole, rows, coverage_text)], [answer_, row, coverage])
 

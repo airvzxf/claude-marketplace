@@ -235,7 +235,7 @@ ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/agent-box/bin/agent-box ~/.
 
 ## meter
 
-Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates. On Linux it can also record [the CPU, memory and disk](#cpu-memory-and-disk) of each session: which ones work the machine hard, and when. And it helps several sessions to share one laptop: [`claude-meter run`](#heavy-work-that-yields) makes a build yield to everything else, and [`claude-meter bench`](#benchmarks-with-neighbours) says how much of a benchmark is noise of the neighbours.
+Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates. On Linux it can also record [the CPU, memory and disk](#cpu-memory-and-disk) of each session: which ones work the machine hard, and when. And it helps several sessions to share one laptop: [`claude-meter run`](#heavy-work-that-yields) makes a build yield to everything else, [`claude-meter bench`](#benchmarks-with-neighbours) says how much of a benchmark is noise of the neighbours, and [`claude-meter reserve`](#reserving-the-machine) makes the other sessions yield while you record a game.
 
 ```
 $ claude-meter --by project,account
@@ -265,6 +265,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 - **`claude-meter resources`** answers about [CPU, memory and disk](#cpu-memory-and-disk), once its sampler is on.
 - **`claude-meter status`** says since when there is data, how big the ledger is, when it was last read and whether the timer and the sampler are on; **`claude-meter ingest`** only reads what changed. A report does that first by itself.
 - **`claude-meter run -- make -j8`** runs [heavy work that yields](#heavy-work-that-yields), and **`claude-meter bench --a './old' --b './new'`** [compares two programs](#benchmarks-with-neighbours).
+- **`claude-meter reserve --for 2h`** [reserves the machine](#reserving-the-machine): until then, the other sessions yield.
 
 ### What each figure is
 
@@ -324,7 +325,7 @@ The last 2 days by session, if you ask nothing else. `--live` leaves only the se
 
 **What is kept.** The intervals of 10 seconds for 7 days, the minutes for 90 days, and the sums, averages and maximums of each hour for good. Of the hours without minutes, one counts whole when it starts in the range. Of what is older than the minutes there is no `p50`, `p95`, class, nor active, intense or hard on the disk time: these come only from the part of the range that has them, and the answer says it.
 
-**What it costs.** With 6 sessions open, about 2 milliseconds of CPU every 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs) and a write of some 80 kB once a minute; the ledger grows up to 80 MB in 90 days with 5 of them open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit. To see it before you turn it on: `claude-meter sample --for 60`.
+**What it costs.** With 6 sessions open, about 2 milliseconds of CPU every 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs) and a write of some 80 kB once a minute; the ledger grows up to 80 MB in 90 days with 5 of them open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit (only [`reserve`](#reserving-the-machine) does, when you ask for it). To see it before you turn it on: `claude-meter sample --for 60`.
 
 **The only thing that it does apart from reading** is to stop (`systemctl --user stop`) the slices that `claude-meter run` left for sessions of the past, `claudeheavy-<the id of the session>.slice`, that name exactly, when nothing runs in them and their counters did not move for an hour. Without it they would pile up until the next reboot. It touches no process, cgroup or unit that `meter` did not make.
 
@@ -375,7 +376,7 @@ The package, after each clean one: 58 to 71 °C.
 ```
 
 - **In pairs.** With `--a` and `--b`, one of each goes right after the other, in a random order: a machine that gets hot or busy little by little does it to both. The answer is the median of the differences of the pairs, with an interval of 95% or more: the exact one of the median, by the order of the differences, as in the sign test. When that holds zero it says `no difference that this can tell`, and how big one would have to be. With fewer than 6 clean pairs it says neither.
-- **Outside** is the cores that the machine used without those of the line. A repetition with more than `--max-outside` (2) on average is *dirty*: it is told, not used, and done again up to `--retries` times (3), with the other one of its pair. Before each one it waits for two quiet looks of 1.5 seconds in a row, and up to `--wait` (10m) in all.
+- **Outside** is the cores that the machine used without those of the line. A repetition with more than `--max-outside` (2) on average is *dirty*: it is told, not used, and done again up to `--retries` times (3), with the other one of its pair. Before each one it waits for two quiet looks of 1.5 seconds in a row, and up to `--wait` (10m) in all. While the machine is [reserved](#reserving-the-machine) it is not quiet, and a repetition of that time is dirty.
 - **What it does not see**: the bandwidth of the memory, the cache and the disk that a neighbour takes. A repetition can be clean and slow because of them. What a line leaves running counts as outside, and is stopped at its end, but not what leaves its session (`setsid`, a daemon). `/proc` counts hundredths of a second, so a line should take some tenths at least.
 - **The options**: `--reps` (10 clean ones of each), `--warmup` (1, thrown away), `--setup` (a line before every repetition, not measured) and `--json`.
 - **The exit status** is 1 when a line fails (it shows the end of its output), 3 when there were not enough clean ones, which the first line says too, and 130 after a Ctrl-C, which stops what it launched, again without what left its session, and shows what there is.
@@ -388,6 +389,31 @@ It needs Linux, and neither systemd nor the ledger, so it works in a box too. It
 |---|---|---|---|
 | A test with Node, Rust and SQLite | 6.2 and 6.5 s | 17.6 and 21.1 s | 13.0 s (1) |
 | 256 short processes | 1.3 s | 2.8 and 3.5 s | 1.6 and 1.7 s |
+
+### Reserving the machine
+
+A neighbour that compiles, or that writes a lot to the disk, can spoil the recording of a game. `claude-meter reserve` lowers the windows of the other sessions for a while, and then leaves each one as it was.
+
+```
+$ claude-meter reserve --for 2h --disk 40M
+Reserved until 18:30 (2h), "recording". It also ends if this terminal closes.
+Lowered, to the CPU that nobody else wants and 40.0 MB/s of each disk, to read and to write:
+  ~/projects/api 1a2b3c4d (pid 68731)
+  ~/projects/web 5e6f7a8b (pid 70302) + ~/projects/docs 9c0d1e2f (pid 71544), in one window
+Left alone:
+  ~/projects/cli 3a4b5c6d (pid 81220): it yields already, inside `claude-meter run`
+What goes through `claude-meter run` has the same cap, all of it together.
+The sessions that open later yield too.
+To end it: claude-meter reserve --end
+```
+
+- **Only for you to ask for.** You open it in a terminal, or tell Claude that you are going to record. The other sessions see a line about it with each message: until when, that heavy work can wait, and that ending it is not up to them. It is an agreement between sessions that cooperate, not a lock.
+- **What it changes**, and nothing else of `meter` does: the CPU weight (`idle`) of the unit of systemd of each window with a session and, with `--disk`, a cap on what it reads and on what it writes of each disk; and that same cap on `claudeheavy.slice`, where the work of `claude-meter run` is. An idle weight only counts against what is beside it, so the unit is the one right inside `app.slice`: a whole window of Konsole with its tabs, and **all** the windows of GNOME Terminal, which are in one slice. Never the window that opens it: from GNOME Terminal, none of the others of that terminal yields, and the answer says so.
+- **How it ends**: when its time is over (from 1 minute to 12 hours, and the time that the laptop sleeps counts), with `--end`, or when what opened it closes, that terminal or that session of Claude. A service of systemd holds it, and whatever ends that service, a crash too, a small script gives back to each unit exactly what it had. If something could not be given back, `claude-meter reserve` says it, `--end` tries again, and no other reservation opens until it is done. To see it by yourself: `systemctl --user show -p CPUWeight -p IOReadBandwidthMax -p IOWriteBandwidthMax <unit>`, with a unit of `--json`, says `CPUWeight=[not set]` and nothing more for one that had nothing.
+- **What it does not do**: the GPU, the memory, the network, a browser or any other program that is no session. A session in a text login or through `ssh` has no `app.slice`, and is left alone. The cap does not hold for a file that something else had already changed and that was not on the disk yet: Linux counts that writing for the first one. And a lowered window answers slowly if you type in it while the CPU is full.
+- **The options**: `--why` (what for, which the others see: `recording`), `--only` (just the window of a session, by its id, its pid or the name of its project folder; it can be repeated), `--dry-run`, and `--json`. There is one reservation at a time, and none can be made longer: end it and open another. No notice comes when it ends, since it would be in the recording.
+
+It needs Linux with systemd and its manager of the user: without them it says so, and lowers nothing.
 
 ### Where it comes from and where it is kept
 
@@ -611,6 +637,72 @@ It also prints this with exit status 3 or 130, when there were not enough clean 
 | `peak_outside_cores` | number | the most of them in half a second |
 | `mhz` | number | the frequency of the fastest core right after it; null when it cannot be read |
 | `celsius` | number | the temperature of the package right after it; null when it cannot be read |
+
+**`claude-meter reserve --json`**
+
+Also with `--for`, when it opens one, and with `--dry-run`.
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `schema` | number | `1` |
+| `version` | text | that of `claude-meter` |
+| `reserved` | true or false | whether the machine is reserved now; false with `--dry-run` |
+| `dry_run` | true or false | whether it only says what it would do |
+| `not_undone` | true or false | whether something that an earlier reservation changed is not given back yet |
+| `why` | text | what for; null when nothing is reserved, and so are the ones that follow until `run_why_not`, but for the lists, which are empty |
+| `start` | time | when it opened |
+| `end` | time | when its time is over |
+| `left_seconds` | number | until then |
+| `holder_pid` | number | the process that it ends with |
+| `session` | text | the session that opened it; null from a terminal |
+| `project` | text | the project of that session; null from a terminal |
+| `disk_bytes_per_second` | number | the cap of `--disk`; null without one |
+| `disks` | list | the disks with that cap, as `8:0` |
+| `only` | list | what `--only` said |
+| `windows` | list | the windows that it lowers |
+| `run_capped` | true or false | whether the slice of `claude-meter run` has the cap; null without one, and with `--dry-run` |
+| `run_why_not` | text | why it has not; null when it has |
+| `left_alone` | list | the sessions that it does not lower |
+
+**`windows`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `unit` | text | the unit of systemd |
+| `sessions` | list | the ones that are in it now |
+| `lowered` | true or false | whether it has all that it was given; null while that is tried, and with `--dry-run` |
+| `why_not` | text | why it has not; null when it has |
+
+**`sessions`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `session` | text | its id |
+| `project` | text | its project; null when its record has no folder |
+| `pid` | number | its process |
+
+**`left_alone`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `session` | text | its id |
+| `project` | text | its project; null when its record has no folder |
+| `pid` | number | its process |
+| `why` | text | `same_window` or `same_terminal` as the one that opens it, `yields_already` (it is inside `claude-meter run`), `no_window` that can be lowered, or `not_named` in `--only` |
+
+**`claude-meter reserve --end --json`**
+
+It also prints this with exit status 1, when something is not as it was.
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `schema` | number | `1` |
+| `version` | text | that of `claude-meter` |
+| `ended` | true or false | whether there was something to end |
+| `undone` | true or false | whether each unit is as it was |
+| `why_not` | text | what went wrong; null when nothing did |
+| `units` | list | the names of the units that it had changed |
+| `not_as_before` | list | the ones that are not as they were: `unit` and `why` |
 
 ## Command-line tools
 

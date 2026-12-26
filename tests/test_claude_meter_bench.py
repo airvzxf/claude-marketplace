@@ -379,7 +379,7 @@ class Bench(Case):
 
     def test_the_fields_of_the_json_are_those_of_the_readme(self):
         data = self.bench("--a", "x", "--b", "y", "--reps", "6")
-        text = (ROOT / "README.md").read_text().partition("**`claude-meter bench --json`**")[2].partition("\n## ")[0]
+        text = (ROOT / "README.md").read_text().partition("**`claude-meter bench --json`**")[2].partition("**`claude-meter reserve --json`**")[0]
         parts = re.split(r"(?m)^\*\*(?=`lines|`difference|`repetitions)", text)
         self.assertEqual([set(re.findall(r"(?m)^\| `(\w+)` \|", part)) for part in parts],
                          [set(data), set(data["lines"][0]), set(data["difference"]), set(data["repetitions"][0])])

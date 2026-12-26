@@ -1,5 +1,5 @@
 [Unit]
-Description=Record the CPU, memory and disk that each Claude Code session uses
+Description=Record the CPU, memory, disk and network that each Claude Code session uses
 
 [Service]
 Type=simple

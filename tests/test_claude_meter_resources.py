@@ -1,17 +1,22 @@
-"""Unit tests for the CPU, memory and disk of plugins/meter/bin/claude-meter (stdlib only): `sample`, `resources` and schema 2.
+"""Unit tests for the CPU, memory and disk of plugins/meter/bin/claude-meter (stdlib only): `sample`, `resources` and the schemas of the ledger.
 
-The /proc, /sys and session records are made up in a temporary folder, and so is the clock, so nothing real is read or waited for.
+The /proc, /sys and session records are made up in a temporary folder, and so are the clock and the netlink of the kernel, so nothing real is
+read or waited for. The network has its own file.
 Run from the repository root:  python3 -m unittest discover -s tests -v
 """
 import base64
+import collections
 import contextlib
+import errno
 import fcntl
 import itertools
 import json
 import os
 import re
 import signal
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -58,6 +63,32 @@ hoEFrg%XVz9xx0JoBz1$xA#EAt=m@B-?M=2h8At8%;r6A<OTSv;)IF5?=nH_~HAeNZr|->;DqHPv~3pK
 17y}g0wt12OvhIxa^**7_|TY!`uIVLw*4O000000L-JP6coH)3P|3dbMar4CI4RlUi<$KguY4t!g~M!0000005E430{mYD{r?F_7XtF2`5)!OL+yW&zDnqyc?SRh000000N(c=qr%8-
 1DxCcIqiLZkAO$0Fmi7I(Z36T)BYFeuLyqu00000006+8NCmDhFDE;xY&u&^=lDYcGwx&l{Ad1U#`@X+0sLKC&j
 """
+# The same after the program of 0.4.0 (schema 2) opened it and wrote two minutes of a session and of the machine 100 days before T0, which it
+# deleted then and kept as an hour, and two more an hour before T0.
+SCHEMA_2 = """
+c-rmVeQez19S88o_Fe9r<n9Sg+v^J<uBI)?NOEt<C6PMOj)pZNYoSX9h;@f^=SxiP&WG(I?WAd>EpOU1p}lAuV$#H3{wXk|{jt9$g&~y<fmA3+`(x9xe>T|0#Iyq1K(NR5-Q|2QZaNrhs_#d4w(qeYKaU@ulRo}Eb-r-xtZFJ!PSXpr
+DJ4k{;dydEk_aI__U<DawpY@sIQHg=Hy;`O;rIR4#`In5^Im5L000000000VpWU?6?wh|s*b4vv000000ImkxgnoZsHq5lH$XV|3r~mlYT!<z6X_C-C(C^XH^dwsZ000000000&4*7j#H8d8NbE&C?Y$7w2otVlh$yhF%h)>2+v9XLi
+IW?9_CgsUgJf6%><dj%yGBuf0CX|KAL~d+6H@T1s`UDb*E^0+(n;?+uGkLk3RYtT@*%%ogNgd*?GUTb0JT{rlPK=Ew$1{`4)R>Z0VzKd*tYqV<so3~fZX%JKN{uP0#6&KsB;)dUE|VFbNG7sl%0z4*Cy<$_StvydimB)$T0YB`q9t9s
+TgjM4R4%EVcK?5j(6{L;^qcfBTLb_A000000H#;Co@?l@3)8;U5cgsG>%6^}4|`|9zfYJEy?gzl5aH~54?ZjY&(l%DqW_~fvj6}900000mPNjktd4~E4j~w9?qQEQHw89&+9RcC%#j$erXyq4WYU_%>WtoPXvIALk6jmksT_Uaou83&
+g+=avEGT~If&|Gf=>7*@B<J#-cK?5#(6ej;000000001+H}6{=;Xd;F19NPz;zxZmAY?!P?`6VX0000000026WejsZGQUHv@VEmYuW0(R^Zftc5%vNA000000DvuKK$sUda}U7z|Nj@P=l@?os{sH200000Y#Bkm`j-VZ`TT#LzG6TB
+A58}U000000I+pj#`FJqtN%}W&}IMt0000009P|-{QtKIeV$DK00000007`)l43FWdE)0noEY59UkBhGd-8+hYd(IAv-61|Q4}}x{C}43ed8`?{Qu9{^Z(cc00000000241cSmnx0#y)y!HIQ&D;fW`v0#I`gb+~00000004lkV`qTl
+h~LlgyfZkUGDM&^Ac`zmbRz%G)EfUU&@`bh(C@Mt0000000017zA>SnL^wYeq?H7Y<AOmx$Z+hF$Q6vmbfVHt_v!v_o_j>#$N7HJC;COtTnn1H#69*Df9<-?Q#)INV})HRTiogQ>wK4;r_=8LuM_$XeS^&a00000003YM>K6KHcMEvy
+vH$iB2O%g#MEh=lGyeYtLjS@h000000001R#oI$U*H8m%_`fwifQ>8IMLE~N0KPhM!0P{V^gLlN000000002kBBH(<`}#&o(L^kfiY3`Y0^{~${;JRXi#N;@&fougnb3FH1ONa400000wuk{<AoH7f^uNFfB;<_$zd-1FYytoP00000
+0A%a^jX=--KQ9O&(HZ~0M%W7g00000006E~H+0PR2mSud^!KAHn!X&BODgy1S#GU|{T+bcXa}tRKj}d`0ssI200017&8+_auFx(*|3rUHe@xF%h2BI5XfXVG`1$bJ@HfJR@R4vd+!Oj|=;hEaLf;9MLthL{unYhI00000SBdL7{Twf_
+C#dtB6DZ{edS-7vAiNehAK)(TXRAftSGRhghdex2zq&s6;h1Oc!!gg?`y|iY`y{X2&;6&zD>qy1nfn6q%zc4)=05wTXYR9adgeZ}?wR|{x@Yd==RI>DKku14wdR>SwdR?dKJA&CKJAtJ+-pDb%FR}L=6>c8&)m;E;?8aL|2x8eCiErx
+I5p`Zx}ALh00000007vMMz(Q&r;p5VT#(_b_iZ-%%G@w}U);Yx%C;7KO<S`&4&<+Qald``zDQ|w{nMA+{@kPYk!Nq=zIx(7??VGUpV-)bWSi*c-P<?aL=w(aw;p9%3r$-)l@TWX?NsJcn>%&kpZcj&myOLs^e2P{_7M66-Ahk~`S6>e
+bm*n-=R%|16P@pOcXaL#?CBK!53>rFeXk1Vgq{4Sh|V$r003N-?$3t<k^X+}>jS2|kXLlYC}~AQF=`9+#$(e5=cc8(gP)z9mTJk;U{RVmGB^FX>0{C@$7Vi%@Yo&F&C_=bOKMh{o4$QcI&ze~=Vxc7`6Dy8&QA|ZER&&X8@Z|*3`?@v
+oY*NbnU!pH&9IbX|F2KUw#cq4_mmaGOzTR{E}HFdQ7M`mIoSvOWJy!&)9zLD`r5FKa;$)j4eat|)6~_4vdK0~H|(>1m9ebm^Q~8v^5sRfu9PL&SaO%4mCaJQMFU7`v32^2u9`}EywG-4e5p-y>WbW|{R~CcGfV80Hm}MlW}7wUl3H9=
+i;L~foXqm2Gpt0j^*JwSS*5PcjFO_%o$EzKt6Qh&_o^8sZK{giaDFlwtz3UrmW$d-b7|6{>6;GD&(2A)p*Zb`O!sp{EoPMy#yxqfz2vf~*`L$3Z+ALgTkKiAAry%0*ukBW?JLAkl%n+xyRHi>MH+1X70;=8rA0EUEjuRXOPf=5qwY}H
+cRww=Kf4dU?y9Sm>=ZOKB;7VMclhZ1oOJByZ8L{X`MUy<zCP~s@yZd{+Zxq*cf*l5sh59&dmoIu@(bFDhP_nJ(ZIm4RMNG(m5f>c6)??wi;I8b%(6^*Ipev>P_(-va${e+lV3gXbiBG0S`BpuB7668tM}Lqr|BxYn2pM;%hha^L}{?0
+?)4|z-o$;_!|u~q$z0vG@kA;?`#i4p+106RY*go>t3uV(w&$@Z7nGJ~awsZ#wNrJ+>3DUiv((|#D{0rOa#b4DdB9b#YHHhhmCJ3vVYMm`MFU<{td^0ESC@jT%f3J)65&pd+jX=q6T_bPUA425+E%S3n@eq~*7SvTzUPMel~&h%!Bh)M
+%b)q|$6|~0yk@lg6|q><^cLUwp&@@q<TH_W&0`;AI&RN8zQo(@vKq15#Z*q1hCLBn?P4djZ5L~8>#x#~;8hWOuj#lw^Ra)71g(FO9OLXCx2plWLIuT?tvBzgj+G(}E-NRUQeBm~SI(D}h6~4v|NCfy&=={WG{+VI00000004kVZf}nE
+SL6NMD{I2HA0(se$JgdI;{DvkR(V9;dJf+YNV`0V?P7B|wPHH7e>qt;Lixg(R$0VaDJ`>v*b#Mg{ECFN&}*TGLU(pQ(e++ew|ILXAGnSs0{{SAdD442BGG>CYxX_!jSyueN>xkftK1=<IdW+FcByGQ>FAOA=zT3<D4RpGyE`JE?B_BK
+1;}P?`Pw%7W&uj~ZrR>WtGn!o!h>=92L6&()(v~I$8`(ePLc+lpyB4m1W1Kek?2gR+;UKWTo+GX(KS<XM<7>ZwJyL|Qsm_pd&#QCa=LyU+p%15eMlGN6Lo>g6}ja8<XUf+T-4Imep?jB*3?(ay{4{U_lo*5>m&49sa<fMg_AB3Om#&i
+?Q>**QyRl6r{fVjK>EOx6Rc5-Wm7RKvt90xjgyEo{{K7Un>%T%g`I&&Z!dTHpfln}USY3@dz6p7VqMB@2P}M?=gHOj?#6Z<uWVLo*L1uiI|7m2ySY<N<d+5M)of+D({<ENnl#uLer|u%u2By4;aa(6va7yowq1RPx7*j$si<Aw71<hs
+lda5lxN2NU+^DiE5NZv&XgH7+wPkquvW}yny4Ux1L~hvKF2ZXcAq(+3^X*^WW}k{mu-Qp;roHab6n0wMcylfA+Zb+M^<CqPM7Y!W-6I#XS}tc)=iA)Bfhwue;DWAJ#*VqmVaKtg>5Yw8Y>IX_{a6h5*vEPQid~J2R#FwinO@_nf|Di<
+R)2%G9G!(>b1jC=xvr&Z^VM2ws73r=pzDObP5;Jb00000000261$7F3_T0ax_-ogBXYt7oj;{%#;1}8A`^H^P|Nr-dzC~YWGXMYp00000*kZbU9Q)G%l`emmPu#c@z?Lih|NjDfo33g
+"""
 
 
 class Clock:
@@ -88,13 +119,125 @@ class Clock:
         return self.script.get(len(self.waits), lambda: False)() is True
 
 
+def message(kind, turn, body=b"", flags=2):
+    """A message of netlink."""
+    return struct.pack("=IHHII", 16 + len(body), kind, flags, turn, 0) + body + b"\0" * (-len(body) % 4)
+
+
+def attribute(kind, value):
+    return struct.pack("=HH", 4 + len(value), kind) + value + b"\0" * (-len(value) % 4)
+
+
+def tcp_info(got, sent, length=280):
+    return (bytes(120) + struct.pack("=QQ", sent, got) + bytes(144))[:length]
+
+
+def diag(cookie, there, here="192.168.1.5", *attributes, state=1, timer=0):
+    """A `struct inet_diag_msg`. An address with a dot is of IPv4, also inside IPv6 when it starts with ::ffff:"""
+    family = socket.AF_INET6 if ":" in here + there else socket.AF_INET
+    source, other = (socket.inet_pton(family, x).ljust(16, b"\0") for x in (here, there))
+    return (struct.pack("=BBBB", family, state, timer, 0) + struct.pack("!HH", 40000, 443) + source + other + struct.pack("=IQ", 3, cookie) + bytes(12)
+            + struct.pack("=II", 1000, 7) + b"".join(attributes))
+
+
+class Kernel:
+    """The netlink of a made-up machine: its TCP connections, by their cookie, and the ends that nobody heard yet."""
+    INFO, CGROUP = 2, 21
+
+    def __init__(self, machine):
+        self.machine, self.connections, self.ends, self.skipped = machine, {}, [], set()
+        self.cookies, self.sockets, self.dumps = itertools.count(1), [], 0
+        self.fails = None       # the error of whatever is asked
+        self.answer = None      # the bytes of a dump instead of the made-up ones: a function of its turn, or a list
+
+    def connect(self, path, got=0, sent=0, there="93.184.216.34", here="192.168.1.5"):
+        """A connection of a cgroup. `path`: its path, or the number of its folder."""
+        cookie = next(self.cookies)
+        cgroup = path if isinstance(path, int) else Path(f"{self.machine.cgroups}{path}").stat().st_ino
+        self.connections[cookie] = {"cgroup": cgroup, "got": got, "sent": sent, "there": there, "here": here}
+        return cookie
+
+    def move(self, cookie, got=0, sent=0):
+        self.connections[cookie]["got"] += got
+        self.connections[cookie]["sent"] += sent
+
+    def end(self, cookie, got=0, sent=0, heard=True):
+        """A connection ends, after it moved some more."""
+        self.move(cookie, got, sent)
+        x = self.connections.pop(cookie)
+        if heard:
+            self.ends.append(message(20, 0, diag(cookie, x["there"], x["here"], attribute(10, b"\0"), attribute(self.INFO, tcp_info(x["got"], x["sent"])), state=7), flags=0))
+
+    def dump(self, turn):
+        bodies = [diag(cookie, x["there"], x["here"], attribute(8, b"\0"), attribute(self.CGROUP, struct.pack("=Q", x["cgroup"])), attribute(22, b"\0\0"),
+                       attribute(self.INFO, tcp_info(x["got"], x["sent"]))) for cookie, x in self.connections.items() if cookie not in self.skipped]
+        self.skipped = set()
+        parts = [b"".join(message(18, turn, body) for body in bodies[i:i + 3]) for i in range(0, len(bodies), 3)]
+        return [*parts, message(3, turn, bytes(4))]
+
+    def socket(self, family, kind, protocol):
+        if family != socket.AF_NETLINK or kind != socket.SOCK_RAW or protocol != 4:
+            raise AssertionError("a real socket")
+        if self.fails:
+            raise self.fails
+        self.sockets.append(Socket(self))
+        return self.sockets[-1]
+
+
+class Socket:
+    """One of netlink."""
+
+    def __init__(self, kernel):
+        self.kernel, self.answers, self.groups, self.options, self.timeout, self.closed = kernel, [], 0, [], None, False
+
+    def bind(self, address):
+        self.groups = address[1]
+        self.kernel.ends.clear()    # what ended before is not told
+
+    def setsockopt(self, *option):
+        self.options.append(option)
+
+    def setblocking(self, flag):
+        self.timeout = None if flag else 0
+
+    def settimeout(self, seconds):
+        self.timeout = seconds
+
+    def close(self):
+        self.closed = True
+
+    def send(self, data):
+        self.kernel.dumps += 1
+        length, kind, flags, turn, _ = struct.unpack_from("=IHHII", data)
+        if (length, kind, flags, len(data)) != (76, 18, 0x301, 76) or data[16:20] != b"\2\0\0\2" or struct.unpack_from("=II", data, 68) != (0xbbf, 0):
+            raise AssertionError("not the question that the kernel understands")
+        self.answers = (self.kernel.answer(turn) if callable(self.kernel.answer) else list(self.kernel.answer)) if self.kernel.answer is not None else self.kernel.dump(turn)
+
+    def recv(self, size, flags=0):
+        if self.closed or self.timeout is None or size < 1 << 15:
+            raise AssertionError("it could wait for ever, or lose a part")
+        if self.kernel.fails:
+            raise self.kernel.fails
+        waiting = self.kernel.ends if self.groups else self.answers
+        if not waiting:
+            raise BlockingIOError(errno.EAGAIN, "nothing") if self.groups else socket.timeout("timed out")
+        data = waiting.pop(0)
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+
+Six = collections.namedtuple("Six", "cpu read wrote wait ram swap")    # what is used, without the network
+
+
 class Machine:
     """A made-up machine: what the kernel says of it, in files."""
 
     def __init__(self, root, records):
         self.root, self.records, self.groups = root, records, {}
+        self.kernel, self.nets = Kernel(self), root / "net"
         self.proc, self.cgroups, self.blocks = root / "proc", root / "cgroup", root / "block"
-        for folder in (self.proc / "self", self.cgroups, self.blocks, records):
+        for folder in (self.proc / "self", self.proc / "net", self.cgroups, self.blocks, self.nets, records):
             folder.mkdir(parents=True)
         (self.proc / "self/cgroup").write_text("0::/user.slice/x.service\n")
         for device, content in ((SDA, ("device",)), (SDB, ("device",)), (ZRAM, ("slaves",)), (DM, ("slaves/sda1",)), (DM2, ("slaves/dm-0",))):
@@ -176,9 +319,9 @@ class Base(Case):
         class Places(cm.Places):
             def __init__(self):
                 super().__init__()
-                self.proc, self.cgroups, self.blocks = map(str, (machine.proc, machine.cgroups, machine.blocks))
+                self.proc, self.cgroups, self.blocks, self.nets = map(str, (machine.proc, machine.cgroups, machine.blocks, machine.nets))
 
-        for patch in (mock.patch.object(cm, "Places", Places), mock.patch.object(cm.time, "time", lambda: self.clock.time), mock.patch.object(cm.os, "cpu_count", lambda: 8)):
+        for patch in (mock.patch.object(cm, "Places", Places), mock.patch.object(socket, "socket", self.m.kernel.socket), mock.patch.object(cm.time, "time", lambda: self.clock.time), mock.patch.object(cm.os, "cpu_count", lambda: 8)):
             patch.start()
             self.addCleanup(patch.stop)
         self.clock, self.log = Clock(), []
@@ -207,7 +350,7 @@ class Base(Case):
 
     def last(self, n=1):
         """The last interval of a session."""
-        return self.sampler.ticks[-1].used[sid(n)]
+        return Six(*self.sampler.ticks[-1].used[sid(n)][:6])
 
     def ask(self, *argv, since="all"):
         return json.loads(self.run_it("resources", "--json", "--since", since, *argv))
@@ -234,7 +377,7 @@ class Attribution(Base):
         self.tick()
         self.assertEqual(self.totals(), {1: 25, "machine": 35})
         self.assertEqual(self.last(), (25 * MB, 5 * MB, 7 * MB, 2 * MB, 120 * MB, 8 * GB))
-        self.assertEqual(self.sampler.ticks[-1].used[""], (35 * MB, 5 * MB, 7 * MB, 2 * MB, 10 * GB, 20 * GB // 1024 * 1024))
+        self.assertEqual(self.sampler.ticks[-1].used[""][:6], (35 * MB, 5 * MB, 7 * MB, 2 * MB, 10 * GB, 20 * GB // 1024 * 1024))
         self.assertEqual((self.sampler.ticks[-1].ms, self.sampler.ticks[-1].at), (10_000, round((T0 + 10) * 1000)))
         self.assertEqual(self.log, [])
 
@@ -1002,7 +1145,7 @@ class Writing(Base):
         self.sampler.write()
         self.assertEqual(self.query("SELECT ms, read, ram, no_disk, no_wait, no_ram, no_swap FROM minutes JOIN owners ON n = owner WHERE key = ?", sid(1)), [(40_000, 40 * MB, 500, 10_000, 0, 20_000, 0)])
         data = self.ask()
-        self.assertEqual(data["coverage"]["unknown_figures"], {"disk": [sid(1)], "cpu_wait": [], "ram": [sid(1)], "swap": []})
+        self.assertEqual(data["coverage"]["unknown_figures"], {"disk": [sid(1)], "cpu_wait": [], "ram": [sid(1)], "swap": [], "network": []})
         self.assertEqual((data["rows"][0]["ram_average_bytes"], data["rows"][0]["disk_read_bytes"]), (500, 40 * MB))
         self.assertIn(f"The RAM is not known, for all or part of the time, of: {sid(1)[:8]}.", self.run_it("resources"))
 
@@ -1015,7 +1158,7 @@ class Writing(Base):
         self.sampler.write()
         row, = self.ask()["rows"]
         self.assertEqual([row[k] for k in ("disk_read_bytes", "disk_written_bytes", "disk_peak_bytes_per_second", "disk_hard_seconds")], [None] * 4)
-        self.assertRegex(self.run_it("resources").splitlines()[3], r"  -  +-  +-$")
+        self.assertRegex(self.run_it("resources").splitlines()[3], r"  -  +-  +0 B  +0 B  +-$")
 
     def test_a_locked_ledger_keeps_the_samples_in_memory(self):
         self.sampler.write()
@@ -1260,11 +1403,13 @@ class Loop(Base):
 
 
 class Migration(Base):
-    def old(self):
-        self.ledger.parent.mkdir(parents=True, exist_ok=True)
-        self.ledger.write_bytes(zlib.decompress(base64.b85decode("".join(SCHEMA_1.split()))))
+    NEW = ("owners", "watched", "inside", "raw", "minutes", "hours", "measures", "space", "disks")
 
-    def rows(self, skip=("owners", "watched", "inside", "raw", "minutes", "hours")):
+    def old(self, schema=1):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_bytes(zlib.decompress(base64.b85decode("".join({1: SCHEMA_1, 2: SCHEMA_2}[schema].split()))))
+
+    def rows(self, skip=NEW):
         with contextlib.closing(sqlite3.connect(self.ledger)) as db:
             names = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name") if name not in skip]
             return {name: db.execute(f"SELECT * FROM {name}").fetchall() for name in names}
@@ -1280,24 +1425,78 @@ class Migration(Base):
         self.m.session(1, 10)
         self.sampler.tick()
         self.assertTrue(self.sampler.write(), self.log)
-        self.assertEqual((self.version(), self.rows()), (2, before))
+        self.assertEqual((self.version(), self.rows()), (3, before))
         self.assertLess(set(schema), set(self.query("SELECT name, sql FROM sqlite_master")))
         self.assertEqual(self.query("PRAGMA journal_mode"), [("wal",)])
 
     def test_a_migrated_ledger_and_a_new_one_are_the_same(self):
-        self.old()
+        found = []
+        for schema in (1, 2, None, 0):
+            for path in self.ledger.parent.glob("meter.db*"):
+                path.unlink()
+            if schema:
+                self.old(schema)
+                self.assertEqual(self.version(), schema)
+            elif schema == 0:
+                self.ledger.write_bytes(b"")
+            cm.connect(cm.Places(), True).close()
+            found.append((self.version(), set(self.query("SELECT type, name, tbl_name, sql FROM sqlite_master"))))
+        self.assertEqual((found[0][0], len({name for _, name, _, sql in found[0][1] if sql})), (3, 22))    # 20 tables and 2 indexes
+        for other in found[1:]:
+            self.assertEqual(other, found[0])
+
+    HAD = {"raw": "at, owner, ms, cpu, read, wrote, wait, ram, swap", "minutes": "owner, at, ms, cpu, read, wrote, wait, peak, disk_peak, ram, ram_max, swap, swap_max, no_disk, no_wait, no_ram, no_swap"}
+    HAD["hours"] = f"{HAD['minutes']}, top, closed"
+
+    def test_a_ledger_of_schema_2_keeps_its_rows_and_their_network_is_unknown(self):
+        self.old(2)
+        before, had = self.rows(skip=self.NEW[3:]), {name: self.query(f"SELECT {columns} FROM {name}") for name, columns in self.HAD.items()}
+        self.assertEqual({name: len(rows) for name, rows in had.items()}, {"raw": 24, "minutes": 6, "hours": 4})
         cm.connect(cm.Places(), True).close()
-        migrated = set(self.query("SELECT name, sql FROM sqlite_master"))
-        self.ledger.unlink()
-        cm.connect(cm.Places(), True).close()
-        self.assertEqual((set(self.query("SELECT name, sql FROM sqlite_master")), self.version()), (migrated, 2))
+        self.assertEqual((self.version(), self.rows(skip=self.NEW[3:])), (3, before))
+        self.assertEqual({name: self.query(f"SELECT {columns} FROM {name}") for name, columns in self.HAD.items()}, had)
+        self.assertEqual(self.query("SELECT DISTINCT got, sent, unseen FROM raw"), [(None,) * 3])
+        for name in ("minutes", "hours"):
+            self.assertEqual(self.query(f"SELECT DISTINCT got, sent, unseen, net_peak, no_net - ms FROM {name}"), [(None, None, None, None, 0)], name)
+        self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name LIKE 'old%'"), [])
+
+    def test_a_ledger_of_schema_2_goes_on_with_the_network(self):
+        """A range with the rows of before and the new ones."""
+        self.old(2)
+        self.m.session(1, 10)
+        self.sampler.tick()
+        self.m.use(TAB, cpu=1)
+        self.m.kernel.connect(TAB, got=700, sent=30)
+        self.tick()
+        self.assertTrue(self.sampler.write(), self.log)
+        self.assertEqual(self.version(), 3)
+        for since, cpu, seconds, unknown in (("2026-03-02 08:00", 61, 130, [sid(1)]), ("5m", 1, 10, [])):
+            data = self.ask(since=since)
+            row, = data["rows"]
+            self.assertEqual((row["cpu_seconds"], row["observed_seconds"], row["network_received_bytes"], row["network_sent_bytes"]), (cpu, seconds, 700, 30), since)
+            self.assertEqual(data["coverage"]["unknown_figures"]["network"], unknown)
+
+    def test_a_ledger_of_schema_2_is_read_without_changing_it(self):
+        self.old(2)
+        before = self.ledger.read_bytes()
+        for argv in ((), ("--by", "project,day"), ("--by", "sample")):
+            data = self.ask(*argv, since="2026-03-02 08:00")
+            self.assertEqual({(r["network_received_bytes"], r["network_sent_bytes"], r["network_peak_bytes_per_second"]) for r in data["rows"]}, {(None,) * 3})
+            self.assertEqual((data["coverage"]["unknown_figures"]["network"], data["coverage"]["network_observed_seconds"], data["coverage"]["observed_seconds"]), ([sid(1)], 0, 120))
+        self.assertEqual(self.values("session"), {sid(1): 120})    # also the hour whose minutes were deleted
+        out = self.run_it("resources", "--since", "all")
+        self.assertIn(f"The network is not known, for all or part of the time, of: {sid(1)[:8]}.\n", out)
+        self.assertIn("The network of the machine is not known.", out)
+        self.assertEqual(json.loads(self.run_it("status", "--json"))["sample_rows"], {"raw": 24, "minutes": 6, "hours": 4})
+        self.assertEqual((self.version(), self.ledger.read_bytes()), (2, before))
 
     def test_it_is_all_or_nothing(self):
-        self.old()
-        before = self.ledger.read_bytes()
-        with mock.patch.dict(cm.STEPS, {1: (cm.SAMPLES, "CREATE TABLE owners (x)")}), self.assertRaises(sqlite3.OperationalError):
-            cm.connect(cm.Places(), True)
-        self.assertEqual((self.version(), self.ledger.read_bytes()), (1, before))
+        for schema in (1, 2):
+            self.old(schema)
+            before = self.rows(skip=())
+            with mock.patch.dict(cm.STEPS, {schema: (*cm.STEPS[schema], "CREATE TABLE owners (x)")}), self.assertRaises(sqlite3.OperationalError):
+                cm.connect(cm.Places(), True)
+            self.assertEqual((self.version(), self.rows(skip=())), (schema, before))
 
     def test_a_schema_1_ledger_is_read_without_changing_it(self):
         self.old()
@@ -1314,10 +1513,10 @@ class Migration(Base):
         """Its two checks are these same ones: only the number was another."""
         cm.connect(cm.Places(), True).close()
         before = self.ledger.read_bytes()
-        with mock.patch.object(cm, "SCHEMA", 1):
+        with mock.patch.object(cm, "SCHEMA", 2):
             for command in ("ingest", "report", "status"):
                 self.run_it(command, code=1)
-                self.assertIn("written by a newer claude-meter (its schema is 2", self.stderr)
+                self.assertIn("written by a newer claude-meter (its schema is 3", self.stderr)
         self.assertEqual(self.ledger.read_bytes(), before)
 
     OPEN = ("import importlib.machinery, importlib.util, os, sys, time\nl = importlib.machinery.SourceFileLoader('cm', sys.argv[1])\n"
@@ -1336,18 +1535,27 @@ class Migration(Base):
         self.assertEqual([(p.returncode, err) for p, (_, err) in zip(ps, done)], [(0, "")] * count)
 
     def test_two_programs_open_it_at_once(self):
-        """The timer and the sampler start together: on a ledger of schema 1, and where there is none."""
-        self.old()
-        before = self.rows()
-        self.together(4)
-        self.assertEqual((self.version(), self.rows()), (2, before))
+        """The timer and the sampler start together: on a ledger of schema 1 or 2, and where there is none."""
+        for schema in (1, 2):
+            self.old(schema)
+            before = self.rows()
+            self.together(4)
+            self.assertEqual((self.version(), self.rows()), (3, before))
+            self.assertEqual(self.query("SELECT count(*) FROM minutes"), [({1: 0, 2: 6}[schema],)])
+            for path in self.ledger.parent.glob("meter.db-*"):
+                path.unlink()
         for _ in range(3):
             self.ledger.unlink()
             self.together(4)
-            self.assertEqual((self.version(), self.rows(skip=())["owners"]), (2, []))
+            self.assertEqual((self.version(), self.rows(skip=())["owners"]), (3, []))
 
     def test_another_program_changes_it_between_the_two_looks(self):
-        self.old()
+        for schema in (1, 2):
+            with self.subTest(schema):
+                self.old(schema)
+                self.changes_between(schema)
+
+    def changes_between(self, schema):
         version_of, looks = cm.version_of, []
 
         def slow(db, path):
@@ -1359,7 +1567,8 @@ class Migration(Base):
 
         with mock.patch.object(cm, "version_of", slow):
             cm.connect(cm.Places(), True).close()
-        self.assertEqual((looks, self.version()), ([1], 2))
+        self.assertEqual((looks, self.version()), ([schema], 3))
+        self.ledger.unlink()
 
 
 class Command(Base):
@@ -1852,7 +2061,7 @@ class Answers(MadeUp):
                     if width > 40:
                         self.assertRegex(out.splitlines()[2], r"live  observed  core-h", (width, by))
         self.assertRegex(self.run_it("resources", "--by", "hour").splitlines()[2],
-                         r"^hour +live +observed +core-h +used +p50 +p95 +peak +intense +longest +RAM +swap +read +written +>50MB/s$")
+                         r"^hour +live +observed +core-h +used +p50 +p95 +peak +intense +longest +RAM +swap +read +written +received +sent +>50MB/s$")
 
     def test_sizes_and_times(self):
         for n, text in ((None, "-"), (0, "0 B"), (999, "999 B"), (1000, "1 kB"), (999_499, "999 kB"), (999_500, "1.0 MB"), (177 * MB, "177 MB"), (99_940_000, "99.9 MB"),
@@ -1981,9 +2190,9 @@ class Contract(MadeUp):
         row = {"shared", "sessions", "live", "last_observed", "observed_seconds", "cpu_seconds", "core_hours", "average_cores", "active_seconds", "active_percent", "p50_cores", "p95_cores",
                "highest_minute_cores", "peak_cores", "peak_is_lower_bound", "class", "intense_seconds", "intense_percent", "longest_intense_seconds", "cpu_wait_seconds", "ram_average_bytes",
                "ram_max_bytes", "swap_average_bytes", "swap_max_bytes", "disk_read_bytes", "disk_written_bytes", "disk_peak_bytes_per_second", "disk_hard_seconds", "share_of_used_percent",
-               "share_of_all_percent"}
+               "share_of_all_percent", "network_received_bytes", "network_sent_bytes", "network_peak_bytes_per_second"}
         coverage = {"first_sample", "starts_before_data", "observed_seconds", "range_seconds", "sampler_running", "last_sample", "only_sums_until", "wide_sessions", "unknown_figures",
-                    "counted_inside", "note"}
+                    "counted_inside", "note", "network_observed_seconds"}
         self.put(1, [1])
         self.put((2, 3), [1])
         self.save()
@@ -1993,12 +2202,13 @@ class Contract(MadeUp):
             self.assertEqual((set(data), set(data["coverage"])), (answer_, coverage))
             for x in data["rows"]:
                 self.assertEqual(set(x), {*row, *by.split(","), *more}, by)
-        self.assertEqual(set(data["machine"]), row - {"shared", "sessions", "live", "last_observed", "share_of_used_percent"} | {"threads", "other_programs_cpu_seconds", "other_programs_percent"})
+        self.assertEqual(set(data["machine"]), row - {"shared", "sessions", "live", "last_observed", "share_of_used_percent"} | {
+            "threads", "other_programs_cpu_seconds", "other_programs_percent", "network_unseen_bytes", "network_received_by_sessions_percent", "network_sent_by_sessions_percent"})
         self.assertEqual((set(data["filters"]), set(data["thresholds"])), ({"project", "session", "chain", "live"}, {"active_cores", "relaxed_under_cores", "intense_over_cores", "disk_over_mb_per_second"}))
-        self.assertEqual(set(data["coverage"]["unknown_figures"]), {"disk", "cpu_wait", "ram", "swap"})
+        self.assertEqual(set(data["coverage"]["unknown_figures"]), {"disk", "cpu_wait", "ram", "swap", "network"})
         self.assertIsNone(data["coverage"]["counted_inside"])
         self.assertEqual(self.ask("--session", sid(1))["coverage"]["counted_inside"], [])
-        text = (ROOT / "README.md").read_text().partition("**`claude-meter resources --json`**")[2].partition("\n**`claude-meter status --json`**")[0]
+        text = (ROOT / "README.md").read_text().partition("**`claude-meter resources --json`**")[2].partition("\n**`claude-meter space --json`**")[0]
         whole, rows, coverage_text = re.split(r"(?m)^\*\*(?=A row|`coverage)", text)
         self.assertEqual([set(re.findall(r"(?m)^\| `(\w+)` \|", part)) for part in (whole, rows, coverage_text)], [answer_, row, coverage])
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Read the token usage of Claude Code every day
+Description=Read the token usage of Claude Code, and measure the space of its projects, every day
 
 [Timer]
 OnCalendar=daily

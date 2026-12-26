@@ -235,7 +235,7 @@ ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/agent-box/bin/agent-box ~/.
 
 ## meter
 
-Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates. On Linux it can also record [the CPU, memory and disk](#cpu-memory-and-disk) of each session: which ones work the machine hard, and when. And it helps several sessions to share one laptop: [`claude-meter run`](#heavy-work-that-yields) makes a build yield to everything else, [`claude-meter bench`](#benchmarks-with-neighbours) says how much of a benchmark is noise of the neighbours, and [`claude-meter reserve`](#reserving-the-machine) makes the other sessions yield while you record a game.
+Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates. On Linux it can also record [the CPU, memory, disk and network](#cpu-memory-and-disk) of each session: which ones work the machine hard, and when; and once a day it measures [the space](#space) that each project takes in the disk. And it helps several sessions to share one laptop: [`claude-meter run`](#heavy-work-that-yields) makes a build yield to everything else, [`claude-meter bench`](#benchmarks-with-neighbours) says how much of a benchmark is noise of the neighbours, and [`claude-meter reserve`](#reserving-the-machine) makes the other sessions yield while you record a game.
 
 ```
 $ claude-meter --by project,account
@@ -262,8 +262,9 @@ Transcripts read 2026-12-26 02:42 (just now).
 - **`claude-meter`** (`claude-meter report`): the last 7 days by project. `--by` takes one or several of `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`; a session and a chain have a second line with their project, when they started and, for a chain, which can go from one project to another, the project with most of its USD and the title of its newest handoff.
 - **The range**: `--since` and `--until`, in local time: `2h`, `2d` or `1w` ago, `today`, `yesterday`, `monday`, `2026-12-20`, `"2026-12-20 18:00"`, or `--since all`. A day in `--until` counts whole.
 - **The filters**: `--account`, `--project` (a path, or the name of its folder), `--folder`, `--session`, `--chain` (any of its sessions) and `--model`. `--sort`, `--top` and `--json` do the rest.
-- **`claude-meter resources`** answers about [CPU, memory and disk](#cpu-memory-and-disk), once its sampler is on.
-- **`claude-meter status`** says since when there is data, how big the ledger is, when it was last read and whether the timer and the sampler are on; **`claude-meter ingest`** only reads what changed. A report does that first by itself.
+- **`claude-meter resources`** answers about [CPU, memory, disk and network](#cpu-memory-and-disk), once its sampler is on.
+- **`claude-meter space`** says [what each project takes in the disk](#space), and how much it grew.
+- **`claude-meter status`** says since when there is data, how big the ledger is, when it was last read, when the space was measured and whether the timer and the sampler are on; **`claude-meter ingest`** only reads what changed. A report does that first by itself.
 - **`claude-meter run -- make -j8`** runs [heavy work that yields](#heavy-work-that-yields), and **`claude-meter bench --a './old' --b './new'`** [compares two programs](#benchmarks-with-neighbours).
 - **`claude-meter reserve --for 2h`** [reserves the machine](#reserving-the-machine): until then, the other sessions yield.
 
@@ -277,7 +278,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 
 ### CPU, memory and disk
 
-Nothing keeps what a session used of the machine, so this part starts the day that you turn its sampler on: a small service that every 10 seconds reads the counters that the kernel already has. It needs Linux with cgroup v2, as every current distribution has.
+Nothing keeps what a session used of the machine, its network included, so this part starts the day that you turn its sampler on: a small service that every 10 seconds reads the counters that the kernel already has. It needs Linux with cgroup v2, as every current distribution has.
 
 ```
 $ claude-meter resources
@@ -294,14 +295,17 @@ shared: 1a2b3c4d + 5e6f7a8b    no       11h    2.87    3%  0.80  2.37  5.18     
 p50, p95 and the class are of the minutes with 0.1 cores or more; intense is over 4 cores, relaxed under 1; used is the
 share of the CPU that the whole machine used.
 Shared: these sessions run in one cgroup, and nobody can tell which of them used it.
+The network of a session is approximate: its TCP to other computers, without headers or UDP; in the whole machine, 12.0 MB
+or more were of connections too short to tell whose.
 The whole machine: 100.3 core-hours, 2.09 cores on average, 26% of its 8 threads, up to 9.9 GB of RAM and 13.0 GB of swap,
-42.7 GB read and 156 GB written. 32% of its CPU is of other programs, not of any session.
+42.7 GB read and 156 GB written, 7.4 GB received and 612 MB sent. 32% of its CPU is of other programs, not of any session.
+The sessions explain 46% of what it received and 14% of what it sent.
 Observed 47 h 59 min of 48 h.
 Last sample 2026-12-26 15:11 (just now). The sampler is running, and writes once a minute.
 Their cgroup may hold other programs too, an editor for example: b81d44e0.
 ```
 
-The last 2 days by session, if you ask nothing else. `--live` leaves only the sessions that are open now; `--by` takes `session`, `project`, `chain`, `hour`, `day`, `week`, `minute` and `sample` (each interval of 10 seconds), one or several; `--since`, `--until`, `--project`, `--session`, `--chain`, `--top` and `--json` are as above, and `--sort` is `cpu`, `peak`, `intense`, `ram`, `disk` or `time`. There is nothing by account, model or folder: a process can change all three.
+The last 2 days by session, if you ask nothing else. `--live` leaves only the sessions that are open now; `--by` takes `session`, `project`, `chain`, `hour`, `day`, `week`, `minute` and `sample` (each interval of 10 seconds), one or several; `--since`, `--until`, `--project`, `--session`, `--chain`, `--top` and `--json` are as above, and `--sort` is `cpu`, `peak`, `intense`, `ram`, `disk`, `net` or `time`. There is nothing by account, model or folder: a process can change all three.
 
 **What each figure is.** All the times are of *observed* time, never a count of minutes.
 
@@ -311,8 +315,9 @@ The last 2 days by session, if you ask nothing else. `--live` leaves only the se
 - **`peak`** is the highest interval of 10 seconds, and **`longest`** the longest time in intense minutes that follow each other: one that is not intense cuts it, and so does one that is missing.
 - **`RAM`** is the most that its programs had, without the cache of the disk, which the system takes back when it needs it. `swap` goes beside it: a session that is quiet for hours has almost all of its memory there.
 - **The disk** is what reached a physical one: compressed swap in RAM (zram) and loop devices do not count, and what goes through LUKS, LVM or RAID counts once.
+- **`received` and `sent`** (in a wide terminal, after what was read from the disk and written to it) are what the TCP connections of its programs with other computers moved, those at home too, by what the kernel counts of each one. What goes to this same machine is left out: a server on `localhost`, a container. It is approximate, and less than what went through the wire: without headers, acknowledgements, what was sent twice, UDP (QUIC, DNS, video), nor a connection that began and ended between two samples, which is almost only a download of less than 10 seconds. Those of Claude Code itself last for minutes. The figures of the whole machine are those of its real interfaces, with all of that and all of its programs; so do not take the difference as something that somebody used.
 - **A row with several sessions** (a project, a chain, a day) is worked out minute by minute, as one cgroup with all of them would have shown it: what they use adds up, and so does their time in a minute, but never past what was observed of the machine in it. Two that follow each other, as after a `/clear`, are not two at once. Its peak is the highest that is sure, of a minute of all of them or of an interval of one; the real one can be higher, because their intervals are not matched.
-- **`-`** is that nobody knows, which is not 0. Many systems do not give the counters of the disk to the programs of a user, for example.
+- **`-`** is that nobody knows, which is not 0. Many systems do not give the counters of the disk to the programs of a user, for example; that of the network needs Linux 5.9 for a session, and there is none from before `meter` 0.5.0. When only a part of the range has it, a line says so.
 
 **What counts for whom.** The kernel counts by [cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html), and each tab of Konsole and each container has its own; so has each pane of a tmux that gives them one (`tmux-spawn-….scope`). A session has all that runs in its cgroup while it is open: its builds, its servers, and also what you run by hand in that tab.
 
@@ -321,11 +326,12 @@ The last 2 days by session, if you ask nothing else. `--live` leaves only the se
 - A terminal that puts all of its windows in one cgroup, an editor or a plain desktop session can hold other programs too: a line under the table says of which sessions. `systemd-run --user --scope claude` gives a session a cgroup of its own anywhere.
 - After a `/clear` the usage is of the new session, and what no session has shows as other programs of the machine.
 - What else went through [`claude-meter run`](#heavy-work-that-yields) counts for the session that launched it, in the same row as the rest of it, also when that session ended or was cleared meanwhile: a build in the background outlives a `/clear`. Without a session it is of other programs.
+- The network of a rootless Podman container goes out through a program (`pasta`) in the cgroup of whoever launched `podman`: it counts for that session, or for that `run`, and the row of a Podman box has none.
 - Not counted: the last seconds of a cgroup that disappears with its session (up to 10), and what a session starts through systemd or another service (the Docker daemon, `systemctl --user start`), which is of that service. A report can be a minute behind.
 
 **What is kept.** The intervals of 10 seconds for 7 days, the minutes for 90 days, and the sums, averages and maximums of each hour for good. Of the hours without minutes, one counts whole when it starts in the range. Of what is older than the minutes there is no `p50`, `p95`, class, nor active, intense or hard on the disk time: these come only from the part of the range that has them, and the answer says it.
 
-**What it costs.** With 6 sessions open, about 2 milliseconds of CPU every 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs) and a write of some 80 kB once a minute; the ledger grows up to 80 MB in 90 days with 5 of them open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit (only [`reserve`](#reserving-the-machine) does, when you ask for it). To see it before you turn it on: `claude-meter sample --for 60`.
+**What it costs.** About 20 milliseconds of CPU every 10 seconds with 5 sessions open, almost half of them for the kernel to go through its table of connections, however many there are; some 45 MB of memory (almost half of it is shared with any other Python that runs) and a write of some 100 kB once a minute; the ledger grows up to 100 MB in 90 days with 5 sessions open all the time. It reads `/proc`, `/sys`, the records of the open sessions in `~/.claude/sessions` and, through netlink, the list of TCP connections that the kernel gives to any program, of which it keeps only the sums of each session: no address and no port. It writes only the ledger: it never changes a priority or a limit (only [`reserve`](#reserving-the-machine) does, when you ask for it). To see it before you turn it on: `claude-meter sample --for 60`.
 
 **The only thing that it does apart from reading** is to stop (`systemctl --user stop`) the slices that `claude-meter run` left for sessions of the past, `claudeheavy-<the id of the session>.slice`, that name exactly, when nothing runs in them and their counters did not move for an hour. Without it they would pile up until the next reboot. It touches no process, cgroup or unit that `meter` did not make.
 
@@ -339,6 +345,46 @@ systemctl --user enable --now claude-meter-sampler.service
 ```
 
 `systemctl --user disable --now claude-meter-sampler.service` turns it off, and what it recorded stays. After an update of the plugin it starts again by itself with the new version. Its problems, each one once, are in `journalctl --user -u claude-meter-sampler`.
+
+### Space
+
+Which project fills the disk, and which one grew this week. The timer that reads the transcripts measures it once a day, and `claude-meter space` answers from that:
+
+```
+$ claude-meter space
+measured 2026-12-26 00:09 (15h ago) · change since 2026-12-19 00:04
+
+project                size    boxes    change
+~/projects/api      53.1 GB  49.0 GB   +6.2 GB
+~/projects           8.4 GB      0 B  -310 MB
+~/projects/web     ≥ 2.1 GB      0 B       new
+acme/tools              0 B   1.2 GB       0 B
+~/projects/old         gone            -4.0 GB
+  gone since 2026-12-23 00:11
+total             ≥ 63.6 GB  50.2 GB   +1.9 GB
+
+≥: a part of it could not be read or measured, so it is that or more.
+New: without a measure then. The 2.1 GB of all the new ones are not in the change of the total.
+The projects inside another one have their own row, and are not in its size.
+Disk /: 812 GB used of 1.0 TB, 140 GB free, +12.0 GB since then.
+```
+
+`--since` (7 days) says since when the change is: since the last measure that is that old or, when there is none, the first one, and it says so. `--sort change` puts first what grew the most, and `--project`, `--top` and `--json` are as above.
+
+- **`size`** is what the files and folders of a project take in the disk, as `du -x` says it. A project inside another one counts for itself and not for the one around it, so all of them can be added up: with `--project`, a line says how much the ones inside have. A file with several names (hard links) counts once, for the first project by path. Links are not followed, and what is mounted inside is not entered.
+- **`boxes`** is the folder that [`agent-box`](#agent-box) keeps for the project in `~/.local/state/agent-box`. The one of a project that is not known, or not measured, has its own row, `<owner>/<repo>`.
+- **`change`** is of both together. A project without a measure then is `new`, also when its folder is older than that; if it is inside another one, what it takes went out of the size of that one. One whose folder is not there any more is `gone`, and stays in the answer while it was there in the range.
+- **`≥`** is that some folders could not be read (those of a Podman box that are of another user, for example): it is that or more.
+- **Left out**: your home itself, what is in a temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`, `/run`, `TMPDIR`), and what is a link now. `--json` says how many.
+
+A measure takes less than a minute for hundreds of projects, with the lowest priority of CPU and disk. `claude-meter space --measure` makes one now, and another one of the same day takes its place. It ends after 10 minutes, and what it did not reach keeps what it had; while the machine is [reserved](#reserving-the-machine) it does nothing. It looks only at sizes: it opens no file, and the ledger gets numbers, the path of each project, which it had, and where each disk is mounted.
+
+**If you had the timer before 0.5.0**, its unit is a copy, which an update of the plugin does not change. Copy it again, or the space is measured only when you ask for it (`claude-meter status` says when it was):
+
+```
+cp ~/.claude/plugins/marketplaces/airvzxf/plugins/meter/systemd/claude-meter.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+```
 
 ### Heavy work that yields
 
@@ -417,9 +463,9 @@ It needs Linux with systemd and its manager of the user: without them it says so
 
 ### Where it comes from and where it is kept
 
-It reads Claude Code's transcripts (those of the boxes too), the name and id of the accounts in `claude-account`, which session went on with which in the names of the handoffs, and the history of `claude-usage`; the sampler, the records of the open sessions and the counters of the kernel. It never writes there. The first are undocumented: a field that is not as expected counts as missing, a line is skipped only without an id, a session, a time or a usage, and the report says how many of each there were.
+It reads Claude Code's transcripts (those of the boxes too), the name and id of the accounts in `claude-account`, which session went on with which in the names of the handoffs, and the history of `claude-usage`; the sampler, the records of the open sessions, and the counters and the list of connections of the kernel; and `space`, the sizes in the folders of the projects and of their boxes. It never writes there. The first are undocumented: a field that is not as expected counts as missing, a line is skipped only without an id, a session, a time or a usage, and the report says how many of each there were.
 
-The ledger is an SQLite file, `~/.local/share/claude-meter/meter.db` (`CLAUDE_METER_DIR` changes the folder), that only you can read. It holds numbers, ids, times, paths and names (of models, accounts, and the types of agent, skills and plugins that asked): no text of a prompt, an answer or a title, and no e-mail address. Nothing leaves the machine, and nothing in the program deletes a response. A version from before the sampler refuses a ledger that a newer one brought up to date, and touches nothing of it. A month of heavy use, 3 GB of transcripts, takes it under half a minute the first time; after that it reads only the files that changed.
+The ledger is an SQLite file, `~/.local/share/claude-meter/meter.db` (`CLAUDE_METER_DIR` changes the folder), that only you can read. It holds numbers, ids, times, paths and names (of models, accounts, and the types of agent, skills and plugins that asked): no text of a prompt, an answer or a title, and no e-mail address. Nothing leaves the machine, and nothing in the program deletes a response. An older version refuses a ledger that a newer one brought up to date, and touches nothing of it. A month of heavy use, 3 GB of transcripts, takes it under half a minute the first time; after that it reads only the files that changed.
 
 Claude gets the command and the skill from the plugin. To use it from your terminal, link it into your `PATH`:
 
@@ -428,7 +474,7 @@ Claude gets the command and the skill from the plugin. To use it from your termi
 ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/meter/bin/claude-meter ~/.local/bin/
 ```
 
-What is deleted before it is read is lost, so on Linux let a systemd user timer read it every day. It runs that link, and the copies outlive an update of the plugin:
+What is deleted before it is read is lost, so on Linux let a systemd user timer read it every day, and then measure [the space](#space). It runs that link, and the copies outlive an update of the plugin:
 
 ```
 mkdir -p ~/.config/systemd/user
@@ -504,10 +550,10 @@ systemctl --user enable --now claude-meter.timer
 | `by` | list of texts | the keys of the rows |
 | `filters` | object | `project`, `session` and `chain`, as they were understood, null the ones not given; and `live`, true or false |
 | `thresholds` | object | `active_cores`, `relaxed_under_cores`, `intense_over_cores` and `disk_over_mb_per_second` |
-| `sort` | text | `cpu`, `peak`, `intense`, `ram`, `disk` or `time` |
+| `sort` | text | `cpu`, `peak`, `intense`, `ram`, `disk`, `net` or `time` |
 | `rows` | list of rows | below |
 | `more` | number | how many rows `--top` left out |
-| `machine` | object | the figures of a row from `observed_seconds` on, but `share_of_used_percent`, of the whole machine, whatever the filters; also `threads`, `other_programs_cpu_seconds` and `other_programs_percent` (what is of no session); null without samples in the range |
+| `machine` | object | the figures of a row from `observed_seconds` on, but `share_of_used_percent`, of the whole machine, whatever the filters; also `threads`, `other_programs_cpu_seconds` and `other_programs_percent` (what is of no session), `network_unseen_bytes` (received and sent by connections with other computers that ended before any sample saw them, or more), and `network_received_by_sessions_percent` and `network_sent_by_sessions_percent` (the part of its network that the sessions explain), these three null when nobody knows; null without samples in the range |
 | `coverage` | object | below |
 
 **A row** has a field for each key in `by`: `session` (the whole id), `project`, `chain`, `day` and `week` as above, and `hour`, `minute` and `sample` (`2026-12-21T14:00-06:00`, with its zone). `project` is null when nobody knows it. A row apart, of sessions that share a cgroup, has null in the keys that are not the same for all of them. With `session`, it also has `project` and `chain`; with `chain`, `project` (the one with the most CPU) and `title` (of its newest handoff; null without one). Then come:
@@ -542,6 +588,9 @@ systemctl --user enable --now claude-meter.timer
 | `disk_written_bytes` | number | null when nobody knows |
 | `disk_peak_bytes_per_second` | number | read and written, in its highest interval; null when nobody knows |
 | `disk_hard_seconds` | number | the time in minutes hard on the disk; null without minutes, or when nobody knows |
+| `network_received_bytes` | number | of a session, by its TCP connections with other computers; of the machine, by its real interfaces; null when nobody knows |
+| `network_sent_bytes` | number | the same |
+| `network_peak_bytes_per_second` | number | received and sent, in its highest interval; null when nobody knows |
 | `share_of_used_percent` | number | percent of the CPU that the whole machine used in the range; null when nobody knows |
 | `share_of_all_percent` | number | percent of what all the threads of the machine could give while it was observed; null when nobody knows |
 
@@ -552,14 +601,58 @@ systemctl --user enable --now claude-meter.timer
 | `first_sample` | time | since when there is data; null without any |
 | `starts_before_data` | true or false | whether the range starts before that |
 | `observed_seconds` | number | how much of the range the sampler was running and the machine awake |
+| `network_observed_seconds` | number | in how much of that the network of the machine is known: with less, its figures are of only that part |
 | `range_seconds` | number | how long the range is, until now at most |
 | `sampler_running` | true or false | whether the sampler is running now |
 | `last_sample` | time | the last one in the ledger; null without any in the last 7 days it ran |
 | `only_sums_until` | time | before it only the sums, averages and maximums of each hour are left; null when the range has all of its minutes |
 | `wide_sessions` | list of texts | the sessions of the rows whose cgroup may hold other programs |
-| `unknown_figures` | object | `disk`, `cpu_wait`, `ram` and `swap`: the sessions of the rows without that figure, for all or part of the time |
+| `unknown_figures` | object | `disk`, `cpu_wait`, `ram`, `swap` and `network`: the sessions of the rows without that figure, for all or part of the time |
 | `counted_inside` | list | with `--session`, where it was counted because others launched it: `inside` (their ids), `first` and `last` (two times); null without that filter |
 | `note` | text | why there is nothing, and how to turn the sampler on; null otherwise |
+
+**`claude-meter space --json`**
+
+Without any measure it is an error, with exit status 1. The bytes are what the files take in the disk.
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `schema` | number | `1` |
+| `version` | text | that of `claude-meter` |
+| `measured` | time | when the last measure began |
+| `measure_seconds` | number | how long its walk took |
+| `stale` | true or false | whether that was more than 2 days ago |
+| `since` | time | what `--since` asked for; null with `all` |
+| `compared_with` | time | the measure that the changes are since |
+| `starts_before_data` | true or false | whether there was none as old as `since`, and so that one is the first |
+| `filters` | object | `project`, as it was understood; null when it was not given |
+| `sort` | text | `size` or `change` |
+| `rows` | list of rows | below: one for each project, never one inside another |
+| `more` | number | how many rows `--top` left out |
+| `total` | object | of all the rows, also those left out: `projects` (how many are there), `own_bytes`, `boxes_bytes`, `change_bytes` (without the new ones), `new_bytes` (what these take), and `own_at_least` and `boxes_at_least` (true or false: whether a part of each could not be read or measured) |
+| `disks` | list | for each file system with a project, your home or the ledger: `mount`, `size_bytes`, `used_bytes`, `free_bytes` (for you, which can be less than the rest) and `change_bytes` (of what is used; null when it was not measured then) |
+| `not_reached` | number | how many projects and folders of boxes the last measure had no time for |
+| `left_out` | object | how many projects the last measure left out: `missing` (the folder is not there), `no_folder` (a file, a link, or below one), `unreachable` (it cannot be looked at), `home` (your home, or what holds it), `temporary` and `in_boxes` (in the folder of the boxes) |
+
+**A row**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `project` | text | its path, or `<owner>/<repo>` for boxes whose project is not known or not measured |
+| `own_bytes` | number | its folder, without the projects inside |
+| `files` | number | how many it has |
+| `boxes_bytes` | number | its folder of boxes, 0 without one; null when the time did not reach it |
+| `box_files` | number | how many it has; null as that one |
+| `total_bytes` | number | both together; null when one is not known |
+| `change_bytes` | number | of both, since `compared_with`; negative for one that is gone; null for a new one, or when nobody knows |
+| `new` | true or false | whether there was no measure of it then |
+| `gone` | true or false | whether its folder is not there any more |
+| `unreadable_folders` | number | how many could not be read, so `own_bytes` is that or more |
+| `unreadable_box_folders` | number | the same of `boxes_bytes`; null as that one |
+| `measured` | time | when its figures are of: before the last measure, when that one did not reach it or found it gone already |
+| `projects_inside` | number | how many it has inside, at any depth |
+| `inside_own_bytes` | number | what the folders of these take together |
+| `inside_boxes_bytes` | number | what the boxes of these take together |
 
 **`claude-meter status --json`**
 
@@ -580,9 +673,10 @@ systemctl --user enable --now claude-meter.timer
 | `cleanup_days` | number | after how many days Claude Code deletes a transcript |
 | `late` | true or false | whether the last read is older than half of that |
 | `sampler_running` | true or false | whether the sampler is running now |
-| `first_sample` | time | since when there is CPU, memory and disk; null without any |
+| `first_sample` | time | since when there is CPU, memory and disk (and network, from `meter` 0.5.0 on); null without any |
 | `last_sample` | time | the last one in the ledger; null without any |
 | `sample_rows` | object | how many rows there are in `raw` (the intervals), `minutes` and `hours` |
+| `last_measure` | time | when the space was measured last; null if never |
 
 `claude-meter ingest --json` prints `schema`, `read`, `unchanged` and `unreadable` (files), `new` and `updated` (responses), `lines_lost`, `fields_ignored` and `seconds`, of that run.
 

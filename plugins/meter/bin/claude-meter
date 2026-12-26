@@ -1061,7 +1061,7 @@ MOST = 10 ** 15               # bytes, or microseconds: more than any machine ha
 NEVER = 78                    # EX_CONFIG: the exit status after which systemd does not start the sampler again
 
 # The cgroups that a terminal, tmux, systemd-run or a container makes for one thing. Any other may hold more programs.
-OF_ITS_OWN = re.compile(r"tab\(\d+\)\.scope|tmux-spawn-.+\.scope|run-.+\.(?:scope|service)|[0-9a-f]{64}|libpod-[0-9a-f]{64}\.scope", re.A)
+OF_ITS_OWN = re.compile(r"tab\(\d+\)\.scope|(?:tmux|vte)-spawn-.+\.scope|run-.+\.(?:scope|service)|[0-9a-f]{64}|(?:libpod|docker)-[0-9a-f]{64}\.scope", re.A)
 DEVICE = re.compile(r"\d{1,9}:\d{1,9}", re.A)
 
 
@@ -1231,12 +1231,13 @@ def disk_used(before: Reading, now: Reading, kind) -> tuple[int, int] | tuple[No
         return None, None
     sums = {"disk": [0, 0], "top": [0, 0], "none": [0, 0]}
     for device, figures in now.disks.items():
+        used = [a - b for a, b in zip(figures, before.disks.get(device, (0, 0)))]
+        if min(used) < 0 or not any(used):    # one without traffic can be anything: unplugged, and still listed
+            continue
         of = kind(device)
         if of is None:
             return None, None
-        used = [a - b for a, b in zip(figures, before.disks.get(device, (0, 0)))]
-        if min(used) >= 0:
-            sums[of] = [a + b for a, b in zip(sums[of], used)]
+        sums[of] = [a + b for a, b in zip(sums[of], used)]
     read, wrote = (max(pair) for pair in zip(sums["disk"], sums["top"]))
     return (None, None) if max(read, wrote) > MOST else (read, wrote)
 
@@ -1470,7 +1471,7 @@ class Sampler:
         for path, group in groups.items():
             tops = {s.sid for s in not_launched(self.places, group)}
             key = out[path] = " ".join(sorted(tops))
-            wide = not OF_ITS_OWN.fullmatch(path.rpartition("/")[2])
+            wide = not OF_ITS_OWN.fullmatch(path.removesuffix("/container").rpartition("/")[2])    # Podman can put one more in its own
             for s in group:
                 row = self.watched.setdefault(s.sid, [s.cwd, wide, at, at])
                 row[:] = row[0] or s.cwd, row[1] or wide, min(row[2], at), max(row[3], at)
@@ -1542,7 +1543,8 @@ class Sampler:
             self.said -= {"write", "dropped"}
             self.dropped = 0
         self.ticks.clear()
-        self.watched.clear()
+        still = {sid for key in (self.last.owners.values() if self.last else ()) for sid in key.split()}
+        self.watched = {sid: row for sid, row in self.watched.items() if sid in still}    # again in the next write, which can be to another file
         self.inside.clear()
         return True
 
@@ -2142,17 +2144,16 @@ LEVELS = ("relaxed", "medium", "intense")
 TURN_ON = "`systemctl --user enable --now claude-meter-sampler.service` turns it on, once it is installed as `claude-meter --help` says"
 
 # What a question reads: the minutes and, of the hours whose minutes were deleted, their sums. For --by sample, the intervals.
-MINUTES, HOURS = "(SELECT *, NULL AS top FROM minutes)", "(SELECT * FROM hours WHERE closed)"
+MINUTES, HOURS = "(SELECT *, NULL AS top, 1 AS crowd FROM minutes)", "(SELECT *, 1 AS crowd FROM hours WHERE closed)"
 RAW = ("(SELECT at, owner, ms, cpu, read, wrote, wait, cpu / ms AS peak, (read + wrote) * 1000 / ms AS disk_peak, ram, ram AS ram_max, swap, "
        "swap AS swap_max, (read IS NULL) * ms AS no_disk, (wait IS NULL) * ms AS no_wait, (ram IS NULL) * ms AS no_ram, "
-       "(swap IS NULL) * ms AS no_swap, NULL AS top FROM raw)")
-# The columns of a minute (an hour, an interval) of one owner, and how those of several make one: the time is the greatest
-# of theirs, because it is the same time, and what they use adds up.
-SPAN = {"at": ("", "at"), "ms": ("max", "ms"), "cpu": ("sum", "cpu"), "cores": ("sum", "cpu / (ms * 1000.0)"), "wait": ("sum", "wait"),
-        "read": ("sum", "read"), "wrote": ("sum", "wrote"), "rate": ("sum", "(read + wrote) * 1000.0 / (ms - no_disk)"),
-        "disk_peak": ("max", "disk_peak"), "peak": ("max", "peak"), "top": ("max", "top"), "ram": ("sum", "ram"), "ram_ms": ("max", "ms - no_ram"),
-        "ram_max": ("max", "ram_max"), "swap": ("sum", "swap"), "swap_ms": ("max", "ms - no_swap"), "swap_max": ("max", "swap_max"),
-        "who": ("group_concat", "owner"), "crowd": ("sum", "1")}
+       "(swap IS NULL) * ms AS no_swap, NULL AS top, 1 AS crowd FROM raw)")
+# What is asked of a minute (an hour, an interval). Several owners are first made one (united): what one cgroup with all of
+# them would have shown. The ledger cannot tell one case: two sessions that both started in the middle of the same minute and
+# ran at once count as if one had followed the other, as after a /clear.
+SPAN = {"at": "at", "ms": "ms", "cpu": "cpu", "cores": "cpu / (ms * 1000.0)", "wait": "wait", "read": "read", "wrote": "wrote",
+        "rate": "(read + wrote) * 1000.0 / (ms - no_disk)", "disk_peak": "disk_peak", "peak": "peak", "top": "top", "ram": "ram", "ram_ms": "ms - no_ram",
+        "ram_max": "ram_max", "swap": "swap", "swap_ms": "ms - no_swap", "swap_max": "swap_max", "who": "owner", "crowd": "crowd"}
 
 
 class Thresholds(NamedTuple):
@@ -2177,12 +2178,14 @@ def ranked(values: list[float], percent: int) -> float:
     return values[(len(values) * percent + 99) // 100 - 1]
 
 
-def longest_stretch(minutes: list[tuple[int, int]]) -> int:
-    """Of some minutes (when, how much was observed), the most time in ones that follow each other."""
+def longest_stretch(minutes: list[tuple[int, int]], exact: bool) -> int:
+    """Of some minutes (when, how much was observed), the most time in ones that follow each other. `exact`: of some intervals,
+    where one starts when the other ended, or a second away: the clock of the wall can be adjusted."""
     best = run = 0
-    before = None
+    before = -math.inf
     for at, ms in minutes:
-        run = run + ms if before == at - MINUTE_MS else ms
+        follows = abs(at - ms - before) <= min(1000, ms // 2) if exact else before == at - MINUTE_MS    # one of a second is no gap of one
+        run = run + ms if follows else ms
         best, before = max(best, run), at
     return best
 
@@ -2217,25 +2220,43 @@ class Split(NamedTuple):
     bucket: str = "0"
 
 
-def measure(db: sqlite3.Connection, sources: tuple, owners: list[int], low: int, high: int, t: Thresholds, split: Split = Split()) -> dict[int, tuple[dict, dict]]:
+def united(source: str, some: str, machine: int | None) -> str:
+    """The rows of several owners, one for each moment. The time is the sum of theirs, up to what was observed of the machine
+    then, and never under the greatest of theirs; an average goes by the time that each one had it known."""
+    def time_of(known):
+        return f"max(max({known}), ifnull(min(sum({known}), max(whole)), max({known})))"
+
+    def average(name):
+        return f"CAST(round(sum(1.0 * {name} * (ms - no_{name})) / {time_of(f'ms - no_{name}')}) AS INTEGER) AS {name}"
+
+    lacks = ", ".join(f"{time_of('ms')} - {time_of(f'ms - no_{name}')} AS no_{name}" for name in ("disk", "ram", "swap"))
+    return (f"SELECT at, {time_of('ms')} AS ms, sum(cpu) AS cpu, sum(read) AS read, sum(wrote) AS wrote, sum(wait) AS wait, max(peak) AS peak, "
+            f"max(disk_peak) AS disk_peak, {average('ram')}, max(ram_max) AS ram_max, {average('swap')}, max(swap_max) AS swap_max, {lacks}, "
+            f"max(top) AS top, group_concat(owner) AS owner, count(*) AS crowd FROM {source} "
+            f"LEFT JOIN (SELECT at AS moment, ms AS whole FROM {source} WHERE owner = {machine or 0}) ON moment = at WHERE {some} GROUP BY at")
+
+
+def measure(db: sqlite3.Connection, sources: tuple, owners: list[int], machine: int | None, low: int, high: int, t: Thresholds,
+            split: Split = Split()) -> dict[int, tuple[dict, dict]]:
     """What some owners used, together, in each bucket of time: its totals and what a row of the answer says. The hours
     without minutes (the first of the sources) only have sums, averages and maximums: the rest is worked out from the
     second one alone, and is None without it. SQLite adds up, which is several times faster than bringing every minute."""
-    several, exact = len(owners) > 1, sources[1] == RAW
-    columns = ", ".join(f"{f'{how}({what})' if several and how else what} AS {name}" for name, (how, what) in SPAN.items())
+    several, exact, group = len(owners) > 1, sources[1] == RAW, "" if split == Split() else " GROUP BY 1"    # that of a constant sorts it all
+    columns, some = ", ".join(f"{what} AS {name}" for name, what in SPAN.items()), f"owner IN ({', '.join(map(str, owners))}) AND at >= {low} AND at < {high}"
     totals: dict[int, dict] = {}
     times: dict[int, list] = {}         # of the second source: milliseconds, active, intense, hard on the disk
     active: dict[int, list[float]] = {}
     intense: dict[int, list[tuple[int, int]]] = {}
     for source in filter(None, sources):
-        spans = (f"SELECT {columns} FROM {source} WHERE owner IN ({', '.join(map(str, owners))}) AND at >= {low} AND at < {high}"
-                 + (" GROUP BY at" if several else ""))
+        spans = f"SELECT {columns} FROM " + (f"({united(source, some, machine)})" if several else f"{source} WHERE {some}")
         if several:    # it is read more than once
             db.execute(f"CREATE TEMP TABLE spans AS {spans}")
         spans = f"{'temp.spans' if several else f'({spans})'} {split.join}"
         for bucket, *row in db.execute(f"SELECT {split.bucket}, {', '.join(sql for sql, _ in TOTALS.values())}, sum((cores >= {ACTIVE}) * ms), "
-                                       f"sum((cores > {t.high}) * ms), sum((rate > {t.disk * 1e6}) * ms) FROM {spans} GROUP BY 1"):
+                                       f"sum((cores > {t.high}) * ms), sum((rate > {t.disk * 1e6}) * ms) FROM {spans}{group}"):
             mine = dict(zip(TOTALS, row))
+            if mine["ms"] is None:    # nothing: without a GROUP BY there is always a row
+                continue
             was = totals.get(bucket)
             totals[bucket] = {name: merge(was[name], mine[name]) for name, (_, merge) in TOTALS.items()} if was else mine
             if source != HOURS:
@@ -2271,7 +2292,7 @@ def figures(total: dict, times: list | None, active: list[float], intense: list[
         "peak_is_lower_bound": not exact and total["crowd"] > 1,    # the intervals of two owners are not matched
         "class": class_of(p50, p95, at_work / observed, t) if active else "idle" if times else None,
         "intense_seconds": seconds(hard), "intense_percent": observed and share(hard, observed),
-        "longest_intense_seconds": seconds(longest_stretch(intense)) if times else None,
+        "longest_intense_seconds": seconds(longest_stretch(intense, exact)) if times else None,
         "cpu_wait_seconds": None if total["wait"] is None else round(total["wait"] / 1e6, 3),
         "ram_average_bytes": average("ram"), "ram_max_bytes": total["ram_max"], "swap_average_bytes": average("swap"), "swap_max_bytes": total["swap_max"],
         "disk_read_bytes": total["read"], "disk_written_bytes": total["wrote"],
@@ -2316,6 +2337,10 @@ class Watched:
     def __init__(self, ledger: Ledger):
         self.ledger = ledger
         self.seen = {sid: row for sid, *row in ledger.db.execute("SELECT id, cwd, wide, first, last FROM watched")}
+        # A ledger that took the place of another can have what a session used and not its row: nobody knows its folder.
+        for key, first, last in ledger.db.execute("SELECT key, min(at), max(at) FROM owners JOIN hours ON owner = n GROUP BY n"):
+            for sid in key.split():
+                self.seen.setdefault(sid, ["", 0, first, last])
         self.names = ledger.project_names()
         self.known: dict[str, str | None] = {}
 
@@ -2431,7 +2456,7 @@ def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     split, label = time_split(db, [key for key in a.by if key not in WHOSE], low, high)
     rows = []
     for (values, shared), mine in groups.items():
-        for total, facts in measure(db, sources, mine, low, high, t, split).values():
+        for total, facts in measure(db, sources, mine, machine, low, high, t, split).values():
             which, times = iter(values), iter(label(total["first"]))
             row = {key: next(which if key in WHOSE else times) for key in a.by}
             here = {int(n) for n in str(total["who"]).split(",")}
@@ -2441,7 +2466,7 @@ def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
 
     whole_machine = None
     if machine in spent:
-        (_, whole_machine), = measure(db, sources, [machine], low, high, t).values()
+        (_, whole_machine), = measure(db, sources, [machine], machine, low, high, t).values()
     threads = os.cpu_count() or 1
     used, could = (whole_machine["cpu_seconds"], threads * whole_machine["observed_seconds"]) if whole_machine else (0, 0)
     for _, facts, _, _ in rows:

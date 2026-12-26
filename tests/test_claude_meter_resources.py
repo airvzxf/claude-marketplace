@@ -455,8 +455,8 @@ class Counters(Base):
 
     def test_what_nobody_knows_is_unknown_and_not_0(self):
         self.assertEqual(self.disk(gone=(1, 1)), (None, None))
-        self.assertEqual(self.disk(sda=(1, 1)), (None, None))    # it is still listed
-        self.m.cgroup(TAB, disks={SDA: (5000, 5000)})
+        self.assertEqual(self.disk(sda=(1, 1)), (1, 1))    # it is still listed, but nothing more went through it
+        self.m.cgroup(TAB, disks={SDA: (5000, 5000), GONE: (0, 0)})    # or it started again
         self.tick()
         self.assertEqual(self.disk(sda=(1, 1)), (1, 1))
         folder = self.m.cgroups / TAB[1:]
@@ -585,8 +585,10 @@ class Records(Base):
         self.assertEqual(self.sampler.last.owners, {})
 
     def test_wide_is_a_cgroup_that_can_hold_other_programs(self):
-        own = ("tab(5).scope", "tmux-spawn-1b2c-3d.scope", "run-r12ab.scope", "run-p5-i6.service", "ab" * 32, f"libpod-{'0' * 64}.scope")
-        wide = ("app-code-5.scope", "tab(x).scope", "session-2.scope", "kitty.service", "ab" * 31, f"libpod-{'0' * 63}.scope", "tab(5).scope.d", "xtab(5).scope", "libpod-conmon-" + "0" * 64 + ".scope")
+        own = ("tab(5).scope", "tmux-spawn-1b2c-3d.scope", "vte-spawn-1b2c-3d.scope", "run-r12ab.scope", "run-p5-i6.service", "ab" * 32, f"libpod-{'0' * 64}.scope", f"docker-{'0' * 64}.scope",
+               f"libpod-{'0' * 64}.scope/container")
+        wide = ("app-code-5.scope", "tab(x).scope", "session-2.scope", "kitty.service", "ab" * 31, f"libpod-{'0' * 63}.scope", "tab(5).scope.d", "xtab(5).scope", "libpod-conmon-" + "0" * 64 + ".scope",
+                "app-code-5.scope/container", "container")
         for i, name in enumerate(own + wide):
             self.m.session(i + 1, i + 10, f"/{i}/{name}")
         self.sampler.tick()
@@ -601,7 +603,7 @@ class Records(Base):
         self.tick()
         self.sampler.write()    # also when the next write did not see it
         self.assertEqual(self.ask()["coverage"]["wide_sessions"], [sid(1), *(sid(n) for n in range(len(own) + 1, len(own + wide) + 1))])
-        self.assertIn(f"Their cgroup may hold other programs too, an editor for example: {sid(1)[:8]}, {sid(7)[:8]}, ", self.run_it("resources"))
+        self.assertIn(f"Their cgroup may hold other programs too, an editor for example: {sid(1)[:8]}, {sid(len(own) + 1)[:8]}, ", self.run_it("resources"))
 
     def test_the_folder_of_a_session_is_the_first_one_that_it_says(self):
         for cwd, kept in ((7, ""), ("/first", "/first"), ("/second", "/first")):
@@ -780,9 +782,14 @@ class Writing(Base):
         self.sampler.write()
         for path in self.ledger.parent.glob("meter.db*"):
             path.unlink()
-        self.work(1, cpu=2)
+        self.m.use(TAB, cpu=2)
+        self.m.end(10)    # and the session ends before anybody writes there
+        self.tick()
         self.assertTrue(self.sampler.write())
-        self.assertEqual(self.values("session"), {sid(1): 2})
+        self.assertEqual((self.values("session"), self.query("SELECT id, cwd FROM watched")), ({sid(1): 2}, [(sid(1), "/work/api")]))
+        self.tick()
+        self.assertTrue(self.sampler.write())
+        self.assertEqual(self.sampler.watched, {})
 
     def test_a_ledger_of_a_newer_version_ends_it(self):
         self.work(1)
@@ -1198,11 +1205,13 @@ class MadeUp(Base):
 
     def put(self, key, cores, start=0, seconds=60, step=1, cwd="/work/api", **used):
         """Some minutes in a row of a session, or of several that share a cgroup: the cores of each, from a minute after 08:00. A list
-        in them: the intervals of that minute."""
+        in them: the intervals of that minute, None where it was not there."""
         key = " ".join(sid(n) for n in key) if isinstance(key, tuple) else sid(key) if isinstance(key, int) else key
         for i, value in enumerate(cores):
             parts = value if isinstance(value, list) else [value]
             for j, x in enumerate(parts):
+                if x is None:
+                    continue
                 ms = round(seconds * 1000 / len(parts))
                 at = round((T0 - 7200 + 60 * (start + i * step)) * 1000) + (j + 1) * ms - 1
                 figures = {"read": 0, "wrote": 0, "wait": 0, "ram": GB, "swap": 0, **used}
@@ -1281,7 +1290,7 @@ class Answers(MadeUp):
             self.assertEqual(data["thresholds"], {"active_cores": 0.1, "relaxed_under_cores": 0.5, "intense_over_cores": 1.5, "disk_over_mb_per_second": 100})
             self.assertEqual((data["rows"][0]["intense_seconds"], data["rows"][0]["disk_hard_seconds"]), (60, 0))
             self.assertEqual(self.one("--cores", "1,4", "--disk", "50")["disk_hard_seconds"], 60)    # the option wins
-        for argv in (("--cores", "4,1"), ("--cores", "1"), ("--cores", "1,2,3"), ("--cores", "nan,inf"), ("--cores", "-1,2"), ("--cores", "a,b"), ("--disk", "x"), ("--disk", "-5"), ("--disk", "1e3")):
+        for argv in (("--cores", "4,1"), ("--cores", "1"), ("--cores", "1,2,3"), ("--cores", "nan,inf"), ("--cores=-1,2",), ("--cores", "a,b"), ("--disk", "x"), ("--disk=-5",), ("--disk", "1e3")):
             self.run_it("resources", *argv, code=2)
             self.assertIn("is not", self.stderr)
         with mock.patch.dict(os.environ, CLAUDE_METER_CORES="many"):
@@ -1298,6 +1307,14 @@ class Answers(MadeUp):
         self.assertEqual((row["longest_intense_seconds"], row["intense_seconds"]), (240, 610))
         self.assertEqual(self.one("--since", "2026-03-02 08:09")["longest_intense_seconds"], 190)
 
+    def test_the_longest_stretch_of_intervals(self):
+        self.put(1, [[5] * 6] * 3 + [[5, 1, 5, 5, None, 5]])
+        self.save()
+        self.assertEqual(self.ask("--by", "sample")["machine"]["longest_intense_seconds"], 190)
+        for spans, most in (([(10_000, 10_000), (20_900, 10_000), (31_950, 10_000)], 20_000),    # the clock was adjusted
+                            ([(10_000, 10_000), (19_200, 10_000)], 20_000), ([(1000, 1000), (3000, 1000), (4000, 1000)], 2000)):
+            self.assertEqual(cm.longest_stretch(spans, True), most)
+
     def test_one_intense_minute_in_two_idle_days(self):
         self.put(1, [0.02] * 2000 + [5] + [0.02] * 800)
         self.clock.time = T0 - 7200 + 2801 * 60
@@ -1307,20 +1324,59 @@ class Answers(MadeUp):
                          ("mostly idle, intense when it works", 5, 60, 0.04, 0.04))
 
     def test_a_project_with_two_sessions_in_the_same_minute(self):
-        """Together they are one: the time is the same time, and what they use adds up."""
-        self.put(1, [1, 3, 3], read=10 * MB)
-        self.put(2, [2, 2], start=1, seconds=30, wrote=40 * MB)
+        """Together they are what one cgroup with both would have shown: the second one is there for half of two minutes."""
+        self.put(1, [1, [3, 3], [3, 3]], read=5 * MB)
+        self.put(2, [[None, 2], [None, 2]], start=1, wrote=40 * MB)
         self.save()
-        row = self.one("--by", "project")
+        row = self.one("--by", "project", "--cores", "1,3.9")
         self.assertEqual((row["project"], row["sessions"], row["observed_seconds"], row["cpu_seconds"]), ("/work/api", 2, 180, 60 * 7 + 30 * 4))
-        self.assertEqual((row["p50_cores"], row["p95_cores"], row["peak_cores"], row["intense_seconds"], row["longest_intense_seconds"]), (5, 5, 5, 120, 120))
-        self.assertEqual((row["ram_max_bytes"], row["ram_average_bytes"], row["disk_read_bytes"], row["disk_written_bytes"]), (2 * GB, round(5 * GB / 3), 30 * MB, 80 * MB))
-        self.assertEqual(row["disk_peak_bytes_per_second"], round(10 * MB / 60 + 40 * MB / 30))
+        self.assertEqual((row["p50_cores"], row["p95_cores"], row["peak_cores"], row["intense_seconds"], row["longest_intense_seconds"]), (4, 4, 4, 120, 120))
+        self.assertEqual((row["ram_max_bytes"], row["ram_average_bytes"], row["disk_read_bytes"], row["disk_written_bytes"]), (1.5 * GB, round(4 * GB / 3), 25 * MB, 80 * MB))
+        self.assertEqual(row["disk_peak_bytes_per_second"], round(40 * MB / 30))
         self.assertTrue(row["peak_is_lower_bound"])
         self.assertIn("The peak of a row with several sessions can be higher", self.run_it("resources", "--by", "project"))
         self.assertEqual({r["peak_is_lower_bound"] for r in self.ask("--by", "session")["rows"]}, {False})
         by_minute = self.ask("--by", "minute")["rows"]
         self.assertEqual([(r["minute"][11:16], r["sessions"], r["peak_is_lower_bound"]) for r in by_minute], [("08:02", 2, True), ("08:01", 2, True), ("08:00", 1, False)])
+
+    def test_two_sessions_that_follow_each_other_in_a_minute_are_not_two_at_once(self):
+        """After a /clear: 30 seconds of each one, with 3 cores and 1 GB."""
+        def figures():
+            row = self.one("--by", "project", "--project", "/work/api")
+            return tuple(row[k] for k in ("observed_seconds", "p50_cores", "peak_cores", "class", "ram_max_bytes", "ram_average_bytes", "disk_hard_seconds"))
+
+        self.put(1, [[3, None]], read=1200 * MB)    # 40 MB/s
+        self.put(2, [[None, 3]], read=1200 * MB)
+        self.save()
+        self.assertEqual(figures(), (60, 3, 3, "medium", GB, GB, 0))
+        with contextlib.closing(sqlite3.connect(self.ledger)) as db, db:    # without the machine nobody can tell: the greatest of theirs
+            db.execute("DELETE FROM minutes WHERE owner = (SELECT n FROM owners WHERE key = '')")
+        self.assertEqual(figures()[:3], (30, 6, 6))
+        self.setUp()
+        self.put(1, [[3, None, None]], read=None, wrote=None)    # and with another project between them
+        self.put(2, [[None, None, 3]], ram=None)
+        self.put(3, [[1, 1, 1]], cwd="/work/web")
+        self.save()
+        self.assertEqual(figures(), (40, 3, 3, "medium", GB, GB, 0))
+        self.setUp()
+        self.put(1, [[3, None]])
+        self.put(2, [[None, 3]])
+        self.put(4, [[1, 1]])    # and one that is there all the time
+        self.save()
+        self.assertEqual(figures(), (60, 4, 4, "medium", 2 * GB, 2 * GB, 0))
+
+    def test_two_sessions_that_follow_each_other_in_an_hour_without_its_minutes(self):
+        self.put(1, [3] * 30)
+        self.put(2, [3] * 30, start=30)
+        self.save(others=1)
+        self.clock.time += 91 * 86400
+        with contextlib.closing(cm.connect(cm.Places(), True)) as db, cm.transaction(db):
+            cm.prune(db, round(self.clock.time * 1000))
+        for by in ("project", "day", "project,hour"):
+            data = self.ask("--by", by)
+            row, = data["rows"]
+            self.assertEqual([row[k] for k in ("observed_seconds", "average_cores", "highest_minute_cores", "peak_cores", "ram_average_bytes", "ram_max_bytes", "class")], [3600, 3, 3, 3, GB, GB, None], by)
+            self.assertEqual(data["machine"]["observed_seconds"], 3600)
 
     def test_the_peak_of_two_sessions_is_the_greatest_that_is_sure(self):
         self.put(1, [[1, 1, 7], 2])
@@ -1609,6 +1665,20 @@ class Ledgers(MadeUp):
         self.assertEqual(self.ask("--chain", sid(1))["filters"]["chain"], first)
         self.assertEqual(self.values("session", "cpu_seconds", "--chain", sid(1), "--session", sid(4)), {})
         self.assertEqual(self.query("SELECT count(*) FROM handoffs"), [(1,)])
+
+    def test_a_session_without_its_row_has_an_unknown_folder(self):
+        """The file of the ledger was replaced just before it ended."""
+        self.put(1, [1])
+        self.put((1, 2), [2], start=1)
+        self.save()
+        with contextlib.closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("DELETE FROM watched")
+        for by in cm.RESOURCE_KEYS:
+            self.run_it("resources", "--by", by)
+        self.assertEqual(self.values("project"), {None: 180})
+        row = next(r for r in self.ask("--by", "session")["rows"] if not r["shared"])
+        self.assertEqual((row["session"], row["project"], row["chain"], row["cpu_seconds"]), (sid(1), None, sid(1)[:8], 60))
+        self.assertEqual(self.values("session", "cpu_seconds", "--chain", sid(2)), {(1, 2): 120})
 
     def test_a_shared_cgroup_of_two_chains(self):
         self.put((1, 2), [1])

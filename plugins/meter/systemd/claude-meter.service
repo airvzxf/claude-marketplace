@@ -1,0 +1,9 @@
+[Unit]
+Description=Read the token usage of Claude Code before its transcripts are deleted
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-meter ingest --quiet
+TimeoutStartSec=30min
+Nice=19
+IOSchedulingClass=idle

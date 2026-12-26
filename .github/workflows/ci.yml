@@ -123,7 +123,7 @@ jobs:
       - name: The Python tools compile and answer --help
         run: |
           set -euo pipefail
-          for tool in plugins/sessions/bin/claude-sessions tools/handoff-watch/handoff-watch; do
+          for tool in plugins/sessions/bin/claude-sessions plugins/meter/bin/claude-meter tools/handoff-watch/handoff-watch; do
             PYTHONDONTWRITEBYTECODE=1 python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$tool"
             python3 "$tool" --help >/dev/null
           done

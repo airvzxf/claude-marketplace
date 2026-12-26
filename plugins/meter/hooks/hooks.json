@@ -1,6 +1,11 @@
 {
-  "description": "After a heavy command, says once an hour that `claude-meter run` makes the next ones yield to the rest of the machine.",
+  "description": "After a heavy command, says once an hour that `claude-meter run` makes the next ones yield to the rest of the machine. While the owner has the machine reserved, says so with each message.",
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [{ "type": "command", "command": "[ -z \"$XDG_RUNTIME_DIR\" ] || [ ! -f \"$XDG_RUNTIME_DIR/claude-meter/reserve.json\" ] || python3 -IS \"${CLAUDE_PLUGIN_ROOT}/hooks/reserved.py\" 2>/dev/null || true", "timeout": 5 }]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Bash",

@@ -232,6 +232,145 @@ Claude Code gets the command and a skill for the host's side from the plugin. To
 ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/agent-box/bin/agent-box ~/.local/bin/
 ```
 
+## meter
+
+Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates.
+
+```
+$ claude-meter --by project,account
+2026-12-19 02:42 → 2026-12-26 02:42 · by project, account
+
+project          account    resp  input  write   read  output     USD  share    ~W%
+~/projects/api   work        773  16.2k   4.8M   253M    1.0M  109.76    47%   ~33%
+~/projects/web   work        458   9.5k   2.8M  88.9M    597k   51.80    22%   ~16%
+~/projects/docs  personal    389   8.0k   2.4M  33.3M    541k   36.80    16%   ~11%
+~/projects/web   personal    208   4.4k   1.2M  58.3M    279k   27.24    12%  ~8.3%
+~/projects/api   unknown      75   1.4k   471k   6.7M    105k    7.20     3%      -
+total                      1,903  39.4k  11.7M   440M    2.5M  232.80   100%      -
+
+Data since 2026-11-25 10:02.
+USD is the equivalent at API prices. By how its account is known: 74% measured, 23% inferred, 3% unknown.
+Every response has a price.
+~W% is an estimate of the points of the weekly limit, only for rows of one account.
+Outside the ledger: work: 65 points measured, ~49 explained by the ledger, in the 7 days with readings and a rate.
+No sign of usage outside the ledger: personal, in the 7 days with readings and a rate.
+Transcripts read 2026-12-26 02:42 (just now).
+```
+
+- **Ask Claude**: "which project used the most this week?", "how much did this session use?". The plugin's skill runs the command with the right filters.
+- **`claude-meter`** (`claude-meter report`): the last 7 days by project. `--by` takes one or several of `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`; a session and a chain have a second line with their project, when they started and, for a chain, which can go from one project to another, the project with most of its USD and the title of its newest handoff.
+- **The range**: `--since` and `--until`, in local time: `2h`, `2d` or `1w` ago, `today`, `yesterday`, `monday`, `2026-12-20`, `"2026-12-20 18:00"`, or `--since all`. A day in `--until` counts whole.
+- **The filters**: `--account`, `--project` (a path, or the name of its folder), `--folder`, `--session`, `--chain` (any of its sessions) and `--model`. `--sort`, `--top` and `--json` do the rest.
+- **`claude-meter status`** says since when there is data, how big the ledger is, when it was last read and whether the timer is on; **`claude-meter ingest`** only reads what changed. A report does that first by itself.
+
+### What each figure is
+
+- **Tokens** are measured: what each response says it used, once, also when a transcript repeats it or a forked session copies it. `write` and `read` are of the prompt cache. The requests of the subagents count for their session.
+- **USD** is the equivalent at API prices, never what you paid: a subscription is not billed by the token. The ledger keeps the tokens and works the price out each time, so a corrected price list corrects the past. A model that is not in the list has no price: its tokens count, its cost does not, and the report says so.
+- **The account** is *measured* when the request itself says it, *inferred* when it comes from the nearest response of the session that does, or from the account that opened the session, and *unknown* otherwise. Subagents, `claude -p` and older versions of Claude Code do not say it. An account you save later with [`claude-account`](#command-line-tools) corrects the past too.
+- **The project** is the top of the git repository where the session started (the main one, for a linked worktree), or that folder outside a repository. An [`agent-box`](#agent-box) box counts for the project it works on. It is kept, so it stays after you move or delete the folder.
+- **`~W%`** is an estimate of the points of the weekly limit, and it needs the history that [`claude-usage`](#command-line-tools) keeps. Each day has a rate, how many points the account used per USD in the week before and the week after: the median of its days by their USD or, when fewer than three of them can tell, that of all the accounts. It shows for 24 hours or more, and for rows of one account: the percents of two accounts are of two limits, and do not add up. It can go over 100%: each reset starts the limit again, and a range can hold several. An account with more than 5% of the USD of a row in days without a rate has no percent there. When an account really used many more points than the ledger explains (another machine, claude.ai), a line says so, and no project takes the blame.
+
+### Where it comes from and where it is kept
+
+It reads Claude Code's transcripts (those of the boxes too), the name and id of the accounts in `claude-account`, which session went on with which in the names of the handoffs, and the history of `claude-usage`. It never writes there. The first are undocumented: a field that is not as expected counts as missing, a line is skipped only without an id, a session, a time or a usage, and the report says how many of each there were.
+
+The ledger is an SQLite file, `~/.local/share/claude-meter/meter.db` (`CLAUDE_METER_DIR` changes the folder), that only you can read. It holds numbers, ids, times, paths and names (of models, accounts, and the types of agent, skills and plugins that asked): no text of a prompt, an answer or a title, and no e-mail address. Nothing leaves the machine, and nothing in the program deletes a response. A month of heavy use, 3 GB of transcripts, takes it under half a minute the first time; after that it reads only the files that changed.
+
+Claude gets the command and the skill from the plugin. To use it from your terminal, link it into your `PATH`:
+
+```
+/plugin install meter --marketplace airvzxf/claude-marketplace
+ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/meter/bin/claude-meter ~/.local/bin/
+```
+
+What is deleted before it is read is lost, so on Linux let a systemd user timer read it every day. It runs that link, and the copies outlive an update of the plugin:
+
+```
+mkdir -p ~/.config/systemd/user
+cp ~/.claude/plugins/marketplaces/airvzxf/plugins/meter/systemd/claude-meter.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now claude-meter.timer
+```
+
+`systemctl --user disable --now claude-meter.timer` turns it off. It needs Python 3.9 or newer, on Linux or macOS.
+
+### The JSON
+
+`--json` prints one object, and its fields are a contract: `schema` goes up when one changes its meaning or goes away. A new one can come at any time. Tokens are whole numbers. A time is `{"epoch": 1798250596.123, "iso": "2026-12-25T20:03:16-06:00"}`. An error prints nothing there: it goes to standard error, with exit status 2 for a wrong option and 1 for anything else.
+
+**`claude-meter report --json`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `schema` | number | `1` |
+| `version` | text | that of `claude-meter` |
+| `usd_is` | text | what the USD are: the equivalent at API prices |
+| `range` | object | `since` and `until`, two times; `until` is not in the range |
+| `by` | list of texts | the keys of the rows |
+| `filters` | object | `account`, `project`, `folder`, `session`, `chain` and `model`, as they were understood; null the ones not given |
+| `sort` | text | `usd`, `tokens`, `output` or `time` |
+| `rows` | list of rows | below |
+| `more` | number | how many rows `--top` left out |
+| `total` | object | the figures of a row, of all the rows, also those left out |
+| `coverage` | object | below |
+
+**A row** has a field for each key in `by`: `project` and `folder` (the whole path, or `<owner>/<repo>` for a box whose project is not known), `session` (the whole id), `chain` (the first 8 characters of its first session), `account`, `model`, `day` and `week` (`2026-12-21`, the Monday). `project`, `folder`, `account` and `model` are null when nobody knows. With `session`, it also has `project`, `chain`, `start` and `end`; with `chain`, `project` (the one with most of the USD of the row), `sessions` (how many), `start`, `end` and `title` (of its newest handoff; null without one): these are of the whole session or chain, whatever the range. Then come its figures, which `total` has too:
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `responses` | number | how many |
+| `input` | number | tokens out of the cache |
+| `cache_write_5m` | number | tokens written to the cache for 5 minutes |
+| `cache_write_1h` | number | tokens written to the cache for an hour |
+| `cache_read` | number | tokens read from the cache |
+| `output` | number | tokens |
+| `web_searches` | number | how many |
+| `usd` | number | the equivalent at API prices; null when no response has a price |
+| `share` | number | percent of the USD of `total`; null without `usd`, or when the total is 0 |
+| `responses_without_price` | number | how many, whose cost is not in `usd` |
+| `accounts` | list | the names of its accounts, and a null when some is unknown |
+| `weekly_percent` | object | account → estimated points of its weekly limit, null for one with more than 5% of its USD of the row in days without a rate; the whole of it is null without any (`coverage.weekly_percent` says why) |
+
+**`coverage`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `first_response` | time | since when there is data; null when the ledger is empty |
+| `starts_before_data` | true or false | whether the range starts before that |
+| `usd_by_account_basis` | object | the USD whose account is `measured`, `inferred` and `unknown` |
+| `responses_without_price` | number | how many |
+| `models_without_price` | object | model → how many responses |
+| `weekly_percent` | object | `estimated` (true or false), `why_not` (text; null when it is), `days_without_rate` (list of days) and `rate_of_all_accounts` (list of the accounts that have too few days of their own) |
+| `outside_the_ledger` | list | for each account with days that have a reading and a rate: `account`, `days` (how many), `points_measured`, `points_explained` and `outside` (true when the first are clearly more); null when it was not worked out, as `why_not` says |
+| `ambiguous_handoff_ids` | number | ids of handoffs that are of two sessions, and join nothing |
+| `lines_lost` | number | lines of the transcripts that could not be used |
+| `fields_ignored` | number | fields of the transcripts that were not of their type |
+| `last_read` | time | when the transcripts were read; null if never |
+| `refreshed` | true or false | whether this command read them |
+| `note` | text | why it did not, when it was asked to, or that a read did not end and some usage has no account or project yet; null otherwise |
+
+**`claude-meter status --json`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `schema` | number | `1` |
+| `version` | text | that of `claude-meter` |
+| `ledger` | text | the path of the file |
+| `bytes` | number | its size |
+| `responses` | number | how many |
+| `first_response` | time | null when the ledger is empty |
+| `last_response` | time | null when the ledger is empty |
+| `sessions` | number | how many |
+| `projects` | number | how many |
+| `accounts` | list | `account` (null for the unknown), `responses`, and how many of them are `measured`, `inferred` and `unknown` |
+| `last_read` | time | null if never |
+| `timer` | text | `active`, `inactive` or another word of systemd; null when it does not answer |
+| `cleanup_days` | number | after how many days Claude Code deletes a transcript |
+| `late` | true or false | whether the last read is older than half of that |
+
+`claude-meter ingest --json` prints `schema`, `read`, `unchanged` and `unreadable` (files), `new` and `updated` (responses), `lines_lost`, `fields_ignored` and `seconds`, of that run.
+
 ## Command-line tools
 
 Standalone commands in `tools/`, not plugins: link them into your `PATH` from a clone (`ln -s "$PWD/tools/<tool>/<tool>" ~/.local/bin/`), or take a release archive (`<tool>-vX.Y.Z`) from the [releases](https://github.com/airvzxf/claude-marketplace/releases).
@@ -246,7 +385,7 @@ Standalone commands in `tools/`, not plugins: link them into your `PATH` from a 
 
 ## Releases
 
-Claude Code takes updates from the `version` in each plugin's `plugin.json` and in `.claude-plugin/marketplace.json`, not from tags: bump both together (CI checks they match). For `sessions`, also bump `VERSION` in `plugins/sessions/bin/claude-sessions`: the unit tests (`python3 -m unittest discover -s tests`, which also run the tools in a throwaway `HOME` and test how `claude-usage` reads its windows and schedules the keep-alive) check it matches. Each release is also a signed tag, `<plugin>-vX.Y.Z`, on the merge commit in `main`. A tool in `tools/` is released the same way, as `<tool>-vX.Y.Z`, after bumping the `VERSION=` line of its script (its `--version` prints it):
+Claude Code takes updates from the `version` in each plugin's `plugin.json` and in `.claude-plugin/marketplace.json`, not from tags: bump both together (CI checks they match). For `sessions` and `meter`, also bump `VERSION` in `plugins/sessions/bin/claude-sessions` or `plugins/meter/bin/claude-meter`: the unit tests (`python3 -m unittest discover -s tests`, which also run the tools in a throwaway `HOME` and test how `claude-usage` reads its windows and schedules the keep-alive) check it matches. Each release is also a signed tag, `<plugin>-vX.Y.Z`, on the merge commit in `main`. A tool in `tools/` is released the same way, as `<tool>-vX.Y.Z`, after bumping the `VERSION=` line of its script (its `--version` prints it):
 
 ```
 git fetch origin

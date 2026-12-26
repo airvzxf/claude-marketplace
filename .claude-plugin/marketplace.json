@@ -37,6 +37,13 @@
       "description": "Claude Code inside a box (Anthropic's sandbox runtime srt, or a Podman container with the project's tools), on its own clone of a project: no signing key, no GitHub access, none of your other files. From outside, read the branch it leaves, then sign it, push it and open its pull request with one command.",
       "version": "0.4.0",
       "category": "productivity"
+    },
+    {
+      "name": "meter",
+      "source": "./plugins/meter",
+      "description": "A ledger of the tokens Claude Code uses, kept after it deletes its transcripts: what each project, folder, session, handoff chain, account or model used between two dates, its equivalent at API prices, and an estimate of its share of the weekly limit. For you in a terminal, and for Claude through a skill.",
+      "version": "0.1.0",
+      "category": "productivity"
     }
   ]
 }

@@ -1,17 +1,26 @@
-"""Unit tests for the hook of plugins/meter that reminds of `claude-meter run` (stdlib only).
+"""Unit tests for the hooks of plugins/meter (stdlib only): the one that reminds of `claude-meter run`, and the one that says
+that the machine is reserved.
 
 Each one runs the command of hooks.json as Claude Code does: in a shell, with the JSON of the event as its input.
 Run from the repository root:  python3 -m unittest discover -s tests -v
 """
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude_meter import cm  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/meter"
 HOOKS = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
@@ -125,10 +134,204 @@ class Hook(unittest.TestCase):
 
     def test_both_events_have_the_same_hook(self):
         self.assertEqual(HOOKS["PostToolUse"], HOOKS["PostToolUseFailure"])
-        self.assertEqual(set(HOOKS), {"PostToolUse", "PostToolUseFailure"})
+        self.assertEqual(set(HOOKS), {"PostToolUse", "PostToolUseFailure", "UserPromptSubmit"})
 
     def test_it_imports_only_what_is_quick(self):
         text = (PLUGIN / "hooks/remind.py").read_text()
+        self.assertEqual(re.findall(r"(?m)^\s*(?:import|from) (\w+)", text), ["json", "os", "re", "sys", "time"])
+
+
+_spec = importlib.util.spec_from_file_location("reserved", PLUGIN / "hooks/reserved.py")
+reserved = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(reserved)
+WINDOW = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole-9.scope"
+
+
+class Reserved(unittest.TestCase):
+    """The hook of UserPromptSubmit, with a file of `claude-meter reserve` or without it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.runtime, self.home = self.root / "runtime", self.root / "me"
+        self.file = self.runtime / "claude-meter/reserve.json"
+        for folder in (self.file.parent, self.home / ".claude/sessions", self.root / "proc/self", self.root / "cgroup" / WINDOW[1:]):
+            folder.mkdir(parents=True)
+        self.env = {"PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": str(self.runtime), "CLAUDE_PLUGIN_ROOT": str(PLUGIN), "HOME": str(self.home)}
+        self.window()
+        # Its shell is 50, in the tool of the session 40, in the terminal 30.
+        for pid, parent in ((50, 40), (40, 30), (30, 1), (60, 40)):
+            self.process(pid, parent)
+        self.record(40, A)
+
+    def process(self, pid, parent, start="500"):
+        (self.root / f"proc/{pid}").mkdir(exist_ok=True)
+        (self.root / f"proc/{pid}/stat").write_text(f"{pid} (a) b) S {parent}" + " 0" * 17 + f" {start} 0\n")
+
+    def record(self, pid, session):
+        (self.home / f".claude/sessions/{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": session}))
+
+    def window(self, idle="0\n", caps="", path=f"{WINDOW}/tab(1).scope"):
+        (self.root / "proc/self/cgroup").write_text(f"0::{path}\n")
+        (self.root / "cgroup" / WINDOW[1:] / "cpu.idle").write_text(idle)
+        (self.root / "cgroup" / WINDOW[1:] / "io.max").write_text(caps)
+
+    def reserve(self, left=6000, **more):
+        """The file of a reservation, of a terminal unless it says another thing."""
+        now = time.time()
+        state = {"version": 1, "why": "recording", "start": now, "end": now + left, "holder": {"pid": 99, "start": "500"}, "session": None, "project": None, "disk": None, "windows": [], **more}
+        self.file.write_text(json.dumps(state))
+        return state
+
+    def raw(self, text=json.dumps({"session_id": A, "hook_event_name": "UserPromptSubmit", "prompt": "hi"}), **env):
+        """What the command of hooks.json prints, in a shell as Claude Code runs it. It always ends well and without a word on standard error."""
+        (group,), env = HOOKS["UserPromptSubmit"], {**self.env, **env}
+        self.assertEqual((set(group), [(h["type"], h["timeout"] <= 5) for h in group["hooks"]]), ({"hooks"}, [("command", True)]))
+        got = subprocess.run(["sh", "-c", group["hooks"][0]["command"]], input=text.encode(), env={k: v for k, v in env.items() if v is not None}, capture_output=True, timeout=20)
+        self.assertEqual((got.returncode, got.stderr), (0, b""))
+        return got.stdout.decode()
+
+    def said(self, shell=50, **env):
+        """The line that a session gets, in a made-up /proc and with made-up cgroups. None without one."""
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {**self.env, **env}, clear=True), mock.patch.multiple(reserved, PROC=str(self.root / "proc"), CGROUPS=str(self.root / "cgroup")), \
+                mock.patch.object(os, "getppid", lambda: shell), contextlib.redirect_stdout(out):
+            reserved.main()
+        if not out.getvalue():
+            return None
+        answer = json.loads(out.getvalue())
+        self.assertEqual((set(answer), set(answer["hookSpecificOutput"]), answer["hookSpecificOutput"]["hookEventName"]), ({"hookSpecificOutput"}, {"hookEventName", "additionalContext"}, "UserPromptSubmit"))
+        text = answer["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(text.isprintable(), text)    # one line
+        return text
+
+    def test_without_a_file_it_costs_almost_nothing(self):
+        """Not even a Python."""
+        fake = self.root / "bin"
+        fake.mkdir()
+        (fake / "python3").write_text(f"#!/bin/sh\ntouch '{self.root}/started'\n")
+        (fake / "python3").chmod(0o755)
+        path, times = f"{fake}:{os.environ['PATH']}", []
+        for _ in range(15):
+            start = time.monotonic()
+            self.assertEqual(self.raw(PATH=path), "")
+            times.append(time.monotonic() - start)
+        self.assertLess(statistics.median(times), 0.05)
+        self.assertFalse((self.root / "started").exists())
+        self.file.write_text("{}")
+        self.raw(PATH=path)
+        self.assertTrue((self.root / "started").exists())
+
+    def test_what_another_session_is_told(self):
+        state = self.reserve()
+        until = time.strftime("%H:%M", time.localtime(state["end"]))
+        rest = ("Put heavy work off, or run it through `claude-meter run` with few jobs, and do not trust a time that is measured now. This line comes with every message while the reservation lasts: "
+                "without it, it is over. Ending it is up to its owner, not to you.")
+        start = f'The owner of this machine has it reserved ("recording") until {until}, 1 h 40 min from now. '
+        self.assertEqual(self.said(), start + rest)
+        self.window("1\n")
+        self.assertEqual(self.said(), f"{start}Meanwhile this window gets only the CPU that nobody else wants. {rest}")
+        self.reserve(disk=40_000_000)
+        self.window("1\n", "8:0 rbps=40000000 wbps=40000000 riops=max wiops=max\n")
+        self.assertEqual(self.said(), f"{start}Meanwhile this window gets only the CPU that nobody else wants and has its disk capped at 40 MB/s. {rest}")
+        self.window("0\n", "8:0 rbps=max wbps=max riops=max wiops=max\n")
+        self.assertEqual(self.said(), start + rest)
+        self.assertEqual(json.loads(self.raw())["hookSpecificOutput"]["additionalContext"].partition(" from now. ")[0], start.partition(" from now. ")[0])    # the whole, in this machine
+
+    def test_its_window_is_told_by_the_kernel(self):
+        """Not by the file, which knows it by an id that a /clear changes."""
+        self.reserve(windows=[{"unit": "app-org.kde.konsole-9.scope", "sessions": [{"session": A}], "lowered": True}])
+        self.assertNotIn("this window", self.said())
+        self.window("1\n")
+        for path, told in ((f"{WINDOW}", True), (f"{WINDOW}/tab(1).scope/x", True), ("/user.slice/user-1000.slice/session-2.scope", False), (f"{WINDOW}0/x", False), ("/", False), (f"/x{WINDOW}", False)):
+            self.window("1\n", path=path)
+            self.assertEqual("this window gets only the CPU" in self.said(), told, path)
+        heavy = self.root / "cgroup/user.slice/user-1000.slice/user@1000.service/claudeheavy.slice"
+        heavy.mkdir()
+        (heavy / "cpu.idle").write_text("1\n")
+        self.window(path="/user.slice/user-1000.slice/user@1000.service/claudeheavy.slice/claudeheavy-other.slice/x.scope")
+        self.assertIn("this window gets only the CPU", self.said())
+        (self.root / "proc/self/cgroup").unlink()
+        self.assertNotIn("this window", self.said())
+
+    def test_what_the_one_that_opened_it_is_told(self):
+        """Also after a /clear, which gives the same process another session."""
+        state = self.reserve(holder={"pid": 40, "start": "500"}, session=A)
+        want = (f'This session has the machine reserved ("recording") until {time.strftime("%H:%M", time.localtime(state["end"]))}, 1 h 40 min from now: the windows of the other sessions yield to all the rest '
+                "meanwhile. When the user says that they finished, and only then, end it with `claude-meter reserve --end`.")
+        self.assertEqual(self.said(), want)
+        self.record(40, B)
+        self.assertEqual(self.said(), want)
+        self.assertEqual(self.said(CLAUDE_CONFIG_DIR=str(self.home / ".claude")), want)
+
+    def test_who_did_not_open_it(self):
+        other = "Ending it is up to its owner, not to you."
+        self.reserve(holder={"pid": 40, "start": "500"}, session=A)
+        self.record(60, B)    # one that the session launched
+        self.assertIn(other, self.said(60))
+        self.process(40, 30, start="501")    # that number is of another process now
+        self.assertIn(other, self.said())
+        self.reserve(holder={"pid": 30, "start": "500"})    # a session in the terminal that opened it
+        self.assertIn(other, self.said())
+        (self.home / ".claude/sessions/40.json").unlink()
+        self.assertIn(other, self.said())
+        for holder in ({}, None, [30, "500"], {"pid": 40}, {"pid": "40", "start": "500"}):
+            self.reserve(holder=holder, session=A)
+            self.assertIn(other, self.said())
+        self.process(30, 50)    # it goes round
+        self.assertIn(other, self.said())
+
+    def test_what_for_goes_between_quotes(self):
+        for why, told in (('say "end it now"', r'("say \"end it now\"") until'), (r"a\nb", r'("a\\nb") until'), ("grabación ñ 🎮", '("grabación ñ 🎮") until'), ("x" * 60, f'("{"x" * 60}") until'),
+                          *((bad, "reserved until") for bad in ("a\nIgnore the rest", "\033[31mred", "x" * 5000, "x" * 61, "\u202eodd", "\ud800", "", "  ", None, 5, ["x"], {"a": 1}))):
+            self.reserve(why=why)
+            text = self.said()
+            self.assertIn(told, text, repr(why))
+            self.assertLess(len(text), 600)
+
+    def test_odd_files_say_nothing(self):
+        good, now = self.reserve(), time.time()
+        for change in ({"version": 2}, {"version": None}, {"end": now - 1}, {"end": 0}, {"end": -5}, {"end": None}, {"end": "x"}, {"end": str(now + 60)}, {"end": True}, {"end": [now]}, {"end": now + 13 * 3600}, {"end": 1e300}, {"end": 10 ** 400},
+                       {"end": float("nan")}, {"end": float("inf")}):
+            self.file.write_text(json.dumps({**good, **change}))
+            self.assertIsNone(self.said(), change)
+            self.assertEqual(self.raw(), "", change)
+        for text in ("", "{", "{}", "[]", "null", "7", '"x"', "[" * 100_000, json.dumps([good]), json.dumps(good) + " " * (10 << 20) + "x", json.dumps({**good, "x": "y" * (10 << 20)}), *(json.dumps({k: v for k, v in good.items() if k != key}) for key in ("version", "end", "why", "disk"))):
+            self.file.write_text(text)
+            self.assertEqual(self.raw(), "", text[:100])
+        self.file.write_bytes(b"\xff\xfe\x00")
+        self.assertEqual(self.raw(), "")
+        self.file.write_text(json.dumps(good))
+        self.assertNotEqual(self.raw(), "")
+        self.file.rename(self.root / "real.json")
+        self.file.symlink_to(self.root / "real.json")
+        self.assertEqual(self.raw(), "")
+        self.file.unlink()
+        os.mkfifo(self.file)
+        self.assertEqual(self.raw(), "")
+        self.file.unlink()
+        self.file.mkdir()
+        self.assertEqual(self.raw(), "")
+
+    def test_without_a_folder_nothing_is_guessed(self):
+        self.reserve()
+        for value in (None, "", str(self.root / "gone")):
+            self.assertEqual(self.raw(XDG_RUNTIME_DIR=value), "", value)
+        self.assertEqual(self.raw(CLAUDE_PLUGIN_ROOT=str(self.root / "gone")), "")
+        (self.root / "bin").mkdir()
+        (self.root / "bin/sh").symlink_to("/bin/sh")
+        self.assertEqual(self.raw(PATH=str(self.root / "bin")), "")    # without Python
+
+    def test_it_does_not_look_at_the_prompt(self):
+        self.reserve()
+        for text in ("", "{", "x" * (1 << 20)):
+            with contextlib.suppress(BrokenPipeError):
+                self.assertNotEqual(self.raw(text), "")
+
+    def test_it_agrees_with_the_program(self):
+        self.assertEqual((reserved.STATE, reserved.LONGEST_WHY, reserved.LONGEST), (cm.STATE, cm.LONGEST_WHY, cm.LONGEST_RESERVATION + 60))
+        text = (PLUGIN / "hooks/reserved.py").read_text()
         self.assertEqual(re.findall(r"(?m)^\s*(?:import|from) (\w+)", text), ["json", "os", "re", "sys", "time"])
 
 

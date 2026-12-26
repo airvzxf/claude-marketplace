@@ -12,7 +12,8 @@ from __future__ import annotations
 
 __doc__ = """claude-meter: a ledger of what Claude Code uses, kept for good: the tokens and,
 with its sampler on, the CPU, memory and disk. It also runs heavy work so that it
-yields to the rest of the machine, and tells how fast a program is.
+yields to the rest of the machine, tells how fast a program is, and reserves the
+machine for its owner for a while.
 
 Claude Code deletes its transcripts after about 30 days. This keeps their numbers
 in a local SQLite file and tells what each project, folder, session, handoff
@@ -32,6 +33,7 @@ sessions used of this machine: that is known only from the day the sampler is on
   claude-meter status              the ledger itself: how big, since when, last read
   claude-meter run -- make -j8     a command that yields to all the rest (--help)
   claude-meter bench --a './old' --b './new'   which one is faster, if any (--help)
+  claude-meter reserve --for 2h    until then, the other sessions yield (--help)
 
 T, in --since and --until, in local time: 90m, 2h, 2d or 1w (that long ago, a day
 is 24 hours), today, yesterday, monday (this week's), 2026-12-20,
@@ -70,8 +72,11 @@ so every field is read defensively.
 
 Apart from reading, and from its ledger, the sampler does one thing: it stops the
 slices of systemd that `run` made for a session (claudeheavy-<its id>.slice) when
-nothing ran in them for an hour. It never touches a process, a cgroup or a unit
-that this program did not make, nor a priority or a limit.
+nothing ran in them for an hour. Neither it nor `run` touches a process, a cgroup
+or a unit that this program did not make, nor its priority or its limits. Only
+`reserve` does, and only its owner asks for that: until it ends, the CPU weight of
+the windows of the other sessions and, with --disk, a cap on the disk of those and
+of the slice of `run`. Then each one gets back what it had.
 
 To read them every day, so that no transcript goes before it is read (Linux):
   d=~/.claude/plugins/marketplaces/airvzxf/plugins/meter
@@ -103,6 +108,7 @@ import random
 import re
 import resource
 import select
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -115,7 +121,7 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 SCHEMA = 2                    # PRAGMA user_version of the ledger
 MAX_LINE = 64 << 20           # real ones reach some MB
 MAX_COUNT = 10 ** 12          # tokens in one response: far above any real number
@@ -1358,16 +1364,21 @@ def slices_lock(places: Places, how: int, wait: float):
     return locked(f"{places.runtime}/claude-meter/slices.lock", wait, how)
 
 
+def told(wait: float, *command: str) -> tuple[str, str | None]:
+    """What a command of systemd prints, and why it failed: None when it did not."""
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(0.1, wait))
+    except subprocess.TimeoutExpired:
+        return "", f"{command[0]} did not answer in time"
+    except OSError as e:
+        return "", f"{command[0]}: {e.strerror}"
+    said = done.stderr.decode("utf-8", "replace").strip().splitlines()
+    return done.stdout.decode("utf-8", "replace"), f"{command[0]}: {said[-1] if said else f'exit status {done.returncode}'}" if done.returncode else None
+
+
 def ask(wait: float, *command: str) -> str | None:
     """Ask systemd for something: why it could not be, None when it could."""
-    try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=max(0.1, wait))
-    except subprocess.TimeoutExpired:
-        return f"{command[0]} did not answer in time"
-    except OSError as e:
-        return f"{command[0]}: {e.strerror}"
-    said = done.stderr.decode("utf-8", "replace").strip().splitlines()
-    return f"{command[0]}: {said[-1] if said else f'exit status {done.returncode}'}" if done.returncode else None
+    return told(wait, *command)[1]
 
 
 # ---------------------------------------------------------------- the sampler: minutes and hours
@@ -1508,6 +1519,10 @@ class Clock:
     def steady(self) -> float:
         """It does not count the time that the machine sleeps."""
         return time.monotonic()
+
+    def boot(self) -> float:
+        """It does count it, and nobody can set it back."""
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
 
     def wait(self, seconds: float) -> bool:
         """Whether a signal to end came meanwhile."""
@@ -2919,19 +2934,21 @@ def render(data: dict, places: Places, width: int, now: float) -> str:
     return "\n".join([*out, *notes(coverage_lines(data, now), width)])
 
 
+def wrapped(line: str, width: int) -> list[str]:
+    """A line in the width of the terminal: what follows of an indented one goes further in."""
+    start, out, row = "  " if line.startswith("  ") else "", [], ""
+    for word in line[len(start):].split(" "):    # not textwrap: a wide character takes two columns
+        if row and dwidth(row) + 1 + dwidth(word) > width:
+            out.append(clip(row, width))
+            row = f"{start * 2}{word}"
+        else:
+            row = f"{row} {word}" if row else f"{start}{word}"
+    return [*out, clip(row, width)]
+
+
 def notes(lines_: list[tuple[str, bool]], width: int) -> list[str]:
     """The lines under a table, each one with whether it is a warning, in the width of the terminal."""
-    out = []
-    for line, warns in lines_:
-        words, row = line.split(" "), ""
-        for word in words:    # not textwrap: a wide character takes two columns
-            if row and dwidth(row) + 1 + dwidth(word) > width:
-                out.append(C.w("33" if warns else "90", clip(row, width)))
-                row = word
-            else:
-                row = f"{row} {word}" if row else word
-        out.append(C.w("33" if warns else "90", clip(row, width)))
-    return out
+    return [C.w("33" if warns else "90", row) for line, warns in lines_ for row in wrapped(line, width)]
 
 
 def size(n: float | None) -> str:
@@ -3142,7 +3159,7 @@ ASKING, MOVING = 5, 2         # seconds: the most that a command waits for syste
 
 
 class Unable(Exception):
-    """Why a command cannot yield to all the rest."""
+    """Why a command, or a window, cannot yield to all the rest."""
 
 
 def session_here(places: Places) -> str | None:
@@ -3408,6 +3425,7 @@ class Rep(NamedTuple):
     mhz: int | None
     celsius: float | None
     clean: bool = True
+    reserved: bool = False    # the machine was, at some moment of it
 
 
 def outside(before: Moment, now: Moment) -> float:
@@ -3423,32 +3441,34 @@ def repeat(host: Host, name: str, line: str, setup: str | None) -> Rep:
                 sys.stderr.write("".join(f"{plain(x)}\n" for x in ran.tail.decode("utf-8", "replace").splitlines()[-20:]))
             raise Problem(f"{what} failed with exit status {ran.status}{', and this is how its output ended' if ran.tail.strip() else ''}: {text}")
 
-    last, peak = None, 0.0
+    last, peak, reserved = None, 0.0, False
 
     def look(now: Moment) -> None:
-        nonlocal last, peak
+        nonlocal last, peak, reserved
         if now.own >= last.own:    # a process that nobody waited for takes its figures with it
             peak = max(peak, outside(last, now))
-        last = now
+        last, reserved = now, reserved or bool(reservation(host.places))
 
     with host.line(setup) if setup else contextlib.nullcontext() as ready:
         if ready:
             check(f"the --setup of {name}", setup, ready)
+        reserved = bool(reservation(host.places))
         start = last = host.moment()
         with host.line(line, look) as ran:
             check(name, line, ran)
+        reserved = reserved or bool(reservation(host.places))
         mean = outside(start, Moment(ran.clock, ran.used, host.children()))    # now that the line is reaped, and its setup is not
-        return Rep(name, ran.clock - start.clock, mean, max(mean, peak), *host.heat())
+        return Rep(name, ran.clock - start.clock, mean, max(mean, peak), *host.heat(), reserved=reserved)
 
 
 def wait_for_quiet(host: Host, most: float, patience: float) -> float | None:
-    """Wait until the rest of the machine uses `most` cores or less in some looks in a row. The seconds that this took apart
-    from those looks, None when they are more than `patience`."""
+    """Wait until the rest of the machine uses `most` cores or less in some looks in a row, and nobody has it reserved. The
+    seconds that this took apart from those looks, None when they are more than `patience`."""
     start, calm = host.steady(), 0
     while calm < CALM_LOOKS:
         before = host.moment()
         host.pause(CALM)
-        calm = calm + 1 if outside(before, host.moment()) <= most else 0
+        calm = calm + 1 if outside(before, host.moment()) <= most and not reservation(host.places) else 0
         if not calm and host.steady() - start >= patience:
             return None
     return max(0.0, host.steady() - start - CALM * CALM_LOOKS)
@@ -3506,12 +3526,14 @@ def bench(a: argparse.Namespace, host: Host, chance: random.Random) -> tuple[str
                     waited += took
                     names = chance.sample(list(lines_), len(lines_))
                     pair = [repeat(host, name, lines_[name], a.setup) for name in names]
-                    clean = all(r.outside <= a.max_outside for r in pair)
+                    clean = all(r.outside <= a.max_outside and not r.reserved for r in pair)
                     reps += [r._replace(clean=clean) for r in pair]
                     if clean:
                         break
     except TimeoutError:
-        why = f"the rest of the machine was too busy, for longer than --wait {a.wait} seconds"
+        held = reservation(host.places)
+        why = f"the machine is {held}" if held else "the rest of the machine was too busy"
+        why += f", for longer than --wait {a.wait} seconds"
     except Stopped as e:
         why, code = "it was stopped", 128 + e.number
     rows = [summary(name, line, reps) for name, line in lines_.items()]
@@ -3552,6 +3574,551 @@ def render_bench(data: dict, width: int) -> str:
         if seen:
             under.append((f"{what}, after each clean one: {min(seen):.0f} to {max(seen):.0f} {unit}.", False))
     return "\n".join([*out, *notes(under, width)])
+
+
+# ---------------------------------------------------------------- reserve: the windows
+
+LONGEST_RESERVATION = 12 * 3600    # seconds
+LONGEST_WHY, RECORDING = 60, "recording"    # the most characters of a reason, and the one that there is without --why
+KEEPER, SERVICE = "reserve-keeper", "claude-meter-reserve.service"    # systemd has one unit of each name: that makes it the only reservation
+ALONE = {"same_window": "in the window that opens it", "same_terminal": "in the terminal that opens it: all its windows are one for systemd",
+         "yields_already": "it yields already, inside `claude-meter run`", "no_window": "in no window of the desktop (a text login, ssh): it cannot be lowered",
+         "not_named": "--only does not name it"}
+
+
+def window_of(path: str | None) -> str | None:
+    """The cgroup of the window that a cgroup is in: the child of app.slice. An idle weight only counts against what is beside
+    it, and a game is another child of app.slice. None when it is in none that systemd can lower."""
+    top = f"{outer_slice().rpartition('/')[0]}/app.slice/"
+    name = path[len(top):].partition("/")[0] if path and path.startswith(top) else ""
+    return top + name if re.fullmatch(r"[^-].*\.(?:scope|service|slice)", name) and name.isprintable() else None
+
+
+def project_of(places: Places, s: Session) -> str | None:
+    return locate(places, s.cwd)[0] if s.cwd else None
+
+
+def named(places: Places, s: Session, which: str) -> bool:
+    """Whether an --only is of a session."""
+    return which == str(s.pid) or len(which) >= 8 and s.sid.lower().startswith(which.lower()) or which == os.path.basename(project_of(places, s) or "")
+
+
+def sharing(places: Places, sessions: list[Session], order: dict) -> tuple[dict[str, list[Session]], list[tuple[Session, str]]]:
+    """The windows that a reservation lowers, each one with its sessions; and the sessions that it leaves alone, each one with
+    a key of ALONE."""
+    windows: dict[str, list[Session]] = {}
+    alone = []
+    for s in sessions:
+        path = cgroup_of(places, s.pid)
+        window = window_of(path)
+        if s.pid == order["holder"]["pid"] or window in order["spared"]:
+            alone.append((s, "same_terminal" if (window or "").endswith(".slice") else "same_window"))
+        elif window:
+            windows.setdefault(window, []).append(s)
+        elif path is not None:    # or it ended just now
+            alone.append((s, "yields_already" if OUTER in path.split("/") else "no_window"))
+    for window in [w for w, group in windows.items() if order["only"] and not any(named(places, s, which) for s in group for which in order["only"])]:
+        alone += [(s, "not_named") for s in windows.pop(window)]
+    return windows, alone
+
+
+# ---------------------------------------------------------------- reserve: the units
+
+CPU, DISK = "CPUWeight", ("IOReadBandwidthMax", "IOWriteBandwidthMax")
+
+
+def had(name: str, wanted: dict) -> dict | None:
+    """What a unit has now of the properties that it is going to get, in the words of systemd. None when there is no such unit."""
+    said, why = told(ASKING, "systemctl", "--user", "show", *(x for p in ("LoadState", *wanted) for x in ("-p", p)), name)
+    if why:
+        raise Unable(why)
+    found = [line.partition("=")[::2] for line in said.splitlines()]
+    if ("LoadState", "not-found") in found:
+        return None
+    values = {p: sorted(value for key, value in found if key == p) for p in wanted}
+    for p, texts in values.items():
+        good = r"\[not set\]|idle|\d{1,5}" if p == CPU else r"/\S+ (?:\d{1,20}|infinity)"
+        if p == CPU and len(texts) != 1 or not all(re.fullmatch(good, x, re.A) for x in texts):
+            raise Unable(f"nobody could give back what systemd says that it has: {', '.join(texts) or 'nothing'} as its {p}")
+    return {p: texts[0] if p == CPU else texts for p, texts in values.items()}
+
+
+def setting(values: dict) -> list[str]:
+    """The arguments of `systemctl set-property` that leave a unit with these values. A cap of a disk adds to the ones that
+    there are, so an empty one goes first."""
+    disks = [p for p in DISK if p in values]
+    weight = [f"{CPU}={values[CPU]}".replace("[not set]", "")] if CPU in values else []
+    return [*weight, *(f"{p}=" for p in disks), *(f"{p}={x}" for p in disks for x in values[p])]
+
+
+def real_disks(places: Places) -> list[str]:
+    return [e.name for e in entries(places.blocks) if DEVICE.fullmatch(e.name) and device_kind(places, e.name) == "disk"]
+
+
+class Held:
+    """A unit that a reservation changes."""
+
+    def __init__(self, path: str, wanted: dict):
+        self.path, self.name, self.wanted = path, path.rpartition("/")[2], wanted
+        self.before: dict | None = None    # asked once, before it is changed: later, it would be what the reservation gave it
+        self.sessions: list[Session] = []
+        self.tries, self.took, self.why = 0, None, None    # took: None until it is known
+
+    def lacks(self, places: Places) -> str | None:
+        """What the kernel does not have of what the unit was given. None when it has all, or when nothing is in it."""
+        folder = f"{places.cgroups}{self.path}"
+        if not os.path.isdir(folder):
+            return None
+        if CPU in self.wanted and (small(f"{folder}/cpu.idle") or "").strip() != "1":
+            return "systemd said yes, and its CPU does not yield"
+        caps = {words[0]: dict(w.split("=", 1) for w in words[1:] if "=" in w) for words in map(str.split, (small(f"{folder}/io.max") or "").splitlines()) if words}
+        for cap in self.wanted.get(DISK[0], ()):
+            device, rate = cap.removeprefix("/dev/block/").split(" ")
+            got = [whole(caps.get(device, {}).get(name)) for name in ("rbps", "wbps")]
+            if (None in got or max(got) > int(rate)) and device_kind(places, device) == "disk":    # one that was unplugged has none
+                return f"systemd said yes, and it has no cap of the disk {device}"
+        return None
+
+
+# ---------------------------------------------------------------- reserve: its files
+
+STATE = 1                     # version of the file of a reservation
+A_SESSION = {"session": (str,), "project": (str, type(None)), "pid": (int,)}
+A_UNIT = {"unit": (str,), "sessions": (list,), "lowered": (bool, type(None)), "why_not": (str, type(None)), "before": (dict, type(None))}
+A_RESERVATION = {"why": (str,), "start": (int, float), "end": (int, float), "holder": (dict,), "session": (str, type(None)), "project": (str, type(None)),
+                 "disk": (int, type(None)), "disks": (list,), "only": (list,), "windows": (list,), "run": (dict, type(None)), "left_alone": (list,)}
+
+# For any /bin/sh: when this runs, an update of the plugin can have replaced this program.
+UNDO = """#!/bin/sh
+# What each unit had before the reservation of `claude-meter reserve`. Its service runs this when it ends, and the next
+# `claude-meter reserve` does when something was left. When all is given back, it deletes the reservation, and itself.
+left=0
+back() {
+	timeout 5 systemctl --user set-property --runtime "$@" && return
+	[ "$(timeout 5 systemctl --user show -p LoadState "$1")" != LoadState=not-found ] || return 0    # it is gone
+	timeout 5 systemctl --user set-property --runtime "$@" && return
+	left=1
+	printf '%s did not get back what it had\\n' "$1" >&2
+}
+"""
+
+
+def files_of(places: Places) -> tuple[str, str]:
+    """The file of the reservation, and the script that undoes it."""
+    return f"{places.runtime}/claude-meter/reserve.json", f"{places.runtime}/claude-meter/reserve-undo.sh"
+
+
+def put(path: str, text: str) -> None:
+    """Write a file that only its owner reads, whole or not at all."""
+    with open(os.open(f"{path}.new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(f"{path}.new", path)
+
+
+def read_state(places: Places) -> dict | None:
+    """The file of the reservation, None without one that this version understands."""
+    def has(x, shape: dict) -> bool:
+        return isinstance(x, dict) and all(key in x and type(x[key]) in kinds for key, kinds in shape.items())
+
+    text = small(files_of(places)[0]) or ""
+    try:
+        state = json.loads(text) if len(text) < 1 << 18 else None    # a real one has some thousands
+    except (ValueError, RecursionError):
+        return None
+    if not (has(state, A_RESERVATION) and state.get("version") == STATE and has(state["holder"], {"pid": (int,)}) and 0 < state["start"] <= state["end"] < LAST_MS / 1000):
+        return None
+    units, alone = [*state["windows"], *([state["run"]] if state["run"] else [])], state["left_alone"]
+    sound = all(has(u, A_UNIT) and all(has(s, A_SESSION) for s in u["sessions"]) for u in units) and all(has(x, {**A_SESSION, "why": (str,)}) for x in alone)
+    return state if sound else None
+
+
+def good_reason(text: str) -> bool:
+    return len(text) <= LONGEST_WHY and text.isprintable() and bool(text.strip())
+
+
+def until_when(end: float) -> str:
+    """18:30, with its day when it is another one."""
+    t = datetime.fromtimestamp(end)
+    return t.strftime("%H:%M" if t.date() == date.today() else "%Y-%m-%d %H:%M")
+
+
+def reservation(places: Places) -> str | None:
+    """What the machine is, by the file of a reservation whose end has not come: `reserved until 18:30, "recording"`."""
+    state, now = read_state(places) if places.runtime else None, time.time()
+    if state is None or not now < state["end"] <= now + LONGEST_RESERVATION + 60:
+        return None
+    return f"reserved until {until_when(state['end'])}" + (f", {quoted(state['why'])}" if good_reason(state["why"]) else "")
+
+
+def quoted(text: str) -> str:
+    return json.dumps(text, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- reserve: its keeper
+
+AGAIN, SOON = 5, 1            # seconds between two looks, and when something did not take yet what it was given
+TRIES, TAKING = 3, 1          # looks that try with a unit, and seconds that each one gives the kernel
+
+
+class Keeper:
+    """What holds a reservation: the main process of a service, whose end undoes all, whatever it comes from."""
+
+    def __init__(self, places: Places, order: dict, clock: Clock):
+        self.places, self.order, self.clock = places, order, clock
+        self.state, self.undo = files_of(places)
+        caps = {p: [f"/dev/block/{device} {order['disk']}" for device in order["disks"]] for p in DISK if order["disk"]}
+        self.wanted = {CPU: "idle", **caps}
+        self.units: dict[str, Held] = {}
+        if caps:    # all the work of `run`, there or not yet. Its weight is already the lowest, and of `run`
+            self.units[outer_slice()] = Held(outer_slice(), caps)
+        self.alone: list[tuple[Session, str]] = []
+        self.records: dict[str, dict] = {}
+        self.written: dict[str, str] = {}
+        self.stopped = False
+
+    def write(self, path: str, text: str) -> None:
+        if self.written.get(path) != text:
+            put(path, text)
+            self.written[path] = text
+
+    def write_undo(self) -> None:
+        backs = [f"back {shlex.join([u.name, *setting(u.before)])}\n" for u in self.units.values() if u.before]
+        self.write(self.undo, "".join([UNDO, *backs, '[ "$left" = 0 ] || exit 1\n', f"rm -f {shlex.quote(self.state)} && rm -f {shlex.quote(self.undo)}\n"]))
+
+    def write_state(self) -> None:
+        def about(u: Held) -> dict:
+            return {"unit": u.name, "sessions": [person(self.places, s) for s in u.sessions], "lowered": u.took, "why_not": u.why, "before": u.before}
+
+        units = {path: about(u) for path, u in self.units.items()}
+        run = units.pop(outer_slice(), None)
+        self.write(self.state, dumps({"version": STATE, **self.order, "windows": list(units.values()), "run": run,
+                                      "left_alone": [{**person(self.places, s), "why": why} for s, why in self.alone]}))
+
+    def has_holder(self) -> bool:
+        """Whether what opened the reservation is still there: that process, and not another one with its number."""
+        fields = (small(f"{self.places.proc}/{self.order['holder']['pid']}/stat", 1 << 16) or "").rpartition(")")[2].split()
+        return len(fields) > 19 and fields[19] == self.order["holder"]["start"] and fields[0] not in ("Z", "X")
+
+    def lower(self, unit: Held) -> str | None:
+        """Change a unit, once the script knows how to undo it. Why it could not be."""
+        try:
+            unit.before = unit.before or had(unit.name, unit.wanted)
+        except Unable as e:
+            return str(e)
+        if unit.before is None:
+            return "systemd knows no such unit"
+        self.write_undo()
+        return ask(ASKING, "systemctl", "--user", "set-property", "--runtime", unit.name, *setting(unit.wanted))
+
+    def look(self) -> None:
+        """Lower the windows that are not lowered yet, also those of the sessions that opened meanwhile, and tell how it goes."""
+        sessions, self.records, _ = open_sessions(self.places, self.records)
+        windows, self.alone = sharing(self.places, sessions, self.order)
+        for path in windows:
+            if path not in self.units:
+                self.units[path] = Held(path, self.wanted)
+        for path, unit in self.units.items():
+            unit.sessions = windows.get(path, [])
+        given, late = [], self.clock.steady() + AGAIN
+        for unit in [u for u in self.units.values() if u.took is None]:
+            self.stopped = self.stopped or self.clock.wait(0)
+            if self.stopped or self.clock.steady() >= late:    # with a systemd that does not answer, the rest is for the next look
+                break
+            unit.tries += 1
+            unit.why = self.lower(unit)
+            if unit.why is None:
+                given.append(unit)
+            elif unit.tries >= TRIES:
+                unit.took = False
+        until = time.monotonic() + TAKING
+        while any(unit.lacks(self.places) for unit in given) and time.monotonic() < until:    # systemd answers before it does it
+            time.sleep(0.01)
+        for unit in given:
+            unit.why = unit.lacks(self.places)
+            unit.took = True if unit.why is None else False if unit.tries >= TRIES else None
+        self.write_state()
+
+    def run(self) -> str:
+        """Until something ends it: what that was."""
+        self.write_undo()    # it deletes the file of the reservation too, so it goes before that one
+        while not self.stopped:
+            if self.clock.boot() >= self.order["until"]:
+                return "its time is over"
+            if not self.has_holder():
+                return "what opened it is gone"
+            self.look()
+            again = SOON if any(unit.took is None for unit in self.units.values()) else AGAIN
+            self.stopped = self.stopped or self.clock.wait(max(0, min(again, self.order["until"] - self.clock.boot())))
+        return "it was stopped"
+
+
+def person(places: Places, s: Session) -> dict:
+    return {"session": s.sid, "project": project_of(places, s), "pid": s.pid}
+
+
+def keep(places: Places, text: str) -> None:
+    """What the service of a reservation runs. It undoes nothing itself: systemd runs the script that it leaves, after any end."""
+    try:
+        order = json.loads(text)
+        places.records, places.runtime = order["records"], order["runtime"]    # a variable of the terminal is not one of the service
+        if (cgroup_of(places, "self") or "").rpartition("/")[2] != SERVICE:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise Problem("only the service that `claude-meter reserve` starts runs this", 2) from None
+    with Clock() as clock:
+        os.makedirs(f"{places.runtime}/claude-meter", mode=0o700, exist_ok=True)
+        keeper = Keeper(places, order, clock)
+        if os.path.lexists(keeper.undo):    # another one in its place would lose what it knows
+            raise Problem("what an earlier reservation changed is not undone")
+        tell(f"the reservation ends: {keeper.run()}")
+
+
+# ---------------------------------------------------------------- reserve: the command
+
+READY, TURN, STOPPING = 10, 15, 60    # seconds that a command waits: for the first look, for another command, and for all to be undone
+
+
+def service_ended(places: Places) -> bool:
+    """Whether systemd says that no reservation runs, starts or ends now."""
+    said, why = told(ASKING, "systemctl", "--user", "show", "-p", "ActiveState", SERVICE) if places.runtime else ("", "there is no XDG_RUNTIME_DIR")
+    m = re.fullmatch(r"ActiveState=([a-z-]+)", said.strip())
+    if why or not m:
+        raise Unable(why or "systemctl says nothing of use")
+    return m.group(1) in ("inactive", "failed")
+
+
+@contextlib.contextmanager
+def turn(places: Places):
+    """One command at a time starts the service or runs what it left: that script could be the one of a new reservation by
+    then. It locks the folder, so it writes no file."""
+    path = f"{places.runtime}/claude-meter"
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    folder, until = os.open(path, os.O_RDONLY | os.O_DIRECTORY), time.monotonic() + TURN
+    try:
+        while True:
+            try:
+                fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise Problem("another `claude-meter reserve` is at it: try again in a moment") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(folder)
+
+
+def undo(places: Places) -> str | None:
+    """Run the script that a reservation left, if any. Why it could not undo all."""
+    script = files_of(places)[1]
+    return ask(STOPPING, "/bin/sh", script) if os.path.lexists(script) else None
+
+
+def stop(places: Places) -> str | None:
+    """Stop the service, which undoes all before it ends. Why that could not be."""
+    why = ask(STOPPING, "systemctl", "--user", "stop", SERVICE)
+    try:
+        return undo(places) if service_ended(places) else why or "it is still ending"
+    except Unable as e:
+        return str(e)
+
+
+def holder_of(places: Places, sessions: list[Session]) -> tuple[dict, Session | None]:
+    """What a reservation lasts as long as: the nearest process above this one with the record of a session or, in a plain
+    terminal, its shell. With when it started: its number can be of another one later."""
+    known = {s.pid: s for s in sessions}
+    pid = next((pid for pid in (os.getppid(), *above(places, os.getppid())) if pid in known), None) or os.getsid(0)
+    of = process(places, pid)
+    if of is None or pid == os.getpid():
+        raise Problem("nothing would hold the reservation: run it from a session of Claude Code, or from the shell of a terminal that stays open")
+    return {"pid": pid, "start": of[1]}, known.get(pid)
+
+
+def first_look(places: Places, start: float | None = None) -> dict | None:
+    """The file of the reservation that started then, once it says of each window whether it was lowered; or that of any one,
+    without a `start`. None when it does not come in time, or when there is no service to write it."""
+    until = again = time.monotonic()
+    until += READY
+    while True:
+        state, now = read_state(places), time.monotonic()
+        if state and start not in (None, state["start"]):    # it is of nobody: the service of this one did not write its own yet
+            state = None
+        if now >= until or state and (start is None or all(w["lowered"] is not None for w in state["windows"])):
+            return state
+        if now >= again:
+            with contextlib.suppress(Unable):    # it can be slow for a moment
+                if service_ended(places):
+                    return None
+            again = now + 0.5
+        time.sleep(0.02)
+
+
+def taken(places: Places, state: dict | None) -> Problem:
+    """What a command says when the reservation is of another one."""
+    if state is None:
+        return Problem("nothing was reserved: another reservation starts or ends now. Try again in a moment")
+    return Problem(f"nothing was reserved: the machine is already {reservation(places) or 'reserved'}, by {opened_by(state)}")
+
+
+def opened_by(x: dict) -> str:
+    if x["session"] is None:
+        return f"a terminal (pid {x['holder']['pid']})"
+    return f"the session {x['session'][:8]}" + (f" of {os.path.basename(x['project'])}" if x["project"] else "")
+
+
+def open_reservation(a: argparse.Namespace, places: Places) -> dict:
+    """What the file of the reservation says once it is open or, with --dry-run, what it would say."""
+    sessions = open_sessions(places)[0]
+    holder, session = holder_of(places, sessions)
+    disks, now, ours = real_disks(places) if a.disk else [], time.time(), False
+    order = {"why": a.why or RECORDING, "start": now, "end": now + a.seconds, "holder": holder, "session": session and session.sid, "project": session and project_of(places, session),
+             "disk": a.disk, "disks": disks, "only": a.only, "spared": [w for w in map(window_of, (cgroup_of(places, holder["pid"]), cgroup_of(places, "self"))) if w],
+             "records": places.records, "runtime": places.runtime}
+    windows, alone = sharing(places, sessions, order)
+    spared, chosen = {s for s, why in alone if why.startswith("same_")}, set()
+    for which in a.only:
+        found = {s for s in sessions if named(places, s, which)}
+        chosen |= found
+        if not found - spared:
+            raise Problem(f"--only {which!r}: " + ("only the window that opens the reservation has it, and that one is never lowered" if found else
+                                                   "no open session has that pid, that project folder, or an id that starts so (8 characters or more)"), 2)
+    if a.only and not windows:
+        raise Problem("nothing was reserved, since --only names no window that can be lowered: "
+                      + "; ".join(f"{s.sid[:8]}, {ALONE[why]}" for s, why in alone if s in chosen - spared))
+    if a.disk and not disks:
+        raise Problem("nothing was reserved: there is no real disk here for --disk to cap")
+    if a.dry_run:
+        return {**order, "windows": [{"unit": path.rpartition("/")[2], "sessions": [person(places, s) for s in group], "lowered": None, "why_not": None}
+                                     for path, group in windows.items()], "run": None, "left_alone": [{**person(places, s), "why": why} for s, why in alone]}
+    try:
+        with turn(places):
+            if os.path.lexists(files_of(places)[1]) and service_ended(places):    # in this order: a service writes it once it runs
+                why = undo(places)
+                if why:
+                    raise Problem(f"nothing was reserved: what an earlier reservation changed could not be undone ({why})")
+            now, ours = time.time(), True
+            order.update(start=now, end=now + a.seconds, until=Clock().boot() + a.seconds)
+            why = ask(ASKING, "systemd-run", "--user", "--collect", "--quiet", f"--unit={SERVICE}", "--description=The owner reserved the machine (claude-meter reserve)",
+                      "-p", f"ExecStopPost=/bin/sh {shlex.quote(files_of(places)[1])}", "-p", "TimeoutStopSec=5min",
+                      sys.executable, "-I", os.path.abspath(__file__), KEEPER, json.dumps(order).replace("$", "\\u0024"))    # systemd would take a $ for a variable
+            ours = why is None
+        state = first_look(places, now if ours else None)
+        ours = ours or bool(state) and state["start"] == now    # systemd did it, and was late to say so
+    except KeyboardInterrupt:
+        if ours:
+            stop(places)
+        raise
+    if not ours:    # another command was faster, or systemd could not
+        raise taken(places, state) if state or not service_ended(places) else Problem(f"nothing was reserved: {why}")
+    if state is None:
+        failed = "its service did not say in time that it was ready (`journalctl --user -u claude-meter-reserve` can tell why)"
+    elif state["windows"] and not any(w["lowered"] for w in state["windows"]):
+        failed = "no window could be lowered: " + "; ".join(f"{w['unit']}, {w['why_not'] or 'not in time'}" for w in state["windows"])
+    else:
+        return state
+    left = stop(places)
+    raise Problem(f"nothing was reserved, since {failed}. " + (f"What it changed could not be undone ({left}): `claude-meter reserve --end` tries again." if left else "All is as it was."))
+
+
+def end_reservation(places: Places) -> dict:
+    """End the reservation, or undo what an earlier one left. What `reserve --end --json` prints."""
+    with turn(places):
+        ended, state = service_ended(places), read_state(places)
+        nothing = ended and not os.path.lexists(files_of(places)[1])
+        why = undo(places) if ended else stop(places)
+        if nothing:
+            with contextlib.suppress(FileNotFoundError):    # without the script it is of nobody
+                os.unlink(files_of(places)[0])
+    units, wrong = [u for u in (*state["windows"], state["run"]) if u and u["before"]] if state and not nothing else [], []
+    for unit in units:
+        try:
+            now = had(unit["unit"], unit["before"])
+        except Unable as e:
+            wrong.append({"unit": unit["unit"], "why": str(e)})
+        else:
+            if now not in (None, unit["before"]):
+                wrong.append({"unit": unit["unit"], "why": f"it has {', '.join(setting(now))}, and it had {', '.join(setting(unit['before']))}"})
+    return {"schema": 1, "version": VERSION, "ended": not nothing, "undone": not (why or wrong), "why_not": why, "units": [u["unit"] for u in units], "not_as_before": wrong}
+
+
+def render_end(data: dict) -> str:
+    if not data["ended"]:
+        return "Nothing is reserved."
+    if data["undone"]:
+        return "The reservation is over. " + (f"Each unit that it changed is as it was: {', '.join(map(plain, data['units']))}." if data["units"] else "It leaves nothing changed.")
+    out = ["The reservation is over, and not all is as it was" + (f": {plain(data['why_not'])}." if data["why_not"] else ".")]
+    return "\n".join([*out, *(f"  {plain(x['unit'])}: {plain(x['why'])}" for x in data["not_as_before"]), "`claude-meter reserve --end` tries again."])
+
+
+def told_reservation(state: dict | None, reserved: bool, dry_run: bool, not_undone: bool) -> dict:
+    """What `reserve --json` prints."""
+    s = state or {"windows": [], "disks": [], "only": [], "left_alone": []}
+    run = s.get("run") or {}
+    return {"schema": 1, "version": VERSION, "reserved": reserved, "dry_run": dry_run, "not_undone": not_undone, "why": s.get("why"),
+            "start": stamp(s["start"] * 1000) if state else None, "end": stamp(s["end"] * 1000) if state else None, "left_seconds": max(0, round(s["end"] - time.time())) if state else None,
+            "holder_pid": s["holder"]["pid"] if state else None, "session": s.get("session"), "project": s.get("project"),
+            "disk_bytes_per_second": s.get("disk"), "disks": s["disks"], "only": s["only"],
+            "windows": [{key: w[key] for key in ("unit", "sessions", "lowered", "why_not")} for w in s["windows"]],
+            "run_capped": run.get("lowered"), "run_why_not": run.get("why_not"), "left_alone": s["left_alone"]}
+
+
+def render_reservation(data: dict, places: Places, width: int, this: bool) -> str:
+    """`this`: whether the command is the one that opens it."""
+    if data["start"] is None:
+        return ("A reservation starts or ends now." if data["reserved"] else "Nothing is reserved."
+                + (" But not all that the last one changed was undone: `claude-meter reserve --end` tries again." if data["not_undone"] else ""))
+
+    def who(x: dict) -> str:
+        return f"{tilde(places, x['project'] or UNKNOWN)} {x['session'][:8]} (pid {x['pid']})"
+
+    def group(w: dict) -> str:
+        return " + ".join(map(who, w["sessions"])) + ", in one window" * (len(w["sessions"]) > 1) or f"{w['unit']}, without a session now"
+
+    dry, disk, windows = data["dry_run"], data["disk_bytes_per_second"], data["windows"]
+    rate = disk and f"{size(disk)}/s"
+    out = [("1", ("Nothing is changed. It would be reserved" if dry else "Reserved") + f" until {until_when(data['end']['epoch'])} ({lasted(data['left_seconds'])}{'' if this else ' left'}), {quoted(data['why'])}"
+            + ("" if this else f", by {opened_by({**data, 'holder': {'pid': data['holder_pid']}})}") + f". It also ends if {'this' if this else 'that'} {'session' if data['session'] else 'terminal'} closes.")]
+    lowered = [w for w in windows if w["lowered"] or dry]
+    out.append(("", f"{'To lower' if dry else 'Lowered'}, to the CPU that nobody else wants" + (f" and {rate} of each disk, to read and to write" if rate else "") + ":" if lowered else "No window to lower now."))
+    out += [("", f"  {group(w)}") for w in lowered]
+    if len(lowered) < len(windows):
+        out.append(("33", "Not lowered:"))
+        out += [("33", f"  {group(w)}: {w['why_not'] or 'not yet'}") for w in windows if w not in lowered]
+    if data["left_alone"]:
+        out += [("", "Left alone:"), *(("", f"  {who(x)}: {ALONE.get(x['why'], x['why'])}") for x in data["left_alone"])]
+    if data["run_why_not"]:
+        out.append(("33", f"What goes through `claude-meter run` has no cap of the disk: {data['run_why_not']}."))
+    elif rate:
+        out.append(("", f"What goes through `claude-meter run` {'gets' if dry else 'has'} the same cap, all of it together."))
+    out.append(("", "Of the sessions that open later, only those that --only names yield too." if data["only"] else "The sessions that open later yield too."))
+    if dry:
+        out += [("33", "An earlier reservation left something changed: that would be undone first.")] * data["not_undone"]
+    else:
+        out.append(("", "To end it: claude-meter reserve --end"))
+    return "\n".join(C.w(code, row) for code, text in out for row in wrapped(plain(text), width))
+
+
+def reserve(a: argparse.Namespace, places: Places) -> tuple[str, int]:
+    """What to print, and the exit status."""
+    try:
+        ended = service_ended(places)
+    except Unable as e:
+        raise Problem(f"this needs the systemd of the user, and nothing was changed: {e}") from None
+    try:
+        if a.end:
+            data = end_reservation(places)
+            return dumps(data) if a.json else render_end(data), 0 if data["undone"] else 1
+        left = ended and os.path.lexists(files_of(places)[1])
+        if not a.seconds:
+            data = told_reservation(None if ended else read_state(places), not ended, False, left)
+        elif ended:
+            data = told_reservation(open_reservation(a, places), not a.dry_run, a.dry_run, left and a.dry_run)
+        else:
+            raise taken(places, first_look(places, None))
+    except Unable as e:
+        raise Problem(f"{e}: `claude-meter reserve` says how it is now") from None
+    return dumps(data) if a.json else render_reservation(data, places, max(20, shutil.get_terminal_size((120, 40)).columns), bool(a.seconds)), 0
 
 
 # ---------------------------------------------------------------- main
@@ -3615,6 +4182,27 @@ def seconds_of(least: int, most: int):
     return parse
 
 
+def length_of(value: str) -> int:
+    seconds = patience_of(value)
+    if not 60 <= seconds <= LONGEST_RESERVATION:
+        raise argparse.ArgumentTypeError(f"{value!r}: from 1 minute to {LONGEST_RESERVATION // 3600} hours, as 90m or 2h")
+    return seconds
+
+
+def rate_of(value: str) -> int:
+    """Bytes per second."""
+    m = re.fullmatch(r"(\d{1,6})([MG])B?", value, re.A | re.I)
+    if not m or not int(m.group(1)):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a rate of 1M or more, as 40M or 1G")
+    return int(m.group(1)) * {"M": 10 ** 6, "G": 10 ** 9}[m.group(2).upper()]
+
+
+def reason_of(value: str) -> str:
+    if not good_reason(value):
+        raise argparse.ArgumentTypeError(f"{value!r}: one line of 1 to {LONGEST_WHY} characters, without control characters")
+    return value
+
+
 RUN = """Run a command with the lowest priority: it gets the CPU that nobody else wants, so
 a build or a long test run does not slow down the desktop, a game or the turn of
 another session. With the machine idle it takes about the same time.
@@ -3637,7 +4225,8 @@ random order, so that a machine that gets slower does it to both.
 
 Every repetition waits for a quiet machine: two looks of 1.5 seconds in a row with
 the rest of it under --max-outside cores. One during which it used more, on average,
-is dirty: it is told, not used, and done again, with the other one of its pair.
+is dirty: it is told, not used, and done again, with the other one of its pair. So
+does a machine that somebody has reserved (claude-meter reserve): it is not quiet.
 
   outside     the cores that the rest of the machine used while a line ran
   variation   the standard deviation by the mean
@@ -3657,6 +4246,30 @@ status: 1 when a line fails, 3 when there were not enough clean repetitions, and
 130 after a Ctrl-C, which stops what it launched and shows what there is."""
 
 
+RESERVE = """Reserve the machine for a while, to record a game for example: until it ends, the
+windows of the other Claude Code sessions get only the CPU that nobody else wants
+and, with --disk, so much of each disk and no more. For its owner to ask for: a
+session never opens nor ends one on its own.
+
+  claude-meter reserve                          what is reserved now, if anything
+  claude-meter reserve --for 2h --disk 40M      open one (--dry-run only says how)
+  claude-meter reserve --end                    end it
+
+It lowers the unit of systemd of each window with a session (the one right inside
+app.slice), whole, also of the ones that open later. Never that of the session or
+the terminal that opens it, and with GNOME Terminal all the windows are one. The
+work of `claude-meter run` yields already: --disk caps it too, all of it together.
+
+There is one at a time. It ends when its time is over, with --end, or when what
+opened it closes, that session or that terminal: then every unit gets back what it
+had, also after a crash. The other sessions see a line about it with each message,
+and `bench` waits until it is over.
+
+It does not touch the memory, the network, the GPU, nor a program that is no
+session. It needs Linux with systemd: without it, nothing is reserved. Exit status:
+1 when it could not be done, 2 for wrong arguments."""
+
+
 def after_run(argv: list[str]) -> list[str]:
     """The command of `run`: all that follows, or what follows a --. Empty when there is none, or an option before it."""
     words = argv[1:]
@@ -3668,10 +4281,12 @@ def after_run(argv: list[str]) -> list[str]:
 def arguments(argv: list[str]) -> argparse.Namespace:
     if argv[:1] == ["run"] and after_run(argv):    # argparse would take a part of it, and it takes longer than all the rest
         return argparse.Namespace(command="run", words=after_run(argv))
+    if argv[:1] == [KEEPER] and len(argv) == 2:    # not for a person: what the service of a reservation runs
+        return argparse.Namespace(command=KEEPER, order=argv[1])
     ap = argparse.ArgumentParser(prog="claude-meter", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
-    commands = ap.add_subparsers(dest="command", metavar="report | resources | ingest | sample | status | run | bench")
+    commands = ap.add_subparsers(dest="command", metavar="report | resources | ingest | sample | status | run | bench | reserve")
     r = commands.add_parser("report", help="what was used in a range (the default)", allow_abbrev=False)
     r.add_argument("--by", type=key_list, default=["project"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(KEYS)}")
     r.add_argument("--since", default="7d", metavar="T", help="from when (7d): see claude-meter --help")
@@ -3724,12 +4339,29 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     b.add_argument("--max-outside", type=cores_of, default=2.0, metavar="CORES", help="what the rest of the machine may use, on average (2)")
     b.add_argument("--wait", type=patience_of, default=600, metavar="T", help="the most to wait for a quiet machine, in all: 90s, 10m or 1h (10m)")
     b.add_argument("--json", action="store_true", help="print JSON instead of text")
+    v = commands.add_parser("reserve", help="reserve the machine for a while: the windows of the other sessions yield", description=RESERVE,
+                            formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    v.add_argument("--for", type=length_of, dest="seconds", metavar="T", help="open a reservation of this length, from 1 minute to 12 hours: 90m or 2h")
+    v.add_argument("--why", type=reason_of, metavar="TEXT", help=f"what for, which the other sessions see: one line of {LONGEST_WHY} characters at most ({RECORDING})")
+    v.add_argument("--disk", type=rate_of, metavar="RATE", help="cap their disk too, reads and writes each: 40M or 1G per second, 1M or more")
+    v.add_argument("--only", type=filled, action="append", default=[], metavar="WHICH",
+                   help="only the window of this session (can be repeated): its id or 8 characters or more of its start, its pid, or the name of its project folder")
+    v.add_argument("--dry-run", action="store_true", help="only say what it would do")
+    v.add_argument("--end", action="store_true", help="end the reservation, and give back what it changed")
+    v.add_argument("--json", action="store_true", help="print JSON instead of text")
     if argv[:1] == ["run"]:
         h.parse_args(argv[1:])    # --help, or an error
         h.error("it needs a command")
     if not argv or argv[0] not in (*commands.choices, "-h", "--help", "-V", "--version"):
         argv = ["report", *argv]
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.command == "reserve":
+        more = [name for name, given in (("--why", a.why), ("--disk", a.disk), ("--only", a.only), ("--dry-run", a.dry_run)) if given]
+        if a.end and (more or a.seconds):
+            v.error("--end goes alone, or with --json")
+        if more and not a.seconds:
+            v.error(f"{more[0]} needs --for, which says how long: there is no reservation without an end")
+    return a
 
 
 def run(a: argparse.Namespace, places: Places) -> str | None:
@@ -3790,6 +4422,10 @@ def main(argv: list[str] | None = None) -> int:
             return launch(places, a.words)
         if a.command == "bench":
             text, code = bench(a, Host(places), random.Random())
+        elif a.command == "reserve":
+            text, code = reserve(a, places)
+        elif a.command == KEEPER:
+            text = keep(places, a.order)
         else:
             text = run(a, places)
     except Problem as e:

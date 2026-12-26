@@ -198,6 +198,64 @@ class Bench(Case):
         self.assertEqual((self.host.looks, self.of(data, "clean")), (22, [(1,)]))
         self.bench("--a", "x", "--reps", "50", "--wait", "0s")    # 150 s of looks, all of them quiet
 
+    # ---- a machine that somebody reserved
+
+    def reserve(self, there=True, end=3600, why="recording"):
+        """Leave the file of a reservation, or take it away."""
+        path = self.home.parent / "runtime/claude-meter/reserve.json"
+        self.places.runtime = str(path.parent.parent)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now, _ = time.time(), path.unlink(missing_ok=True)
+        if there:
+            path.write_text(json.dumps({"version": 1, "why": why, "start": now, "end": now + end, "holder": {"pid": 1, "start": "1"}, "session": None, "project": None, "disk": None, "disks": [],
+                                        "only": [], "windows": [], "run": None, "left_alone": []}))
+
+    def test_it_waits_while_the_machine_is_reserved(self):
+        """As it does for noise: that it is quiet is not enough."""
+        def noise():
+            if self.host.looks in (2, 6):    # it was already quiet for one look when it starts
+                self.reserve(self.host.looks == 2)
+            return 0.1
+
+        self.bench("--a", "x", "--reps", "1", "--warmup", "0", noise=noise)
+        self.assertEqual((self.host.looks, len(self.host.ran)), (7, 1))
+
+    def test_a_repetition_that_overlaps_a_reservation_is_dirty(self):
+        """At its start, in its middle, at its end or in a line too short for a look."""
+        def spans(seconds, when):
+            """Reserved from before one half a second until before another."""
+            def parts():
+                for i in range(int(seconds / cm.LOOK)):
+                    if len(self.host.ran) == 1 and i in when:
+                        self.reserve(i == when[0])
+                    yield 0.1
+                if len(self.host.ran) == 1 and int(seconds / cm.LOOK) in when:
+                    self.reserve()
+
+            return lambda text: {"seconds": seconds, "parts": parts()}
+
+        def quiet():
+            self.reserve(False)
+            return 0.1
+
+        for seconds, when in ((5, (0, 4)), (5, (4, 6)), (5, (8,)), (5, (10,)), (0.2, (0,))):
+            data = self.bench("--a", "x", "--reps", "2", "--warmup", "0", lines=spans(seconds, when), noise=quiet)
+            self.assertEqual([r["clean"] for r in data["repetitions"]], [False, True, True], when)
+            self.assertLess(data["repetitions"][0]["outside_cores"], 1)
+        self.assertEqual(set(data["repetitions"][0]), {"name", "clean", "seconds", "outside_cores", "peak_outside_cores", "mhz", "celsius"})
+
+    def test_a_reservation_longer_than_the_wait_ends_it(self):
+        self.reserve(end=7200)
+        until = cm.until_when(time.time() + 7200)
+        data = self.bench("--a", "x", "--reps", "5", "--wait", "1m", code=3)
+        self.assertEqual((data["why_not"], self.host.looks, self.host.ran), (f'the machine is reserved until {until}, "recording", for longer than --wait 60 seconds', 40, ["x"]))
+        self.assertTrue(self.text.startswith(f'Not enough: 0 clean of the 5 asked for, the machine is reserved until {until}, "recording", for longer'), self.text)
+        for spoil in (lambda: self.reserve(end=-1), lambda: self.reserve(end=14 * 3600), lambda: Path(self.places.runtime, "claude-meter/reserve.json").write_text("[]"),
+                      lambda: (self.reserve(), setattr(self.places, "runtime", ""))):
+            spoil()    # and none of these is a reservation
+            self.bench("--a", "x", "--reps", "1", "--warmup", "0")
+            self.assertEqual(self.host.looks, 2)
+
     # ---- two lines
 
     def pairs(self, slower, noise, seed, reps=10):

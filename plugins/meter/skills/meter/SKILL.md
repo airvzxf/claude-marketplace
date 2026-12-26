@@ -1,6 +1,6 @@
 ---
 name: meter
-description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; and the CPU, RAM and disk of each session. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; and when they ask which sessions use the CPU or the disk hard, whether a session is usually relaxed or intense, its peaks, how much RAM or swap it takes, or which project used the most of this laptop. Not for what is left of the limits right now, and it does not know the network.
+description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; and the CPU, RAM and disk of each session. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; and when they ask which sessions use the CPU or the disk hard, whether a session is usually relaxed or intense, its peaks, how much RAM or swap it takes, or which project used the most of this laptop. Also before a build, a long test run or other heavy work, so that it yields to the other sessions, and to tell which of two programs or versions is faster. Not for what is left of the limits right now, and it does not know the network.
 ---
 
 # What was used, by whom and when
@@ -47,6 +47,25 @@ Here `--by` takes `session`, `project`, `chain`, `hour`, `day`, `week`, `minute`
 an account, a model or a folder. The times are written as above, and without them it is the last 2 days. `--sort` is
 `cpu`, `peak`, `intense`, `ram`, `disk` or `time`. A session that opened less than a minute ago is not there yet.
 `claude-meter resources --help` has the rest.
+
+## Heavy work
+
+Run a build, a long test run or a conversion as `claude-meter run -- COMMAND [ARG...]`: it gets only the CPU that nobody
+else wants, so it does not slow down the desktop or the other sessions, and with the machine idle it takes about the same time.
+It takes a program and its arguments; a line of shell goes as `claude-meter run -- bash -c '...'`. The exit status and the
+output are those of the command. Not for a command under `timeout` or with another limit of time, nor for one that is being
+measured. A line that starts with `claude-meter: the command could not yield fully` is no failure: the command ran.
+
+## Comparing two programs
+
+`claude-meter bench --a 'LINE' --b 'LINE'` says which one is faster, or that nobody can tell; with only `--a`, how long one takes.
+Never time them by hand one after the other: that alone can look like 3%. It can take minutes, since it waits for a quiet
+machine: run it in the background, or with a smaller `--wait` (10m). `--setup 'LINE'` goes before every repetition.
+
+- Give its sentence as it is, with the interval. "No difference that this can tell" is not "they are the same": say how big one would have to be.
+- Exit status 3 is that there were not enough clean repetitions: say so, and do not conclude from what is left. 1 is that a line failed.
+- `outside` is the CPU that the rest of the machine used. It does not see the memory bandwidth, the cache or the disk that a
+  neighbour takes, so do not promise that a clean repetition had no noise. Never stop or slow down another session to get a quiet machine.
 
 ## How to tell the tokens and the money
 

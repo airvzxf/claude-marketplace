@@ -3506,7 +3506,7 @@ def bench(a: argparse.Namespace, host: Host, chance: random.Random) -> tuple[str
     rows = [summary(name, line, reps) for name, line in lines_.items()]
     enough = rows[0]["clean"] >= a.reps
     if not enough:
-        why, code = why or f"some were still dirty after {a.retries} retries", code or 3
+        why, code = why or f"some were still dirty after --retries {a.retries}", code or 3
     data = {"schema": 1, "version": VERSION, "enough": enough, "why_not": None if enough else why, "asked": a.reps, "max_outside_cores": a.max_outside,
             "lines": rows, "difference": compared(reps) if a.b is not None else None,
             "repetitions": [{"name": r.name, "clean": r.clean, "seconds": r.seconds, "outside_cores": r.outside, "peak_outside_cores": r.peak, "mhz": r.mhz, "celsius": r.celsius}

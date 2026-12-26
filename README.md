@@ -234,7 +234,7 @@ ln -s ~/.claude/plugins/marketplaces/airvzxf/plugins/agent-box/bin/agent-box ~/.
 
 ## meter
 
-Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates. On Linux it can also record [the CPU, memory and disk](#cpu-memory-and-disk) of each session: which ones work the machine hard, and when.
+Claude Code deletes its transcripts after about 30 days, and with them goes what each piece of work used. `meter` keeps their numbers for good in a file on your machine and answers, to you in a terminal and to Claude through a skill: which project used the most this week, per account or in total; how much a [`handoff`](#handoff) chain cost, session by session; what a folder used between two dates. On Linux it can also record [the CPU, memory and disk](#cpu-memory-and-disk) of each session: which ones work the machine hard, and when. And it helps several sessions to share one laptop: [`claude-meter run`](#heavy-work-that-yields) makes a build yield to everything else, and [`claude-meter bench`](#benchmarks-with-neighbours) says how much of a benchmark is noise of the neighbours.
 
 ```
 $ claude-meter --by project,account
@@ -263,6 +263,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 - **The filters**: `--account`, `--project` (a path, or the name of its folder), `--folder`, `--session`, `--chain` (any of its sessions) and `--model`. `--sort`, `--top` and `--json` do the rest.
 - **`claude-meter resources`** answers about [CPU, memory and disk](#cpu-memory-and-disk), once its sampler is on.
 - **`claude-meter status`** says since when there is data, how big the ledger is, when it was last read and whether the timer and the sampler are on; **`claude-meter ingest`** only reads what changed. A report does that first by itself.
+- **`claude-meter run -- make -j8`** runs [heavy work that yields](#heavy-work-that-yields), and **`claude-meter bench --a './old' --b './new'`** [compares two programs](#benchmarks-with-neighbours).
 
 ### What each figure is
 
@@ -317,11 +318,14 @@ The last 2 days by session, if you ask nothing else. `--live` leaves only the se
 - Several sessions that share a cgroup, and that none of them launched, are one row, `shared`: it is never split, nor given to one of them. It counts for their project, or their chain, when it is the same one. The panes of a tmux that does not give them one are like this.
 - A terminal that puts all of its windows in one cgroup, an editor or a plain desktop session can hold other programs too: a line under the table says of which sessions. `systemd-run --user --scope claude` gives a session a cgroup of its own anywhere.
 - After a `/clear` the usage is of the new session, and what no session has shows as other programs of the machine.
+- What went through [`claude-meter run`](#heavy-work-that-yields) counts for the session that launched it, in the same row as the rest of it, also when that session ended or was cleared meanwhile: a build in the background outlives a `/clear`. Without a session it is of other programs.
 - Not counted: the last seconds of a cgroup that disappears with its session (up to 10), and what a session starts through systemd or another service (the Docker daemon, `systemctl --user start`), which is of that service. A report can be a minute behind.
 
 **What is kept.** The intervals of 10 seconds for 7 days, the minutes for 90 days, and the sums, averages and maximums of each hour for good. Of the hours without minutes, one counts whole when it starts in the range. Of what is older than the minutes there is no `p50`, `p95`, class, nor active, intense or hard on the disk time: these come only from the part of the range that has them, and the answer says it.
 
 **What it costs.** With 6 sessions open, about 2 milliseconds of CPU every 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs) and a write of some 80 kB once a minute; the ledger grows up to 80 MB in 90 days with 5 of them open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit. To see it before you turn it on: `claude-meter sample --for 60`.
+
+**The only thing that it does apart from reading** is to stop (`systemctl --user stop`) the slices that `claude-meter run` left for sessions of the past, `claudeheavy-<the id of the session>.slice`, that name exactly, when nothing runs in them and their counters did not move for an hour. Without it they would pile up until the next reboot. It touches no process, cgroup or unit that `meter` did not make.
 
 After the link in your `PATH` of the next part, turn it on with:
 
@@ -333,6 +337,56 @@ systemctl --user enable --now claude-meter-sampler.service
 ```
 
 `systemctl --user disable --now claude-meter-sampler.service` turns it off, and what it recorded stays. After an update of the plugin it starts again by itself with the new version. Its problems, each one once, are in `journalctl --user -u claude-meter-sampler`.
+
+### Heavy work that yields
+
+Several sessions, a game and the desktop share the same cores. `claude-meter run` runs one command with the lowest priority: it gets the CPU that nobody else wants, and with the machine idle it takes about the same time.
+
+```
+claude-meter run -- cargo build --release
+claude-meter run -- bash -c 'make && make test'
+```
+
+- It takes a program and its arguments, not a line of shell. The exit status is that of the command: 127 when there is no such command, and 126 when it cannot be run. Nothing of `claude-meter` stays between your shell and the command, and it adds some hundredths of a second.
+- `nice` does not do this: every tab of a terminal is a cgroup, and `nice` only orders the programs inside one. `run` moves itself into a scope of systemd, in a slice of its session inside `claudeheavy.slice`, which has `CPUWeight=idle`, and then becomes the command.
+- **The priority never costs the command.** Without systemd (macOS, a box of [`agent-box`](#agent-box)), or when it fails or does not answer, the command runs all the same, once, with the highest `nice`, and one line on standard error says why.
+- Only the CPU yields. The disk, the memory and its bandwidth do not. And it is not for a command with a time limit of its own, which it can now miss, nor to measure how long something takes.
+- With the sampler on, what it uses counts for its session.
+
+**The reminder.** After a command of Claude that was heavy (`cargo build`, `make`, `npm ci`, `pytest`, `docker build`, `ffmpeg` and others like these), a hook of the plugin tells it that the next ones can go through `run`. It changes and denies nothing. It says it once an hour in each session, and not for what goes through `claude-meter` or `timeout`, nor inside a box.
+
+### Benchmarks with neighbours
+
+A benchmark that runs while another session builds something measures both, and nothing says so. `claude-meter bench` repeats one or two lines of shell, looks at what the rest of the machine used meanwhile, and does again the repetitions that it spoiled.
+
+```
+$ claude-meter bench --a './grade-old' --b './grade-new' --setup 'rm -rf out'
+line            clean  dirty  median  fastest  slowest  variation  outside
+A  ./grade-old     10      2  1.31 s   1.27 s   1.38 s       2.6%     0.74
+B  ./grade-new     10      2  1.35 s   1.30 s   1.41 s       2.4%     0.81
+
+B is 3.1% slower than A (1.2% to 5.0%).
+Of 10 pairs; between brackets, the interval of 95%.
+Outside: the cores that the rest of the machine used meanwhile, up to 1.92 in half a second. Over 2, a repetition is
+dirty and is done again, with the other one of its pair.
+The fastest core, after each clean one: 2900 to 3900 MHz.
+The package, after each clean one: 58 to 71 °C.
+```
+
+- **In pairs.** With `--a` and `--b`, one of each goes right after the other, in a random order: a machine that gets hot or busy little by little does it to both. The answer is the median of the differences of the pairs, with an interval of 95% (bootstrap). When that holds zero it says `no difference that this can tell`, and how big one would have to be. With fewer than 6 clean pairs it says neither.
+- **Outside** is the cores that the machine used without those of the line. A repetition with more than `--max-outside` (2) is *dirty*: it is told, not used, and done again up to `--retries` times (3), with the other one of its pair. Before each one it waits for two quiet looks of 1.5 seconds in a row, and up to `--wait` (10m) in all.
+- **What it does not see**: the bandwidth of the memory, the cache and the disk that a neighbour takes. A repetition can be clean and slow because of them. What a line leaves running counts as outside, and is stopped at its end. `/proc` counts hundredths of a second, so a line should take some tenths at least.
+- **The options**: `--reps` (10 clean ones of each), `--warmup` (1, thrown away), `--setup` (a line before every repetition, not measured) and `--json`.
+- **The exit status** is 1 when a line fails (it shows the end of its output), 3 when there were not enough clean ones, which the first line says too, and 130 after a Ctrl-C, which stops all that it launched and shows what there is.
+
+It needs Linux, and neither systemd nor the ledger, so it works in a box too. It writes no file.
+
+**Do not run a benchmark through `claude-meter run`, nor expect that it makes one clean.** The idle priority of the neighbours helps a lot, and it is not enough. In two real benchmarks, with 3 endless compilations and 4 programs in bursts as noise (2 repetitions of each, 1 where it says so):
+
+| | Quiet | Noise of the same weight | Noise through `run` |
+|---|---|---|---|
+| A test with Node, Rust and SQLite | 6.2 and 6.5 s | 17.6 and 21.1 s | 13.0 s (1) |
+| 256 short processes | 1.3 s | 2.8 and 3.5 s | 1.6 and 1.7 s |
 
 ### Where it comes from and where it is kept
 
@@ -504,6 +558,58 @@ systemctl --user enable --now claude-meter.timer
 | `sample_rows` | object | how many rows there are in `raw` (the intervals), `minutes` and `hours` |
 
 `claude-meter ingest --json` prints `schema`, `read`, `unchanged` and `unreadable` (files), `new` and `updated` (responses), `lines_lost`, `fields_ignored` and `seconds`, of that run.
+
+**`claude-meter bench --json`**
+
+It also prints this with exit status 3 or 130, when there were not enough clean repetitions.
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `schema` | number | `1` |
+| `version` | text | that of `claude-meter` |
+| `enough` | true or false | whether there were as many clean repetitions as were asked for |
+| `why_not` | text | why there were not; null when there were |
+| `asked` | number | the clean repetitions of each line that were asked for |
+| `max_outside_cores` | number | over how many cores of the rest of the machine a repetition is dirty |
+| `lines` | list | one for each line |
+| `difference` | object | how B differs from A; null without `--b`, or without a clean pair |
+| `repetitions` | list | each one, in the order that they ran, without the warm-up |
+
+**`lines`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `name` | text | `A` or `B` |
+| `line` | text | the line of shell |
+| `clean` | number | the repetitions that were used |
+| `dirty` | number | the ones that were not; of a pair, both |
+| `median_seconds` | number | of the clean ones; null without any, and so are the ones that follow |
+| `fastest_seconds` | number | of the clean ones |
+| `slowest_seconds` | number | of the clean ones |
+| `variation_percent` | number | the standard deviation by the mean; null with fewer than two |
+| `outside_cores` | number | the median of the cores that the rest of the machine used |
+
+**`difference`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `pairs` | number | how many clean ones |
+| `median_percent` | number | the median of the differences of the pairs; over 0, B takes longer |
+| `low_percent` | number | where the interval of 95% starts; null with fewer than 6 pairs |
+| `high_percent` | number | where it ends; null with fewer than 6 pairs |
+| `sentence` | text | the same in words; null with fewer than 6 pairs |
+
+**`repetitions`**
+
+| Field | Type | What it is, and when it is null |
+|---|---|---|
+| `name` | text | `A` or `B` |
+| `clean` | true or false | whether it was used: of a pair, both or none |
+| `seconds` | number | how long it took |
+| `outside_cores` | number | the cores that the rest of the machine used meanwhile |
+| `peak_outside_cores` | number | the most of them in half a second |
+| `mhz` | number | the frequency of the fastest core right after it; null when it cannot be read |
+| `celsius` | number | the temperature of the package right after it; null when it cannot be read |
 
 ## Command-line tools
 

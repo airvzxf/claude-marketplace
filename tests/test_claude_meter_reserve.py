@@ -95,6 +95,8 @@ with open(at("lock"), "w") as lock:
             end(1, f"Failed to set unit properties on {name_}: Unit {name_} not found.")
         for value in values:
             key, _, value = value.partition("=")
+            if not re.fullmatch(r"|idle|\d{1,5}" if key == "CPUWeight" else r"|yes|/dev/\S+ (\d+|infinity)", value):
+                end(1, f"Failed to parse {key}= parameter: {value}")
             if key == "CPUWeight":
                 x[key] = value or "[not set]"
             elif key in ("IOReadBandwidthMax", "IOWriteBandwidthMax"):
@@ -221,7 +223,7 @@ class Base(Case):
         for path in self.bin.iterdir():
             path.chmod(0o755)
         self.units({})
-        self.fail()
+        self.breaks()
         self.numbers = {"AGAIN": 0.05, "SOON": 0.05, "TAKING": 0.1, "ASKING": 5, "READY": 10}
         for name, value in self.numbers.items():
             self.patch(cm, name, value)
@@ -267,13 +269,24 @@ class Base(Case):
     def in_window(self, path):
         (self.m.proc / "self/cgroup").write_text(f"0::{path}\n")
 
+    @contextlib.contextmanager
+    def quiet(self):
+        """While no call to systemd reads or writes."""
+        with open(self.fake / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def known(self):
+        with self.quiet():
+            return json.loads((self.fake / "units").read_text())
+
     def units(self, units):
-        self.fake.mkdir(exist_ok=True)
-        (self.fake / "units").write_text(json.dumps(units))
+        with self.quiet():
+            (self.fake / "units").write_text(json.dumps(units))
 
     def unit(self, name):
         """What systemd has of a unit."""
-        x = json.loads((self.fake / "units").read_text()).get(name, {})
+        x = self.known().get(name, {})
         return {key: sorted(x[key]) if isinstance(x.get(key), list) else x.get(key, NONE[key]) for key in NONE}
 
     def window(self, path, **has):
@@ -282,7 +295,7 @@ class Base(Case):
         top = f"{APP}/{name}" if path.startswith(APP) else path
         if top not in self.m.groups:
             self.m.cgroup(top)
-        units = json.loads((self.fake / "units").read_text())
+        units = self.known()
         units[name] = {"path": top, **NONE, **has}
         self.units(units)
         (self.m.cgroups / top[1:] / "cpu.idle").write_text("1\n" if has.get("CPUWeight") == "idle" else "0\n")
@@ -295,26 +308,28 @@ class Base(Case):
         folder.mkdir(parents=True, exist_ok=True)
         path = path or konsole(pid)
         self.m.session(sid(n), pid, path, cwd=str(folder), **more)
-        units = json.loads((self.fake / "units").read_text())
+        units = self.known()
         return self.window(path, **(has or {})) if path.startswith(APP) and unit(path) not in units else unit(path)
 
     def close(self, name):
         """A window is gone, and its unit with it."""
-        units = json.loads((self.fake / "units").read_text())
+        units = self.known()
         path = units.pop(name)["path"]
         shutil.rmtree(f"{self.m.cgroups}{path}")
         self.m.groups = {x: y for x, y in self.m.groups.items() if not cm.within(x, path)}
         self.units(units)
 
-    def fail(self, *rules):
+    def breaks(self, *rules):
         """What goes wrong from now on: [a word of the call, how: no, hang, slow or yes (and nothing is done), how many times]."""
-        (self.fake / "fail").write_text(json.dumps([[*rule, 10 ** 6][:3] for rule in rules]))
+        with self.quiet():
+            (self.fake / "fail").write_text(json.dumps([[*rule, 10 ** 6][:3] for rule in rules]))
 
     def calls(self, verb=None):
         """What systemd was asked for since the last time, without the --user of each one."""
         log = self.fake / "log"
-        lines = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        log.unlink(missing_ok=True)
+        with self.quiet():
+            lines = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            log.unlink(missing_ok=True)
         for x in lines:    # nothing changes before it is on the disk how to undo it
             self.assertTrue(x["guarded"] or "set-property" not in x["call"], x)
             self.assertEqual(x["call"][1], "--user")
@@ -457,6 +472,7 @@ class Windows(Base):
             self.assertEqual({pid for pid, why in self.alone(state).items() if why == "not_named"}, {200 + n for n in (0, 1, 2, 3, 9) if names[n % 9] not in want}, only)
             self.assertEqual(self.changed(), want)
             self.after()
+            self.assertEqual(self.changed(), want)
 
     def test_a_name_that_systemd_does_not_know(self):
         """A cgroup that something else made there is not touched."""
@@ -518,7 +534,7 @@ class Undo(Base):
 
     def test_not_even_when_it_did_not_take_it(self):
         name = self.session(1, 200, has={"CPUWeight": "300"})
-        self.fail([name, "yes", 0], ["set-property", "yes", 1])
+        self.breaks([name, "yes", 0], ["set-property", "yes", 1])
         self.looked(2)
         self.assertEqual([call[1] for call in self.calls()], ["show", "set-property", "set-property"])
         self.after()
@@ -546,7 +562,7 @@ class Undo(Base):
         names = [self.session(n, 200 + n) for n in range(2)]
         for how in ("no", "hang"):
             self.looked()
-            self.fail(["set-property", how, 1])
+            self.breaks(["set-property", how, 1])
             self.after()
             self.assertEqual([self.unit(name) for name in names], [NONE] * 2, how)
 
@@ -555,10 +571,10 @@ class Undo(Base):
         names = [self.session(n, 200 + n) for n in range(3)]
         for how in ("no", "hang"):
             self.looked()
-            self.fail([names[1], how])
+            self.breaks([names[1], how])
             self.assertEqual(self.after(1).splitlines()[-1], f"{names[1]} did not get back what it had")
             self.assertEqual([self.unit(name) for name in names], [NONE, IDLE, NONE], how)
-            self.fail()
+            self.breaks()
             self.after()
             self.assertEqual([self.unit(name) for name in names], [NONE] * 3, how)
 
@@ -629,6 +645,7 @@ class Keeping(Base):
             self.assertEqual({w["unit"] for w in self.said()["windows"] if w["lowered"]}, want)
             self.assertEqual(self.changed(), want)
             self.after()
+            self.calls()
             for pid in (201, 202):
                 self.assertEqual(self.unit(f"app-org.kde.konsole-{pid}.scope"), NONE)
                 self.m.end(pid)
@@ -644,7 +661,7 @@ class Keeping(Base):
 
     def test_one_that_does_not_take_it_is_told(self):
         names = [self.session(n, 200 + n) for n in range(2)]
-        self.fail([names[0], "yes", 10 ** 6])
+        self.breaks([names[0], "yes", 10 ** 6])
         self.window(konsole(200))
         self.patch(cm, "TAKING", 0.02)
         keeper = self.keeper()
@@ -679,7 +696,7 @@ class Keeping(Base):
         self.patch(cm, "AGAIN", 5)
         self.patch(cm, "SOON", 1)
         self.session(1, 200)
-        self.fail(["set-property", "no"])
+        self.breaks(["set-property", "no"])
         self.run_keeper({5: lambda: True})
         self.assertEqual(self.clock.waits, [1, 1, 5, 5, 5])
         self.assertEqual([(w["lowered"], w["why_not"]) for w in self.said()["windows"]], [(False, "systemctl: Failed to do it: no")])
@@ -688,11 +705,11 @@ class Keeping(Base):
         """The end does not wait for it, and it is not asked more than what a look can wait for."""
         names = [self.session(n, 200 + n) for n in range(4)]
         self.patch(cm, "ASKING", 0.2)
-        self.fail(["show", "hang"])
+        self.breaks(["show", "hang"])
         clock = self.keeper().clock
         steady = time.monotonic
         with mock.patch.object(Clock, "steady", lambda _: steady()), mock.patch.object(cm, "AGAIN", 0.1):
-            self.assertEqual(self.run_keeper({3: lambda: self.fail(), 12: lambda: True}, until=steady() + 60), "it was stopped")
+            self.assertEqual(self.run_keeper({3: lambda: self.breaks(), 12: lambda: True}, until=steady() + 60), "it was stopped")
         self.assertIsNot(self.clock, clock)
         self.assertEqual([w["lowered"] for w in self.said()["windows"]], [False, True, True, True])
         self.assertEqual(self.said()["windows"][0]["why_not"], "systemctl did not answer in time")
@@ -744,8 +761,9 @@ class Command(Base):
     """The whole of it, with the service in a process of its own."""
 
     def test_from_the_start_to_the_end(self):
-        os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / ".claude")    # which the service does not see
         names = [self.session(1, 200, has={"CPUWeight": "300"}), self.session(2, 201, project="web")]
+        (self.home / ".claude").rename(self.home / ".other")
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / ".other")    # which the service does not see
         self.assertEqual(self.reserve()["reserved"], False)
         data = self.reserve("--for", "2h", "--why", "a $HOME game of $5", "--disk", "40M")
         self.assertEqual((data["reserved"], data["dry_run"], data["why"], data["session"], data["project"], data["holder_pid"]), (True, False, "a $HOME game of $5", None, None, 70))
@@ -791,10 +809,11 @@ class Command(Base):
         self.session(1, 200)
         self.session(2, 201, konsole(200, 2), project="web")
         self.session(3, 202, konsole(70, 5), project="docs")
+        self.window(OUTER, CPUWeight="idle")
         self.m.session(sid(4), 203, f"{OUTER}/claudeheavy-other.slice/claudeheavy-run-1-0a.scope", cwd="/work/x")
         self.m.session(sid(5), 204, "/user.slice/user-1000.slice/session-3.scope", cwd="")
         bad = self.session(6, 205, project="bad")
-        self.fail([bad, "no"])
+        self.breaks([bad, "no"])
         dry = self.run_it("reserve", "--for", "2h", "--disk", "1G", "--dry-run").splitlines()
         self.assertRegex(dry[0], r'\ANothing is changed\. It would be reserved until [\d :-]+ \(2h\), "recording"\. It also ends if this terminal closes\.\Z')
         self.assertEqual(dry[1:5], ["To lower, to the CPU that nobody else wants and 1.0 GB/s of each disk, to read and to write:", "  ~/projects/api 00000001 (pid 200) + ~/projects/web 00000002 (pid 201), in one window",
@@ -897,14 +916,21 @@ class Command(Base):
         self.assertEqual((os.nice(0), list(self.runtime.iterdir())), (nice, []))
 
     def test_a_keeper_that_never_is_ready(self):
-        """All that it did is undone, also what it does after it was told to end."""
         name = self.session(1, 200)
         self.patch(cm, "READY", 0.4)
-        self.fail([name, "slow", 1])
+        self.breaks([name, "slow", 1])
         self.reserve("--for", "1h", code=1)
         self.assertRegex(self.stderr, r"\Aclaude-meter: nothing was reserved, since its service did not say in time that it was ready \(.+\)\. All is as it was\.\n\Z")
         self.assertEqual((self.unit(name), (self.fake / "service").exists(), list((self.runtime / "claude-meter").iterdir())), (NONE, False, []))
+
+    def test_what_it_does_after_it_was_told_to_end_is_undone_too(self):
+        """It was asking systemd about a window, and then it lowers it."""
+        name = self.session(1, 200)
+        self.breaks([name, "slow", 1])
+        with mock.patch.object(cm, "first_look", lambda *_: self.wait_for(lambda: f'"{name}"' in (self.fake / "log").read_text())):
+            self.reserve("--for", "1h", code=1)
         self.assertEqual([call[4:] for call in self.calls("set-property")], [["CPUWeight=idle"], ["CPUWeight="]])
+        self.assertEqual((self.unit(name), self.undo.exists()), (NONE, False))
 
     def test_a_keeper_that_ends_at_once(self):
         self.patch(cm, "READY", 60)
@@ -916,31 +942,31 @@ class Command(Base):
         self.assertFalse(self.state.exists())
 
     def test_a_systemd_run_that_fails(self):
-        self.fail(["--collect", "no"])
+        self.breaks(["--collect", "no"])
         self.reserve("--for", "1h", code=1)
         self.assertEqual(self.stderr, "claude-meter: nothing was reserved: systemd-run: Failed to do it: no\n")
 
     def test_when_no_window_takes_it_nothing_is_reserved(self):
         names = [self.session(n, 200 + n, has={"CPUWeight": "70"}) for n in range(2)]
-        self.fail([names[0], "no", 5], [names[1], "no", 5])
+        self.breaks([names[0], "no", 5], [names[1], "no", 5])
         self.reserve("--for", "1h", code=1)
         self.assertEqual(self.stderr, "claude-meter: nothing was reserved, since no window could be lowered: " + "; ".join(f"{name}, systemctl: Failed to do it: no" for name in names) + ". All is as it was.\n")
         self.assertEqual(([self.unit(name)["CPUWeight"] for name in names], (self.fake / "service").exists(), self.state.exists()), (["70"] * 2, False, False))
 
     def test_when_some_take_it_the_rest_are_named(self):
         names = [self.session(n, 200 + n) for n in range(3)]
-        self.fail([names[1], "no", 4])
+        self.breaks([names[1], "no", 4])
         data = self.reserve("--for", "1h")
         self.assertEqual([(w["unit"], w["lowered"]) for w in data["windows"]], [(names[0], True), (names[1], False), (names[2], True)])
         self.reserve("--end")
 
     def test_bad_arguments(self):
-        for argv, text in ((("--for", "0"), "is not a time"), (("--for", "0m"), "from 1 minute to 12 hours"), (("--for", "13h"), "from 1 minute to 12 hours"), (("--for", "721m"), "from 1 minute"), (("--for", "-1h"), "expected one argument"),
+        for argv, text in ((("--for", "0"), "is not a time"), (("--for", "0m"), "from 1 minute to 12 hours"), (("--for", "13h"), "from 1 minute to 12 hours"), (("--for", "721m"), "from 1 minute"), (("--for", "-1h"), "argument --for"),
                            (("--for=-1h",), "is not a time"), (("--for", "nan"), "is not a time"), (("--for", ""), "is not a time"), (("--for", "\u0661h"), "is not a time"), (("--why", "x"), "--why needs --for"),
                            (("--disk", "4M"), "--disk needs --for"), (("--only", "x"), "--only needs --for"), (("--dry-run",), "--dry-run needs --for"), (("--end", "--for", "1h"), "--end goes alone"), (("--end", "--why", "x"), "--end goes alone"),
                            (("--for", "1h", "--why", "a\nb"), "one line of 1 to 60 characters"), (("--for", "1h", "--why", "x" * 61), "one line"), (("--for", "1h", "--why", ""), "one line"), (("--for", "1h", "--why", "  "), "one line"),
                            (("--for", "1h", "--why", "\033[31m"), "one line"), (("--for", "1h", "--why", "\u202ex"), "one line"), (("--for", "1h", "--disk", "40"), "is not a rate"), (("--for", "1h", "--disk", "0M"), "is not a rate"),
-                           (("--for", "1h", "--disk", "500K"), "is not a rate"), (("--for", "1h", "--disk", "-4M"), "expected one argument"), (("--for", "1h", "--only", ""), "it is empty"), (("x",), "unrecognized arguments")):
+                           (("--for", "1h", "--disk", "500K"), "is not a rate"), (("--for", "1h", "--disk", "-4M"), "argument --disk"), (("--for", "1h", "--only", ""), "it is empty"), (("x",), "unrecognized arguments")):
             self.reserve(*argv, code=2)
             self.assertIn(text, self.stderr, argv)
         self.assertEqual(self.calls(), [])
@@ -992,7 +1018,7 @@ class Command(Base):
 
     def crash(self):
         """A kill -9 of the keeper, and a systemd that cannot undo what it did."""
-        self.fail(["set-property", "no"])
+        self.breaks(["set-property", "no"])
         os.kill(json.loads((self.fake / "service").read_text())["pid"], signal.SIGKILL)
         self.wait_for(lambda: not (self.fake / "service").exists())
         self.assertEqual((self.state.exists(), self.undo.exists(), (self.fake / "ended").read_text()), (True, True, "[-9, 1]"))
@@ -1014,7 +1040,7 @@ class Command(Base):
         self.reserve("--for", "2h", "--why", "second", code=1)
         self.assertEqual(self.stderr, f"claude-meter: nothing was reserved: what an earlier reservation changed could not be undone (/bin/sh: {name} did not get back what it had)\n")
         self.assertEqual((self.undo.read_text(), self.said()["why"]), (script, "first"))
-        self.fail()
+        self.breaks()
         self.assertIn("An earlier reservation left something changed: that would be undone first.", self.run_it("reserve", "--for", "2h", "--dry-run"))
         self.calls()
         self.reserve("--for", "2h", "--why", "second")
@@ -1032,7 +1058,7 @@ class Command(Base):
                          (True, False, f"/bin/sh: {name} did not get back what it had", [{"unit": name, "why": "it has CPUWeight=idle, and it had CPUWeight="}]))
         text = self.run_it("reserve", "--end", code=1)
         self.assertEqual(text, f"The reservation is over, and not all is as it was: /bin/sh: {name} did not get back what it had.\n  {name}: it has CPUWeight=idle, and it had CPUWeight=\n`claude-meter reserve --end` tries again.\n")
-        self.fail()
+        self.breaks()
         self.assertEqual(self.run_it("reserve", "--end"), f"The reservation is over. Each unit that it changed is as it was: {name}.\n")
         self.assertEqual((self.unit(name), self.calls("systemd-run")[1:]), (NONE, []))
 
@@ -1048,7 +1074,7 @@ class Command(Base):
         """The script believed systemd."""
         names = [self.session(n, 200 + n, has={"CPUWeight": "300"}) for n in range(3)]
         self.reserve("--for", "1h")
-        self.fail([names[1], "yes", 1])
+        self.breaks([names[1], "yes", 1])
         self.close(names[2])
         data = self.reserve("--end", code=1)
         self.assertEqual((data["undone"], data["units"], data["not_as_before"]), (False, names, [{"unit": names[1], "why": "it has CPUWeight=idle, and it had CPUWeight=300"}]))
@@ -1057,7 +1083,7 @@ class Command(Base):
         self.patch(cm, "STOPPING", 0.2)
         self.session(1, 200)
         self.reserve("--for", "1h")
-        self.fail(["stop", "hang", 1])
+        self.breaks(["stop", "hang", 1])
         self.assertEqual(self.reserve("--end", code=1)["why_not"], "systemctl did not answer in time")
 
     def test_the_fields_of_the_json_are_those_of_the_readme(self):

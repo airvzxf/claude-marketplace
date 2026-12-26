@@ -242,6 +242,18 @@ class Bench(Case):
             data = self.bench("--a", "x", "--reps", "2", "--warmup", "0", lines=spans(seconds, when), noise=quiet)
             self.assertEqual([r["clean"] for r in data["repetitions"]], [False, True, True], when)
             self.assertLess(data["repetitions"][0]["outside_cores"], 1)
+
+        def ends():    # one that started while the setup ran, and ends before the first look at the line
+            self.reserve(False)
+            yield 0.1
+
+        def lines(text):
+            if text == "prepare" and len(self.host.ran) == 1:
+                self.reserve()
+            return {} if text == "prepare" else {"seconds": 0.5, "parts": ends()}
+
+        data = self.bench("--a", "x", "--setup", "prepare", "--reps", "2", "--warmup", "0", lines=lines)
+        self.assertEqual([r["clean"] for r in data["repetitions"]], [False, True, True])
         self.assertEqual(set(data["repetitions"][0]), {"name", "clean", "seconds", "outside_cores", "peak_outside_cores", "mhz", "celsius"})
 
     def test_a_reservation_longer_than_the_wait_ends_it(self):

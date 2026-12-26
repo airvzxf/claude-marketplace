@@ -3727,7 +3727,7 @@ def read_state(places: Places) -> dict | None:
         return None
     if not (has(state, A_RESERVATION) and state.get("version") == STATE and has(state["holder"], {"pid": (int,)}) and 0 < state["start"] <= state["end"] < LAST_MS / 1000):
         return None
-    units, alone = [*state["windows"], *([state["run"]] if state["run"] else [])], state["left_alone"]
+    units, alone = [*state["windows"], *([] if state["run"] is None else [state["run"]])], state["left_alone"]
     sound = all(has(u, A_UNIT) and all(has(s, A_SESSION) for s in u["sessions"]) for u in units) and all(has(x, {**A_SESSION, "why": (str,)}) for x in alone)
     return state if sound else None
 

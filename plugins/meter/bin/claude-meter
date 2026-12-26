@@ -3326,6 +3326,7 @@ class Host:
     def line(self, text: str, look=None):
         """Run a line of shell to its end, in a session and a process group of its own. What it leaves running goes on
         inside the `with`, and is stopped at its end. `look` gets a moment every half a second."""
+        self.heard = 0.0
         child = subprocess.Popen(["/bin/sh", "-c", text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             yield self.follow(child, look)

@@ -1,12 +1,12 @@
 ---
 name: meter
-description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; and the CPU, RAM and disk of each session. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; and when they ask which sessions use the CPU or the disk hard, whether a session is usually relaxed or intense, its peaks, how much RAM or swap it takes, or which project used the most of this laptop. Also before a build, a long test run or other heavy work, so that it yields to the other sessions, to tell which of two programs or versions is faster, and to reserve the machine when the user is going to record a game. Not for what is left of the limits right now, and it does not know the network.
+description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; and the CPU, RAM, disk and network of each session. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; and when they ask which sessions use the CPU, the disk or the network hard, whether a session is usually relaxed or intense, its peaks, how much RAM or swap it takes, or which project used the most of this laptop. Also before a build, a long test run or other heavy work, so that it yields to the other sessions, to tell which of two programs or versions is faster, and to reserve the machine when the user is going to record a game. Not for what is left of the limits right now.
 ---
 
 # What was used, by whom and when
 
 Two commands answer: `claude-meter report --json` for tokens, money and percent of the limit, and `claude-meter
-resources --json` for CPU, RAM, swap and disk. The first one reads the transcripts that changed (a few seconds at most,
+resources --json` for CPU, RAM, swap, disk and network. The first one reads the transcripts that changed (a few seconds at most,
 except the first time) and then answers; the second one only answers. Run it as it is, one command per call and nothing
 around it: Claude Code finds the commands of its plugins, and a command with `||`, `;` or `$(...)` can be refused. Only
 after a `command not found`, call it by its path, `${CLAUDE_SKILL_DIR}/../../bin/claude-meter`.
@@ -32,11 +32,12 @@ Here `--by` takes `project`, `folder`, `session`, `chain`, `account`, `model`, `
 the last 7 days. `claude-meter report --help` has the rest. An error of a filter (exit
 status 2) says on standard error what is wrong with it.
 
-## CPU, RAM and disk
+## CPU, RAM, disk and network
 
 | The user asks | Run `claude-meter resources --json` with |
 |---|---|
 | which sessions use the CPU or the disk hard in the last 2 days, and in the last 2 hours | `--since 2d`, and then `--since 2h` (two commands); `--sort disk` for the disk |
+| which session or project downloaded or sent the most | `--since 2d --sort net`, `--since 7d --by project --sort net` |
 | which of the sessions that are open now can get in the way of something | `--live --since 2h` |
 | is this session usually relaxed or intense, and its peaks | `--session ${CLAUDE_SESSION_ID} --since all` |
 | when it was intense | `--session ${CLAUDE_SESSION_ID} --by hour --sort intense` |
@@ -45,7 +46,7 @@ status 2) says on standard error what is wrong with it.
 
 Here `--by` takes `session`, `project`, `chain`, `hour`, `day`, `week`, `minute` and `sample` (each 10 seconds), never
 an account, a model or a folder. The times are written as above, and without them it is the last 2 days. `--sort` is
-`cpu`, `peak`, `intense`, `ram`, `disk` or `time`. A session that opened less than a minute ago is not there yet.
+`cpu`, `peak`, `intense`, `ram`, `disk`, `net` or `time`. A session that opened less than a minute ago is not there yet.
 `claude-meter resources --help` has the rest.
 
 ## Heavy work
@@ -99,7 +100,7 @@ It does not touch the GPU, the memory or a browser. A message to another session
 - The numbers count every request of a session, its subagents too, and most of the tokens are cache reads, which cost far
   less than the rest: compare by `usd` or by `output`, not by the sum of the tokens.
 
-## How to tell the CPU, the RAM and the disk
+## How to tell the CPU, the RAM, the disk and the network
 
 - Say the range and how much of it was observed (`coverage.observed_seconds` of `range_seconds`): the data starts the
   day that the sampler was turned on (`first_sample`), and nothing tells what came before. When there is none,
@@ -120,4 +121,9 @@ It does not touch the GPU, the memory or a browser. A message to another session
 - `live` says whether it is open now, and `last_observed` when it was last seen: what is closed gets in nobody's way.
 - These figures are to tell the user. Never write to another session, stop it, or change a priority or a limit because
   of them, unless the user tells you to do exactly that: `claude-meter reserve`, when they are going to record, is that.
-- What a session uses of the network, or of a GPU, is not known here.
+- `network_received_bytes` and `network_sent_bytes` of a session are approximate, and less than what went through the wire:
+  say so. They are its TCP with other computers, without headers, UDP nor most downloads of under 10 seconds. Those of `machine`
+  have all of that and all the programs: never tell the difference as if somebody had used it. `network_unseen_bytes` is of
+  connections too short to tell whose, maybe of a browser: give it to nobody. A Podman box has none: what it moved counts for
+  the session that launched it.
+- What a session uses of a GPU is not known here.

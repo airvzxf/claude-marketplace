@@ -11,9 +11,9 @@ exec(importlib.machinery.SourceFileLoader("__main__", os.path.realpath(__file__)
 from __future__ import annotations
 
 __doc__ = """claude-meter: a ledger of what Claude Code uses, kept for good: the tokens and,
-with its sampler on, the CPU, memory and disk. It also runs heavy work so that it
-yields to the rest of the machine, tells how fast a program is, and reserves the
-machine for its owner for a while.
+with its sampler on, the CPU, memory, disk and network. It also runs heavy work so
+that it yields to the rest of the machine, tells how fast a program is, and reserves
+the machine for its owner for a while.
 
 Claude Code deletes its transcripts after about 30 days. This keeps their numbers
 in a local SQLite file and tells what each project, folder, session, handoff
@@ -25,7 +25,7 @@ sessions used of this machine: that is known only from the day the sampler is on
   claude-meter report --by project,account --since 2026-12-01 --until 2026-12-15
   claude-meter report --chain 1a2b3c4d --by session --since all
   claude-meter report --json       the same facts for a program
-  claude-meter resources           CPU, memory and disk of each session, 2 days
+  claude-meter resources           CPU, memory, disk, network of each session, 2 days
   claude-meter resources --live --since 2h     only of the ones that are open now
   claude-meter resources --by project --since monday --sort disk
   claude-meter ingest              only read the transcripts that changed
@@ -55,6 +55,8 @@ In the table of resources, all the times are of observed time:
   peak      the highest interval of 10 seconds
   intense   the time in intense minutes; longest, in ones that follow each other
   RAM       the most at once, without the cache of the disk; swap goes beside it
+  received, sent   by its TCP connections to other computers, without headers, UDP
+            (QUIC, DNS, video) nor most of what lasts less than 10 seconds: approximate
   >50MB/s   the time in minutes that read and wrote more than that (--disk 50)
 What a session launches counts for it. Several that share a cgroup and that nobody
 can tell apart (the panes of a tmux) are one row, `shared`. What went through `run`
@@ -67,8 +69,9 @@ the machine. Its sources, which are only read:
 Claude Code's transcripts (also those of the agent-box plugin's boxes), the
 accounts of claude-account, the names of the handoff plugin's briefs, the
 history of claude-usage and, for the sampler, Claude Code's records of its open
-sessions, /proc and /sys. The first and these records are undocumented internals,
-so every field is read defensively.
+sessions, /proc, /sys and the list of TCP connections that the kernel gives to
+anybody (netlink), of which only sums are kept: no address, no port. The first and
+these records are undocumented internals, so every field is read defensively.
 
 Apart from reading, and from its ledger, the sampler does one thing: it stops the
 slices of systemd that `run` made for a session (claudeheavy-<its id>.slice) when
@@ -85,7 +88,7 @@ To read them every day, so that no transcript goes before it is read (Linux):
   cp $d/systemd/claude-meter.* ~/.config/systemd/user/
   systemctl --user daemon-reload
   systemctl --user enable --now claude-meter.timer
-To record the CPU, memory and disk too (Linux with cgroup v2), after these:
+To record the CPU, memory, disk and network too (Linux with cgroup v2), after these:
   cp $d/systemd/claude-meter-sampler.service ~/.config/systemd/user/
   systemctl --user daemon-reload
   systemctl --user enable --now claude-meter-sampler.service
@@ -114,6 +117,7 @@ import signal
 import sqlite3
 import stat
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -121,8 +125,8 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 
-VERSION = "0.4.0"
-SCHEMA = 2                    # PRAGMA user_version of the ledger
+VERSION = "0.5.0"
+SCHEMA = 3                    # PRAGMA user_version of the ledger
 MAX_LINE = 64 << 20           # real ones reach some MB
 MAX_COUNT = 10 ** 12          # tokens in one response: far above any real number
 LOCK_WAIT = 3                 # seconds that a report waits for another run
@@ -154,7 +158,7 @@ class Places:
         self.projects = f"{self.claude}/projects"
         self.records = f"{self.claude}/sessions"
         self.proc, self.cgroups, self.blocks = "/proc", "/sys/fs/cgroup", "/sys/dev/block"
-        self.cpus, self.thermal = "/sys/devices/system/cpu", "/sys/class/thermal"
+        self.cpus, self.thermal, self.nets = "/sys/devices/system/cpu", "/sys/class/thermal", "/sys/class/net"
         self.runtime = env.get("XDG_RUNTIME_DIR") or ""
         self.accounts = env.get("CLAUDE_ACCOUNTS_DIR") or f"{self.home}/.local/share/claude-accounts"
         self.usage = env.get("CLAUDE_USAGE_DIR") or f"{data}/claude-usage"
@@ -577,33 +581,60 @@ CREATE TABLE copies (response INTEGER NOT NULL, session INTEGER NOT NULL, at INT
     PRIMARY KEY (response, session)) WITHOUT ROWID;
 CREATE TABLE handoffs (brief TEXT PRIMARY KEY, author TEXT NOT NULL, next TEXT NOT NULL) WITHOUT ROWID
 """
-# What schema 2 added: the CPU, memory and disk that `sample` saw. The sampler writes only here.
-SAMPLES = """
+# What the sampler writes: whose each usage is, and since schema 2 the CPU, memory and disk, and since 3 the network.
+WATCHED = """
 -- Whose a usage is. key: the id of a session; those of several, with a space between them, that share a cgroup and that
 -- nobody can tell apart; or empty, the whole machine.
 CREATE TABLE owners (n INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
 -- Each session that was seen open. cwd: the first one of its record. wide: its cgroup may hold other programs.
 CREATE TABLE watched (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, wide INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL) WITHOUT ROWID;
 -- A session that another one of its cgroup launched: what it uses counts for that owner.
-CREATE TABLE inside (id TEXT NOT NULL, owner INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (id, owner)) WITHOUT ROWID;
+CREATE TABLE inside (id TEXT NOT NULL, owner INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (id, owner)) WITHOUT ROWID"""
+SAMPLES = """
 -- One interval between two samples: at is its end, ms how long it was. cpu and wait (for a CPU) are microseconds, the rest
--- bytes. NULL: nobody knows.
+-- bytes. got and sent: through the network. unseen: both ways, of the connections that ended before any sample saw them,
+-- which only the machine has. NULL: nobody knows.
 CREATE TABLE raw (at INTEGER NOT NULL, owner INTEGER NOT NULL, ms INTEGER NOT NULL, cpu INTEGER NOT NULL, read INTEGER, wrote INTEGER,
-    wait INTEGER, ram INTEGER, swap INTEGER, PRIMARY KEY (at, owner)) WITHOUT ROWID;
+    wait INTEGER, ram INTEGER, swap INTEGER, got INTEGER, sent INTEGER, unseen INTEGER, PRIMARY KEY (at, owner)) WITHOUT ROWID;
 -- The intervals that ended in a minute: at is its start. ms: how much of it was observed. peak: thousandths of a core, and
--- disk_peak: bytes per second, of one interval. ram and swap: averages by time. no_*: how many of the ms are without that
--- figure, which is of the rest of them.
+-- disk_peak and net_peak: bytes per second, of one interval. ram and swap: averages by time. no_*: how many of the ms are
+-- without that figure, which is of the rest of them.
 CREATE TABLE minutes (owner INTEGER NOT NULL, at INTEGER NOT NULL, ms INTEGER NOT NULL, cpu INTEGER NOT NULL, read INTEGER, wrote INTEGER,
     wait INTEGER, peak INTEGER NOT NULL, disk_peak INTEGER, ram INTEGER, ram_max INTEGER, swap INTEGER, swap_max INTEGER,
-    no_disk INTEGER NOT NULL, no_wait INTEGER NOT NULL, no_ram INTEGER NOT NULL, no_swap INTEGER NOT NULL, PRIMARY KEY (owner, at)) WITHOUT ROWID;
+    got INTEGER, sent INTEGER, unseen INTEGER, net_peak INTEGER, no_disk INTEGER NOT NULL, no_wait INTEGER NOT NULL, no_ram INTEGER NOT NULL,
+    no_swap INTEGER NOT NULL, no_net INTEGER NOT NULL, PRIMARY KEY (owner, at)) WITHOUT ROWID;
 -- The same of an hour, always worked out from its minutes until those are deleted (closed). top: thousandths of a core, of
 -- its highest minute.
 CREATE TABLE hours (owner INTEGER NOT NULL, at INTEGER NOT NULL, ms INTEGER NOT NULL, cpu INTEGER NOT NULL, read INTEGER, wrote INTEGER,
     wait INTEGER, peak INTEGER NOT NULL, disk_peak INTEGER, ram INTEGER, ram_max INTEGER, swap INTEGER, swap_max INTEGER,
-    no_disk INTEGER NOT NULL, no_wait INTEGER NOT NULL, no_ram INTEGER NOT NULL, no_swap INTEGER NOT NULL, top INTEGER NOT NULL,
-    closed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, at)) WITHOUT ROWID
+    got INTEGER, sent INTEGER, unseen INTEGER, net_peak INTEGER, no_disk INTEGER NOT NULL, no_wait INTEGER NOT NULL, no_ram INTEGER NOT NULL,
+    no_swap INTEGER NOT NULL, no_net INTEGER NOT NULL, top INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, at)) WITHOUT ROWID
 """
-STEPS = {0: (TABLES, SAMPLES), 1: (SAMPLES,)}    # what a ledger of each schema lacks
+# What `space --measure` writes. day is a local one, as 20261226, and at the moment when its last measure began.
+SPACE = """
+-- ms: how long the walk took. missed: how many projects and folders of boxes its time did not reach. The rest: how many
+-- projects were left out, and why.
+CREATE TABLE measures (day INTEGER PRIMARY KEY, at INTEGER NOT NULL, ms INTEGER NOT NULL, missed INTEGER NOT NULL, missing INTEGER NOT NULL,
+    no_folder INTEGER NOT NULL, unreachable INTEGER NOT NULL, home INTEGER NOT NULL, temporary INTEGER NOT NULL, in_boxes INTEGER NOT NULL);
+-- What each project takes in the disk, in bytes: own, its folder without the projects in it; boxes, its folder of boxes,
+-- NULL when the time did not reach it. *_unread: folders that could not be read, so there is more. gone: it is not there.
+CREATE TABLE space (project INTEGER NOT NULL, day INTEGER NOT NULL, at INTEGER NOT NULL, own INTEGER NOT NULL, files INTEGER NOT NULL,
+    unread INTEGER NOT NULL, boxes INTEGER, box_files INTEGER, box_unread INTEGER, gone INTEGER NOT NULL, PRIMARY KEY (project, day)) WITHOUT ROWID;
+-- free: what is left for the user, which can be less than size - used.
+CREATE TABLE disks (day INTEGER NOT NULL, mount TEXT NOT NULL, size INTEGER NOT NULL, used INTEGER NOT NULL, free INTEGER NOT NULL,
+    PRIMARY KEY (day, mount)) WITHOUT ROWID
+"""
+# The tables that schema 3 changed, with the columns that they had in 2. They are made again and filled, so that each one is
+# written only once here: a ledger that was upgraded and a new one are the same.
+OF_2 = "owner, at, ms, cpu, read, wrote, wait, peak, disk_peak, ram, ram_max, swap, swap_max, no_disk, no_wait, no_ram, no_swap"
+CHANGED = {"raw": "at, owner, ms, cpu, read, wrote, wait, ram, swap", "minutes": OF_2, "hours": f"{OF_2}, top, closed"}
+ASIDE = ";".join(f"ALTER TABLE {name} RENAME TO old_{name}" for name in CHANGED)
+BACK = ";".join(f"INSERT INTO {name} ({had}{'' if name == 'raw' else ', no_net'}) SELECT {had}{'' if name == 'raw' else ', ms'} FROM old_{name};DROP TABLE old_{name}"
+                for name, had in CHANGED.items())
+STEPS = {0: (TABLES, WATCHED, SAMPLES, SPACE), 1: (WATCHED, SAMPLES, SPACE), 2: (ASIDE, SAMPLES, BACK, SPACE)}    # what a ledger of each schema lacks
+# The same for one that is only read, and so stays as it is: what it lacks is empty, or unknown.
+ONLY_READ = {1: ";".join(STEPS[1]).replace("CREATE TABLE", "CREATE TEMP TABLE"), 2: SPACE.replace("CREATE TABLE", "CREATE TEMP TABLE") + "".join(
+    f";CREATE TEMP VIEW {name} AS SELECT *, NULL AS got, NULL AS sent, NULL AS unseen{'' if name == 'raw' else ', NULL AS net_peak, ms AS no_net'} FROM main.{name}" for name in CHANGED)}
 PLACE = ("at, cwd, forked, request_ref, agent, entrypoint, version, effort, attribution_agent, attribution_skill, "
          "attribution_plugin, hash")
 USED = "output, input, write_5m, write_1h, read, searches, fetches, thinking, cache_creation, model, speed, geo, service_tier"
@@ -665,9 +696,9 @@ def connect(places: Places, create: bool, wait: float = 30) -> sqlite3.Connectio
             upgrade(db, path, version, wait)
         elif version == 0:
             raise Problem(f"there is no ledger yet at {path}: run `claude-meter ingest`")
-        elif version < SCHEMA:    # only read: it stays as it is, and what it lacks is empty
-            for sql in statements(SAMPLES):
-                db.execute(sql.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+        elif version < SCHEMA:
+            for sql in statements(ONLY_READ[version]):
+                db.execute(sql)
         db.execute("PRAGMA synchronous = NORMAL")
     except BaseException:
         db.close()
@@ -712,7 +743,7 @@ class Ledger:
         self.places = places
         if blank:
             self.db = sqlite3.connect(":memory:", isolation_level=None)
-            for sql in statements(f"{TABLES};{SAMPLES}"):
+            for sql in statements(";".join(STEPS[0])):
                 self.db.execute(sql)
         else:
             self.db = connect(places, create)
@@ -1133,6 +1164,9 @@ class Used(NamedTuple):
     wait: int | None
     ram: int | None
     swap: int | None
+    got: int | None = None       # through the network
+    sent: int | None = None
+    unseen: int | None = None    # both ways, of connections that nobody knows whose were: only of the machine
 
 
 def whole(text) -> int | None:
@@ -1311,6 +1345,291 @@ def plus(a, b):
     return None if a is None or b is None else a + b
 
 
+# ---------------------------------------------------------------- the sampler: the network
+
+# Of netlink, by which the kernel tells anybody the TCP connections of all: the numbers of <linux/netlink.h>, <linux/sock_diag.h>
+# and <linux/inet_diag.h>.
+SOCK_DIAG, ERROR, DONE, ASK, CONNECTION = 4, 2, 3, 18, 20
+EVERY_ONE = 0x301             # the flags of a question for all of them: NLM_F_REQUEST, NLM_F_ROOT and NLM_F_MATCH
+STATES = 0xfff & ~(1 << 10) & ~(1 << 6)    # without the ones that only listen, and what is left of the ones that ended
+ENDS = 0b0101                 # the groups that hear the end of each one: SKNLGRP_INET_TCP_DESTROY and SKNLGRP_INET6_TCP_DESTROY
+INFO, CGROUP = 2, 21          # attributes: tcp_info, and the cgroup
+ANSWER = 1                    # seconds that the kernel has to tell all of them: it takes some milliseconds
+MISSES = 3                    # samples without a connection after which it is forgotten
+MANY = 1 << 14                # what is kept of the ones that are not there any more, and of the cgroups, before it is tidied
+
+
+class Connection(NamedTuple):
+    """What the kernel says of a TCP connection. An address has 4 bytes, also one of IPv4 inside IPv6, or 16."""
+    cookie: int               # no other one has it until the next reboot
+    here: bytes
+    there: bytes
+    got: int | None           # bytes, without headers. None for what is left of one that ended
+    sent: int | None
+    cgroup: int | None        # the inode of its folder. The end of a connection comes without it
+
+
+def messages(data: bytes):
+    """The messages that netlink sent together: the type of each one, the question that it answers and its content."""
+    at = 0
+    while len(data) - at >= 16:
+        length, kind, _, turn, _ = struct.unpack_from("=IHHII", data, at)
+        if not 16 <= length <= len(data) - at:
+            raise Unable("a message of the kernel is cut short")
+        yield kind, turn, data[at + 16:at + length]
+        at += (length + 3) & ~3
+
+
+def connection(body: bytes) -> Connection:
+    """A `struct inet_diag_msg` and its attributes, which come in any order."""
+    if len(body) < 72:
+        raise Unable("what the kernel says of a connection is cut short")
+
+    def address(at):
+        whole_ = body[at:at + (4 if body[0] == 2 else 16)]    # AF_INET
+        return whole_[12:] if whole_.startswith(b"\0" * 10 + b"\xff\xff") else whole_
+
+    found, at = {}, 72
+    while len(body) - at >= 4:
+        length, kind = struct.unpack_from("=HH", body, at)
+        if not 4 <= length <= len(body) - at:
+            break
+        found[kind] = body[at + 4:at + length]
+        at += (length + 3) & ~3
+    info, cgroup = found.get(INFO), found.get(CGROUP, b"")
+    if info is not None and len(info) < 136:
+        raise Unable("this kernel does not tell the bytes of a connection")
+    sent, got = struct.unpack_from("=QQ", info, 120) if info else (None, None)
+    return Connection(struct.unpack_from("=Q", body, 44)[0], address(8), address(24), got, sent, struct.unpack("=Q", cgroup)[0] if len(cgroup) == 8 else None)
+
+
+class Netlink:
+    """The TCP connections of this machine, whoever has them. What the kernel does not tell raises OSError or Unable."""
+
+    def __init__(self) -> None:
+        import socket    # not above: it would take longer than all that `run` does before its command
+
+        if not hasattr(socket, "AF_NETLINK"):
+            raise Unable("this Python has no netlink")
+        self.turn, self.sockets = 0, []
+        try:
+            for _ in range(2):
+                self.sockets.append(socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, SOCK_DIAG))
+            self.ends, self.asks = self.sockets
+            self.ends.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)    # two thousand ends, for the next sample to read
+            self.ends.bind((0, ENDS))
+            self.ends.setblocking(False)
+            self.asks.settimeout(ANSWER)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        for x in self.sockets:
+            x.close()
+
+    def ended(self) -> list[Connection]:
+        """The ones that ended since the last time, with all that they moved."""
+        out = []
+        for _ in range(1 << 16):    # they could come as fast as they are read
+            try:
+                data = self.ends.recv(1 << 16)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno != errno.ENOBUFS:    # there were more than what fits: it says so once, and goes on with the others
+                    raise
+                continue
+            out += [connection(body) for kind, _, body in messages(data) if kind == CONNECTION]
+        return out
+
+    def now(self) -> list[Connection]:
+        """The ones that there are."""
+        self.turn += 1
+        question = struct.pack("=BBBB48xII", 2, 0, 0, 1 << (INFO - 1), STATES, 0)    # of any family, whatever this one is
+        self.asks.send(struct.pack("=IHHII", 16 + len(question), ASK, EVERY_ONE, self.turn, 0) + question)
+        out, until = [], time.monotonic() + ANSWER
+        while time.monotonic() < until:
+            for kind, turn, body in messages(self.asks.recv(1 << 16)):
+                if turn != self.turn:
+                    continue
+                code = struct.unpack_from("=i", body)[0] if kind in (ERROR, DONE) and len(body) >= 4 else 0
+                if code < 0:
+                    raise Unable(f"the kernel does not tell the connections: {os.strerror(-code)}")
+                if kind == DONE:
+                    return out
+                if kind in (ASK, CONNECTION):
+                    out.append(connection(body))
+        raise Unable("the kernel did not tell the connections in time")
+
+
+def is_loopback(address: bytes) -> bool:
+    return address[0] == 127 if len(address) == 4 else address == b"\0" * 15 + b"\1"
+
+
+class Known:
+    """A connection that was seen in a sample."""
+    __slots__ = ("got", "sent", "cgroup", "outside", "misses")
+
+    def __init__(self, c: Connection, outside: bool):
+        self.got, self.sent, self.cgroup, self.outside, self.misses = c.got, c.sent, c.cgroup, outside, 0
+
+    def moved(self, c: Connection) -> tuple[int, int]:
+        """What went through it since the last time. One that its program reset can end with less: nobody knows how much."""
+        was, self.got, self.sent = (self.got, self.sent), c.got, c.sent
+        return max(0, c.got - was[0]), max(0, c.sent - was[1])
+
+
+class Network:
+    """What went through the network between two samples: of the machine, by the counters of its real interfaces; of each
+    cgroup, by its TCP connections with other computers."""
+
+    def __init__(self, places: Places, once):
+        self.places, self.once = places, once
+        self.cards: dict[str, tuple[int, int]] | None = None    # interface -> bytes received and sent, in the last sample
+        self.netlink: Netlink | None = None
+        self.whole = False                          # whether the last sample could ask for the connections
+        self.known: dict[int, Known] = {}           # by their cookie, also the ones of nobody
+        self.lost: dict[int, None] = {}             # the cookies of the forgotten ones: a program can keep for hours one that broke
+        self.paths: dict[int, str | None] = {}      # the inode of a cgroup -> its path, None for one that nobody follows
+        self.followed: set[str] = set()
+
+    def close(self) -> None:
+        if self.netlink is not None:
+            self.netlink.close()
+            self.netlink = None
+
+    # ---- the machine
+
+    def real(self, name: str) -> bool:
+        """Whether an interface is a real one. What goes through the others (lo, bridges, tunnels) stays here, or goes
+        through a real one too."""
+        return os.path.exists(f"{self.places.nets}/{name}/device")
+
+    def machine(self, counts: bool) -> tuple[int, int] | tuple[None, None]:
+        """The bytes received and sent. `counts`: whether there is a sample to compare with."""
+        text, before, now = small(f"{self.places.proc}/net/dev"), self.cards, {}
+        for line in (text or "").splitlines():
+            name, _, rest = line.partition(":")
+            name, figures = name.strip(), rest.split()
+            both = (whole(figures[0]), whole(figures[8])) if len(figures) > 8 else (None, None)
+            if None not in both and self.real(name):
+                now[name] = both
+        self.cards = now or None
+        same = {name for name in now if before and name in before}
+        if not counts or not same:
+            return None, None
+        used = [[a - b for a, b in zip(now[name], before[name])] for name in same]
+        got, sent = (sum(x) for x in zip((0, 0), *(pair for pair in used if min(pair) >= 0)))    # one that went back starts again
+        return (None, None) if max(got, sent) > MOST else (got, sent)
+
+    # ---- the sessions
+
+    def sessions(self, followed: set[str], counts: bool) -> tuple[dict[str, list[int]], int] | tuple[None, None]:
+        """What the connections of each cgroup got and sent, of those that are followed and those in them; and the bytes, both
+        ways, of the ones that ended before any sample saw them. `counts`: whether there is a sample to compare with: without
+        it, they are only remembered."""
+        try:
+            self.netlink = self.netlink or Netlink()
+            ended, there = self.netlink.ended(), self.netlink.now()    # in this order: one that ends in between is told in the next sample
+            for c in there:
+                if (c.got is None) != (c.cgroup is None):
+                    raise Unable("this kernel does not tell the " + ("cgroup of a connection: Linux 5.9 and later ones do" if c.cgroup is None else "bytes of a connection"))
+        except (OSError, Unable) as e:
+            self.close()
+            self.whole = False
+            self.once(f"what the sessions use of the network is not known: {e}", "network")
+            return None, None
+        counts, self.whole = counts and self.whole, True
+        own, bridges = {c.here for c in (*there, *ended)}, self.bridges()
+
+        def outside(c):
+            if is_loopback(c.there) or c.there in own:
+                return False
+            return len(c.there) == 16 or not any(int.from_bytes(c.there, sys.byteorder) & mask == net for net, mask in bridges)
+
+        there = [c for c in there if c.got is not None]    # the others are what is left of one whose end was told
+        moved, unseen = {}, 0
+
+        def add(was, got, sent):
+            path = self.paths.get(was.cgroup) if was.outside else None
+            if path is not None:
+                both = moved.setdefault(path, [0, 0])
+                both[:] = both[0] + got, both[1] + sent
+
+        for c in ended:
+            was = self.known.pop(c.cookie, None)
+            if c.got is None:
+                continue
+            if was:
+                add(was, *was.moved(c))
+            elif c.cookie in self.lost:
+                del self.lost[c.cookie]
+            elif outside(c):
+                unseen += c.got + c.sent
+        self.learn({c.cgroup for c in there}, followed)
+        for c in there:
+            was = self.known.get(c.cookie)
+            if was:
+                was.misses = 0
+                add(was, *was.moved(c))
+                continue
+            was = self.known[c.cookie] = Known(c, outside(c))
+            if c.cookie in self.lost:    # it came back, and what it moved before counted already
+                del self.lost[c.cookie]
+            else:
+                add(was, c.got, c.sent)
+        self.forget({c.cookie for c in there})
+        if not counts or max([unseen, *map(sum, moved.values())]) > MOST:
+            return None, None
+        return moved, unseen
+
+    def forget(self, there: set[int]) -> None:
+        """The connections that several samples did not see. Not at once: one can end between its two looks, or the kernel can
+        skip it, and taken for a new one it would count again."""
+        for cookie, was in list(self.known.items()):
+            if cookie not in there:
+                was.misses += 1
+                if was.misses == MISSES:
+                    del self.known[cookie]
+                    self.lost[cookie] = None
+        while len(self.lost) > MANY:    # the end of one that was not heard
+            del self.lost[next(iter(self.lost))]
+
+    def bridges(self) -> list[tuple[int, int]]:
+        """The networks of the bridges without a real interface, and their masks: only containers and virtual machines of this
+        machine are there."""
+        out = []
+        for line in (small(f"{self.places.proc}/net/route") or "").splitlines():
+            words = line.split()
+            if len(words) < 8 or not all(re.fullmatch(r"[0-9A-Fa-f]{8}", words[i], re.A) for i in (1, 2, 7)):
+                continue
+            net, gateway, mask = (int(words[i], 16) for i in (1, 2, 7))    # as they are in memory
+            bridge = f"{self.places.nets}/{words[0]}"
+            if mask and not gateway and os.path.isdir(f"{bridge}/bridge") and not any(self.real(e.name) for e in entries(f"{bridge}/brif")):
+                out.append((net, mask))
+        return out
+
+    def learn(self, cgroups: set[int], followed: set[str]) -> None:
+        """Know the path of each cgroup that has a connection. Only one that was never seen needs a look at the folders."""
+        new, self.followed = followed - self.followed, followed
+        if new:    # one that was of nobody can be in it
+            self.paths = {n: path for n, path in self.paths.items() if path is not None}
+        if len(self.paths) > MANY:    # each command of `run` has its own
+            used = {was.cgroup for was in self.known.values()}
+            self.paths = {n: path for n, path in self.paths.items() if n in used}
+        lacking = cgroups - self.paths.keys()
+        todo = list(followed) if lacking else []
+        while todo:
+            path = todo.pop()
+            st = look(f"{self.places.cgroups}{path}")
+            if st:
+                self.paths[st.st_ino] = path
+                todo += [f"{path}/{name}" for name in folders(f"{self.places.cgroups}{path}") if f"{path}/{name}" not in followed]
+        for n in lacking:
+            self.paths.setdefault(n, None)
+
+
 # ---------------------------------------------------------------- the slices of `run`
 
 # A dash in the name of a slice is a level: the ones of the sessions live inside the outer one, which has none and so is
@@ -1338,10 +1657,11 @@ def empty(places: Places, path: str) -> bool:
     return figure(small(f"{places.cgroups}{path}/cgroup.events"), "populated") == 0
 
 
-def used_by_slice(before: Reading | None, now: Reading | None, kind, idle: bool) -> Used | None:
+def used_by_slice(before: Reading | None, now: Reading | None, kind, idle: bool, moved: bool = False) -> Used | None:
     """The same as used_between, of the slice of a session, which has nothing from before `run` made it: one that was not
     there (`before` is None), or whose counters went back because it was made again, counts from zero. None when nothing
-    ran in it. `idle`: nothing runs now, so what is left of its memory (files in a tmpfs) is of no program."""
+    ran in it. `idle`: nothing runs now, so what is left of its memory (files in a tmpfs) is of no program. `moved`: something
+    went through the network."""
     if now is None:
         return None
     if before is not None:
@@ -1351,7 +1671,7 @@ def used_by_slice(before: Reading | None, now: Reading | None, kind, idle: bool)
             before = None
     before = before or Reading(0, 0, {}, None, None)
     used = used_between(before, now, kind)
-    if used is None or idle and not (used.cpu or used.read or used.wrote):
+    if used is None or idle and not (used.cpu or used.read or used.wrote or moved):
         return None
     return used._replace(ram=0, swap=0) if idle else used
 
@@ -1383,7 +1703,7 @@ def ask(wait: float, *command: str) -> str | None:
 
 # ---------------------------------------------------------------- the sampler: minutes and hours
 
-PART = "ms, cpu, read, wrote, wait, peak, disk_peak, ram, ram_max, swap, swap_max, no_disk, no_wait, no_ram, no_swap"
+PART = "ms, cpu, read, wrote, wait, peak, disk_peak, ram, ram_max, swap, swap_max, no_disk, no_wait, no_ram, no_swap, got, sent, unseen, net_peak, no_net"
 
 
 class Part(NamedTuple):
@@ -1403,12 +1723,18 @@ class Part(NamedTuple):
     no_wait: int
     no_ram: int
     no_swap: int
+    got: int | None
+    sent: int | None
+    unseen: int | None
+    net_peak: int | None
+    no_net: int
 
     @classmethod
     def of(cls, ms: int, used: Used) -> Part:
-        cpu, read, wrote, wait, ram, swap = used
+        cpu, read, wrote, wait, ram, swap, got, sent, unseen = used
         return cls(ms, cpu, read, wrote, wait, round(cpu / ms), None if read is None else round((read + wrote) * 1000 / ms), ram, ram, swap, swap,
-                   *(ms if x is None else 0 for x in (read, wait, ram, swap)))
+                   *(ms if x is None else 0 for x in (read, wait, ram, swap)), got, sent, unseen, None if got is None else round((got + sent) * 1000 / ms),
+                   ms if got is None else 0)
 
     def together(self, other: Part) -> Part:
         """Both together: sums add up, the highest stays, and an average goes by the time that it was known."""
@@ -1419,7 +1745,8 @@ class Part(NamedTuple):
         return Part(a.ms + b.ms, a.cpu + b.cpu, added(a.read, b.read), added(a.wrote, b.wrote), added(a.wait, b.wait), max(a.peak, b.peak),
                     highest(a.disk_peak, b.disk_peak), mean(a.ram, a.ms - a.no_ram, b.ram, b.ms - b.no_ram), highest(a.ram_max, b.ram_max),
                     mean(a.swap, a.ms - a.no_swap, b.swap, b.ms - b.no_swap), highest(a.swap_max, b.swap_max),
-                    a.no_disk + b.no_disk, a.no_wait + b.no_wait, a.no_ram + b.no_ram, a.no_swap + b.no_swap)
+                    a.no_disk + b.no_disk, a.no_wait + b.no_wait, a.no_ram + b.no_ram, a.no_swap + b.no_swap,
+                    added(a.got, b.got), added(a.sent, b.sent), added(a.unseen, b.unseen), highest(a.net_peak, b.net_peak), a.no_net + b.no_net)
 
     @property
     def cores(self) -> int:
@@ -1459,9 +1786,10 @@ def store(db: sqlite3.Connection, ticks, watched: dict[str, list], inside: dict[
     for tick in ticks:
         for key, used in tick.used.items():
             owner, part = number(key), Part.of(tick.ms, used)
-            db.execute("INSERT INTO raw (at, owner, ms, cpu, read, wrote, wait, ram, swap) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            db.execute(f"INSERT INTO raw (at, owner, ms, cpu, read, wrote, wait, ram, swap, got, sent, unseen) VALUES ({marks(12)}) "
                        "ON CONFLICT (at, owner) DO UPDATE SET ms = ms + excluded.ms, cpu = cpu + excluded.cpu, read = read + excluded.read, "
-                       "wrote = wrote + excluded.wrote, wait = wait + excluded.wait, ram = excluded.ram, swap = excluded.swap",
+                       "wrote = wrote + excluded.wrote, wait = wait + excluded.wait, ram = excluded.ram, swap = excluded.swap, "
+                       "got = got + excluded.got, sent = sent + excluded.sent, unseen = unseen + excluded.unseen",
                        (tick.at, owner, tick.ms, *used))    # the same moment again: the clock went back
             at = owner, tick.at - tick.at % MINUTE_MS
             minutes[at] = minutes[at].together(part) if at in minutes else part
@@ -1471,14 +1799,14 @@ def store(db: sqlite3.Connection, ticks, watched: dict[str, list], inside: dict[
         shut = db.execute(f"SELECT top, {PART} FROM hours WHERE owner = ? AND at = ? AND closed", (owner, hour)).fetchone()
         if shut:
             whole_hour = Part(*shut[1:]).together(part)
-            db.execute(f"REPLACE INTO hours (owner, at, {PART}, top, closed) VALUES ({marks(19)})", (owner, hour, *whole_hour, max(shut[0], part.cores), 1))
+            db.execute(f"REPLACE INTO hours (owner, at, {PART}, top, closed) VALUES ({marks(len(Part._fields) + 4)})", (owner, hour, *whole_hour, max(shut[0], part.cores), 1))
             continue
         was = db.execute(f"SELECT {PART} FROM minutes WHERE owner = ? AND at = ?", (owner, at)).fetchone()
-        db.execute(f"REPLACE INTO minutes (owner, at, {PART}) VALUES ({marks(17)})", (owner, at, *(Part(*was).together(part) if was else part)))
+        db.execute(f"REPLACE INTO minutes (owner, at, {PART}) VALUES ({marks(len(Part._fields) + 2)})", (owner, at, *(Part(*was).together(part) if was else part)))
         hours.add((owner, hour))
     for owner, hour in hours:
         parts = [Part(*row) for row in db.execute(f"SELECT {PART} FROM minutes WHERE owner = ? AND at >= ? AND at < ? ORDER BY at", (owner, hour, hour + HOUR_MS))]
-        db.execute(f"REPLACE INTO hours (owner, at, {PART}, top) VALUES ({marks(18)})",
+        db.execute(f"REPLACE INTO hours (owner, at, {PART}, top) VALUES ({marks(len(Part._fields) + 3)})",
                    (owner, hour, *functools.reduce(Part.together, parts), max(p.cores for p in parts)))
     db.executemany("INSERT INTO watched (id, cwd, wide, first, last) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
                    "cwd = CASE cwd WHEN '' THEN excluded.cwd ELSE cwd END, wide = max(wide, excluded.wide), "
@@ -1549,6 +1877,7 @@ class Sampler:
         self.inside: dict[tuple[str, str], list] = {}     # session, owner -> [first, last]
         self.unused: dict[str, tuple[tuple, float]] = {}    # slice of a session -> its counters, and since when they are the same
         self.records: dict[str, dict] = {}
+        self.network = Network(places, self.once)
         self.sids: set[str] = set()
         self.odd: set[str] = set()
         self.said: set[str] = set()
@@ -1619,19 +1948,28 @@ class Sampler:
         if before and ms < 1:
             return
         self.count, self.last = self.count + 1, Before(clock, owners, dict(readings))    # its own: `tidy` takes some away
+        counts = before is not None and ms <= self.longest * 1000
+        got, sent = self.network.machine(counts)
+        moved, unseen = self.network.sessions({*owners, *slices, *(before.owners if before else ())}, counts)
         self.tidy({path: readings[path] for path in slices}, idle, clock)
         if before is None:
             return
-        if ms > self.longest * 1000:
+        if not counts:
             self.say(f"{ms / 1000:.0f} s went by without a sample: what was used in them is not counted")
             return
         kind = functools.lru_cache(maxsize=None)(functools.partial(device_kind, self.places))    # a disk can come and go
         parts = {path: used_between(before.readings.get(path), readings[path], kind) for path in {"", *before.owners}}
         machine = parts.pop("")
-        parts.update({path: used_by_slice(before.readings.get(path), readings[path], kind, path in idle) for path in slices})
-        parts = {path: used for path, used in parts.items() if used}
         whose = {**before.owners, **slices}
-        used: dict[str, Used] = {} if machine is None else {"": machine}
+        net: dict[str, list[int]] = {}    # followed cgroup -> bytes received and sent
+        here = {path for path in whose if readings[path]}    # one that is gone has no interval: what it did last is of the one that it was in
+        for path, both in (moved or {}).items():
+            nearest = path if path in here else next_above(path, here)
+            if nearest:
+                net[nearest] = [a + b for a, b in zip(net.get(nearest, (0, 0)), both)]
+        parts.update({path: used_by_slice(before.readings.get(path), readings[path], kind, path in idle, any(net.get(path, ()))) for path in slices})
+        parts = {path: used for path, used in parts.items() if used}
+        used: dict[str, Used] = {} if machine is None else {"": machine._replace(got=got, sent=sent, unseen=unseen)}
         for path, part in parts.items():
             for other in parts:
                 if other != path and next_above(other, parts) == path:
@@ -1641,6 +1979,8 @@ class Sampler:
                 cwd = self.recorded(key)
                 if cwd:
                     self.watched[key] = [cwd, False, at, at]
+            if moved is not None:    # each connection is already of only one of them
+                part = part._replace(got=net.get(path, (0, 0))[0], sent=net.get(path, (0, 0))[1])
             used[key] = Used(*map(plus, used[key], part)) if key in used else part
         if used:
             self.ticks.append(Tick(clock, at, ms, used))
@@ -1761,6 +2101,7 @@ class Sampler:
             if not self.write():
                 self.say(f"it ends, and the last {sum(tick.ms for tick in self.ticks) / 1000:.0f} s of samples could not be written")
             self.close()
+            self.network.close()
 
 
 def next_above(path: str, others) -> str | None:
@@ -2318,8 +2659,9 @@ TURN_ON = "`systemctl --user enable --now claude-meter-sampler.service` turns it
 # What a question reads: the minutes and, of the hours whose minutes were deleted, their sums. For --by sample, the intervals.
 MINUTES, HOURS = "(SELECT *, NULL AS top FROM minutes)", "(SELECT * FROM hours WHERE closed)"
 RAW = ("(SELECT at, owner, ms, cpu, read, wrote, wait, cpu / ms AS peak, (read + wrote) * 1000 / ms AS disk_peak, ram, ram AS ram_max, swap, "
-       "swap AS swap_max, (read IS NULL) * ms AS no_disk, (wait IS NULL) * ms AS no_wait, (ram IS NULL) * ms AS no_ram, "
-       "(swap IS NULL) * ms AS no_swap, NULL AS top FROM raw)")
+       "swap AS swap_max, got, sent, unseen, (got + sent) * 1000 / ms AS net_peak, (read IS NULL) * ms AS no_disk, (wait IS NULL) * ms AS no_wait, "
+       "(ram IS NULL) * ms AS no_ram, (swap IS NULL) * ms AS no_swap, (got IS NULL) * ms AS no_net, NULL AS top FROM raw)")
+LACKING = {"disk": "no_disk", "cpu_wait": "no_wait", "ram": "no_ram", "swap": "no_swap", "network": "no_net"}    # figure -> the time without it
 
 
 class Thresholds(NamedTuple):
@@ -2374,10 +2716,11 @@ def joined(a: str | None, b: str | None) -> str:
 # What a row adds up, and how that of the hours without minutes goes with the rest: PLAIN, whoever each minute is of, and
 # TIMED, of the spans.
 PLAIN = {"cpu": ("sum(cpu)", added), "read": ("sum(read)", added), "wrote": ("sum(wrote)", added), "wait": ("sum(wait)", added), "peak": ("max(peak)", highest),
-         "disk_peak": ("max(disk_peak)", highest), "ram_max": ("max(ram_max)", highest), "swap_max": ("max(swap_max)", highest), "top": ("max(top)", highest),
+         "disk_peak": ("max(disk_peak)", highest), "got": ("sum(got)", added), "sent": ("sum(sent)", added), "unseen": ("sum(unseen)", added),
+         "net_peak": ("max(net_peak)", highest), "no_net": ("sum(no_net)", added), "ram_max": ("max(ram_max)", highest), "swap_max": ("max(swap_max)", highest), "top": ("max(top)", highest),
          "who": ("group_concat(DISTINCT owner)", joined)}
 TIMED = {"first": ("min(at)", lambda a, b: b if a is None else a if b is None else min(a, b)), "last": ("max(at)", highest), "ms": ("sum(ms)", added),
-               "cores": ("max(cores)", highest), "rate": ("max(rate)", highest), "crowd": ("max(crowd)", highest),
+               "cores": ("max(cores)", highest), "rate": ("max(rate)", highest), "net_rate": ("max(net_rate)", highest), "crowd": ("max(crowd)", highest),
                "ram": ("sum(ram * ram_ms)", added), "ram_ms": ("sum(ram_ms)", added), "ram_most": ("max(ram)", highest),
                "swap": ("sum(swap * swap_ms)", added), "swap_ms": ("sum(swap_ms)", added), "swap_most": ("max(swap)", highest)}
 
@@ -2403,6 +2746,7 @@ def spans_of(source: str, some: str, several: bool, machine: int | None) -> str:
                        for name in ("ram", "swap"))
     whole = f"LEFT JOIN (SELECT at AS moment, ms AS whole FROM {source} WHERE owner = {machine or 0}) ON moment = at" if several else ""
     return (f"SELECT at, {time_of('ms')} AS ms, {total('cpu')} / ({time_of('ms')} * 1000.0) AS cores, {total('(read + wrote)')} * 1000.0 / {time_of('ms - no_disk')} AS rate, "
+            f"{total('(got + sent)')} * 1000.0 / {time_of('ms - no_net')} AS net_rate, "
             f"{memory}, {'count(*)' if several else 1} AS crowd FROM {source} {whole} WHERE {some}{' GROUP BY at' if several else ''}")
 
 
@@ -2475,7 +2819,8 @@ def figures(total: dict, times: list | None, active: list[float], intense: list[
         "cpu_wait_seconds": None if total["wait"] is None else round(total["wait"] / 1e6, 3),
         "ram_average_bytes": average("ram"), "ram_max_bytes": most("ram_max", "ram_most"), "swap_average_bytes": average("swap"), "swap_max_bytes": most("swap_max", "swap_most"),
         "disk_read_bytes": total["read"], "disk_written_bytes": total["wrote"],
-        "disk_peak_bytes_per_second": most("disk_peak", "rate"), "disk_hard_seconds": seconds(on_disk)}
+        "disk_peak_bytes_per_second": most("disk_peak", "rate"), "disk_hard_seconds": seconds(on_disk),
+        "network_received_bytes": total["got"], "network_sent_bytes": total["sent"], "network_peak_bytes_per_second": most("net_peak", "net_rate")}
 
 
 def share(part: float, total: float) -> float | None:
@@ -2585,7 +2930,7 @@ def open_now(places: Places) -> set[str]:
 
 
 def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
-    """The answer to a question about CPU, memory and disk, as --json prints it."""
+    """The answer to a question about CPU, memory, disk and network, as --json prints it."""
     db, places, t, watched = ledger.db, ledger.places, thresholds(a), Watched(ledger)
     db.execute("PRAGMA cache_size = -64000")    # 64 MB at most, for the minutes of months
     owners = {n: tuple(key.split()) for n, key in db.execute("SELECT n, key FROM owners")}
@@ -2615,12 +2960,14 @@ def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
         return (wanted is None or sid in wanted) and (a.project is None or watched.project(sid) == filters["project"])
 
     spent: dict[int, int] = {}                  # owner -> its CPU in the range
+    moved: list[int | None] = [None, None]      # what all the sessions received and sent
     lacking: dict[int, set[str]] = {}           # owner -> the figures that some of its time is without
     for source in filter(None, sources):
-        for n, cpu, *without in db.execute(f"SELECT owner, sum(cpu), sum(no_disk), sum(no_wait), sum(no_ram), sum(no_swap) FROM {source} "
-                                           "WHERE owner IN (SELECT n FROM owners) AND at >= ? AND at < ? GROUP BY owner", (low, high)):
+        for n, cpu, got, sent, *without in db.execute(f"SELECT owner, sum(cpu), sum(got), sum(sent), {', '.join(f'sum({x})' for x in LACKING.values())} FROM {source} "
+                                                      "WHERE owner IN (SELECT n FROM owners) AND at >= ? AND at < ? GROUP BY owner", (low, high)):
             spent[n] = spent.get(n, 0) + cpu
-            lacking.setdefault(n, set()).update(name for name, ms in zip(("disk", "cpu_wait", "ram", "swap"), without) if ms)
+            moved = moved if n == machine else [added(moved[0], got), added(moved[1], sent)]
+            lacking.setdefault(n, set()).update(name for name, ms in zip(LACKING, without) if ms)
 
     whose = {"session": lambda sid: sid, "project": watched.project, "chain": lambda sid: chains[sid].sids[0]}
     groups: dict[tuple, list[int]] = {}         # (value of each key that says whose, the sessions when it is a row apart) -> owners
@@ -2644,9 +2991,9 @@ def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             rows.append(({**row, "shared": list(shared) if shared else None, "sessions": len(sids), "live": bool(alive & set(sids)),
                           "last_observed": stamp(total["last"])}, facts, here, sids))
 
-    whole_machine = None
+    whole_machine, sums = None, {}
     if machine in spent:
-        (_, whole_machine), = measure(db, sources, [machine], machine, low, high, t).values()
+        (sums, whole_machine), = measure(db, sources, [machine], machine, low, high, t).values()
     threads = os.cpu_count() or 1
     used, could = (whole_machine["cpu_seconds"], threads * whole_machine["observed_seconds"]) if whole_machine else (0, 0)
     for _, facts, _, _ in rows:
@@ -2654,12 +3001,15 @@ def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     if whole_machine:
         others = max(0.0, used - sum(cpu for n, cpu in spent.items() if n != machine) / 1e6)
         whole_machine.update(threads=threads, share_of_all_percent=share(used, could), other_programs_cpu_seconds=round(others, 3),
-                             other_programs_percent=share(others, used))
+                             other_programs_percent=share(others, used), network_unseen_bytes=sums["unseen"],
+                             **{f"network_{name}_by_sessions_percent": None if mine is None or not whole_ else min(100.0, share(mine, whole_))
+                                for name, mine, whole_ in zip(("received", "sent"), moved, (sums["got"], sums["sent"]))})
 
     sort = a.sort or ("cpu" if a.by[0] in WHOSE else "time")
     rank = {"cpu": lambda row, facts: facts["cpu_seconds"], "peak": lambda row, facts: facts["peak_cores"], "intense": lambda row, facts: facts["intense_seconds"],
             "ram": lambda row, facts: facts["ram_max_bytes"], "time": lambda row, facts: row["last_observed"]["epoch"],
-            "disk": lambda row, facts: added(facts["disk_read_bytes"], facts["disk_written_bytes"])}[sort]
+            "disk": lambda row, facts: added(facts["disk_read_bytes"], facts["disk_written_bytes"]),
+            "net": lambda row, facts: added(facts["network_received_bytes"], facts["network_sent_bytes"])}[sort]
     rows.sort(key=lambda x: (-(rank(x[0], x[1]) or 0), [str(x[0][key]) for key in a.by]))
     shown = rows[:a.top] if a.top else rows
     written = newest_briefs(places) if "chain" in a.by and "session" not in a.by else {}
@@ -2680,10 +3030,11 @@ def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
         "sort": sort, "rows": out, "more": len(rows) - len(shown), "machine": whole_machine,
         "coverage": {
             "first_sample": stamp(first), "starts_before_data": first is None or round(since * 1000) < first,
-            "observed_seconds": whole_machine["observed_seconds"] if whole_machine else 0, "range_seconds": round(min(until, max(now, since)) - since, 3),
+            "observed_seconds": whole_machine["observed_seconds"] if whole_machine else 0,
+            "network_observed_seconds": round((sums["ms"] - sums["no_net"]) / 1000, 3) if whole_machine else 0, "range_seconds": round(min(until, max(now, since)) - since, 3),
             "sampler_running": runs, "last_sample": stamp(last), "only_sums_until": stamp(None if exact or old is None else old + HOUR_MS),
             "wide_sessions": sorted(sid for sid in sids if watched.seen.get(sid, (0, 0))[1]),
-            "unknown_figures": {name: sorted({sid for n in mine if name in lacking[n] for sid in owners[n]}) for name in ("disk", "cpu_wait", "ram", "swap")},
+            "unknown_figures": {name: sorted({sid for n in mine if name in lacking[n] for sid in owners[n]}) for name in LACKING},
             "counted_inside": counted_inside(db, owners, filters["session"], low, high), "note": note}}
 
 
@@ -2984,7 +3335,8 @@ def resource_columns(disk: float) -> dict:
             "used": lambda r: percent(r["share_of_used_percent"]), "p50": lambda r: number(r["p50_cores"]), "p95": lambda r: number(r["p95_cores"]),
             "peak": lambda r: number(r["peak_cores"]), "intense": lambda r: lasted(r["intense_seconds"]), "longest": lambda r: lasted(r["longest_intense_seconds"]),
             "RAM": lambda r: size(r["ram_max_bytes"]), "swap": lambda r: size(r["swap_max_bytes"]), "read": lambda r: size(r["disk_read_bytes"]),
-            "written": lambda r: size(r["disk_written_bytes"]), f">{disk:g}MB/s": lambda r: lasted(r["disk_hard_seconds"])}
+            "written": lambda r: size(r["disk_written_bytes"]), "received": lambda r: size(r["network_received_bytes"]),
+            "sent": lambda r: size(r["network_sent_bytes"]), f">{disk:g}MB/s": lambda r: lasted(r["disk_hard_seconds"])}
 
 
 def ids(sids: list[str]) -> str:
@@ -3037,15 +3389,28 @@ def resource_notes(data: dict, now: float) -> list[tuple[str, bool]]:
         out.append(("The peak of a row with several sessions can be higher: their intervals are not matched.", False))
     if any(row["shared"] for row in data["rows"]):
         out.append(("Shared: these sessions run in one cgroup, and nobody can tell which of them used it.", False))
+    if any(row["network_received_bytes"] is not None for row in data["rows"]):
+        unseen = machine and not any(data["filters"][key] for key in WHOSE) and machine["network_unseen_bytes"]    # it can be of a browser
+        out.append(("The network of a session is approximate: its TCP to other computers, without headers or UDP" + (
+            f"; in the whole machine, {size(unseen)} or more were of connections too short to tell whose." if unseen else "."), False))
     if machine:
         disk = f", {size(machine['disk_read_bytes'])} read and {size(machine['disk_written_bytes'])} written" if machine["disk_read_bytes"] is not None else ""
         memory = f", up to {size(machine['ram_max_bytes'])} of RAM and {size(machine['swap_max_bytes'])} of swap"
+        net, explained = "", ""
+        if machine["network_received_bytes"] is not None:
+            net = f", {size(machine['network_received_bytes'])} received and {size(machine['network_sent_bytes'])} sent"
+        if machine["network_received_by_sessions_percent"] is not None and machine["network_sent_by_sessions_percent"] is not None:
+            explained = (f" The sessions explain {percent(machine['network_received_by_sessions_percent'])} of what it received and "
+                         f"{percent(machine['network_sent_by_sessions_percent'])} of what it sent.")
         out.append((f"The whole machine: {number(machine['core_hours'])} core-hours, {number(machine['average_cores'])} cores on average, "
-                    f"{percent(machine['share_of_all_percent'])} of its {machine['threads']} threads{memory}{disk}. "
-                    f"{percent(machine['other_programs_percent'])} of its CPU is of other programs, not of any session.", False))
+                    f"{percent(machine['share_of_all_percent'])} of its {machine['threads']} threads{memory}{disk}{net}. "
+                    f"{percent(machine['other_programs_percent'])} of its CPU is of other programs, not of any session.{explained}", False))
     if facts["first_sample"]:
         started = f": the sampler started {clock(facts['first_sample'])}" if facts["starts_before_data"] else ""
         out.append((f"Observed {lasted(facts['observed_seconds'], ' ')} of {lasted(facts['range_seconds'], ' ')}{started}.", bool(started)))
+        if facts["network_observed_seconds"] < facts["observed_seconds"]:
+            known = facts["network_observed_seconds"]
+            out.append(("The network of the machine is " + (f"known only for {lasted(known, ' ')} of that: it was more than what is here." if known else "not known."), True))
         last = f"Last sample {clock(facts['last_sample'])} ({ago(now - facts['last_sample']['epoch'])}). " if facts["last_sample"] else ""
         out.append((f"{last}The sampler is running, and writes once a minute." if facts["sampler_running"] else f"{last}The sampler is not running: {TURN_ON}.",
                     not facts["sampler_running"]))
@@ -3053,7 +3418,7 @@ def resource_notes(data: dict, now: float) -> list[tuple[str, bool]]:
         out.append((f"Before {clock(facts['only_sums_until'])} only the sums, averages and maximums of each hour are left: the rest is worked out without that part.", True))
     if facts["wide_sessions"]:
         out.append((f"Their cgroup may hold other programs too, an editor for example: {some(facts['wide_sessions'])}.", True))
-    for name, what in (("disk", "The disk"), ("cpu_wait", "The wait for the CPU"), ("ram", "The RAM"), ("swap", "The swap")):
+    for name, what in (("disk", "The disk"), ("cpu_wait", "The wait for the CPU"), ("ram", "The RAM"), ("swap", "The swap"), ("network", "The network")):
         if facts["unknown_figures"][name]:
             out.append((f"{what} is not known, for all or part of the time, of: {some(facts['unknown_figures'][name])}.", True))
     for x in facts["counted_inside"] or []:
@@ -3159,7 +3524,7 @@ ASKING, MOVING = 5, 2         # seconds: the most that a command waits for syste
 
 
 class Unable(Exception):
-    """Why a command, or a window, cannot yield to all the rest."""
+    """Why a command, or a window, cannot yield to all the rest; or why the kernel does not tell something."""
 
 
 def session_here(places: Places) -> str | None:
@@ -4379,7 +4744,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     r.add_argument("--no-refresh", action="store_true", help="do not read the transcripts first")
     r.add_argument("--json", action="store_true", help="print JSON instead of text")
     about = "In the table of resources" + (__doc__ or "").partition("In the table of resources")[2].partition("The ledger is")[0]
-    u = commands.add_parser("resources", help="the CPU, memory and disk of the sessions in a range", allow_abbrev=False, epilog=about,
+    u = commands.add_parser("resources", help="the CPU, memory, disk and network of the sessions in a range", allow_abbrev=False, epilog=about,
                             formatter_class=argparse.RawDescriptionHelpFormatter)
     u.add_argument("--by", type=resource_key_list, default=["session"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(RESOURCE_KEYS)}")
     u.add_argument("--since", default="2d", metavar="T", help="from when (2d): see claude-meter --help")
@@ -4388,13 +4753,13 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     u.add_argument("--session", type=filled, metavar="SID", help="only this session: its id, or 4 characters or more of its start")
     u.add_argument("--chain", type=filled, metavar="SID8", help="only the chain of handoffs that this session is in")
     u.add_argument("--live", action="store_true", help="only the sessions that are open now")
-    u.add_argument("--sort", choices=("cpu", "peak", "intense", "ram", "disk", "time"),
+    u.add_argument("--sort", choices=("cpu", "peak", "intense", "ram", "disk", "net", "time"),
                    help="the greatest first, or the newest (default: cpu, and time when the first key is one of time)")
     u.add_argument("--top", type=natural, default=20, metavar="N", help="how many rows (20); 0 for all")
     u.add_argument("--cores", type=filled, metavar="LOW,HIGH", help="relaxed is under LOW cores and intense over HIGH (1,4, or CLAUDE_METER_CORES)")
     u.add_argument("--disk", type=filled, metavar="MB", help="hard on the disk is over so many MB per second (50, or CLAUDE_METER_DISK)")
     u.add_argument("--json", action="store_true", help="print JSON instead of text")
-    m = commands.add_parser("sample", help="record the CPU, memory and disk of every open session, until it is stopped", allow_abbrev=False)
+    m = commands.add_parser("sample", help="record the CPU, memory, disk and network of every open session, until it is stopped", allow_abbrev=False)
     m.add_argument("--every", type=seconds_of(1, 60), default=EVERY, metavar="SECONDS", help=f"how often, from 1 to 60 ({EVERY})")
     m.add_argument("--for", type=seconds_of(1, 10 ** 8), dest="seconds", metavar="SECONDS", help="end after this time, and say what it cost")
     i = commands.add_parser("ingest", help="read the transcripts that changed", allow_abbrev=False)

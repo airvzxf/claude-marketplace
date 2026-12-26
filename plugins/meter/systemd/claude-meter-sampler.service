@@ -1,0 +1,13 @@
+[Unit]
+Description=Record the CPU, memory and disk that each Claude Code session uses
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/claude-meter sample
+Restart=always
+RestartSec=30
+# 78: it can never work on this machine.
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target

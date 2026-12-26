@@ -1,36 +1,57 @@
 #!/usr/bin/env python3
-"""claude-meter: a ledger of the tokens Claude Code uses, kept for good.
+"""claude-meter: a ledger of what Claude Code uses, kept for good: the tokens and,
+with its sampler on, the CPU, memory and disk.
 
 Claude Code deletes its transcripts after about 30 days. This keeps their numbers
 in a local SQLite file and tells what each project, folder, session, handoff
-chain, account or model used, between any two dates.
+chain, account or model used, between any two dates. Nothing keeps what the
+sessions used of this machine: that is known only from the day the sampler is on.
 
   claude-meter                     the last 7 days, by project (as `report`)
   claude-meter report --by account --since monday
   claude-meter report --by project,account --since 2026-12-01 --until 2026-12-15
   claude-meter report --chain 1a2b3c4d --by session --since all
   claude-meter report --json       the same facts for a program
-  claude-meter ingest              only read what changed
+  claude-meter resources           CPU, memory and disk of each session, 2 days
+  claude-meter resources --live --since 2h     only of the ones that are open now
+  claude-meter resources --by project --since monday --sort disk
+  claude-meter ingest              only read the transcripts that changed
+  claude-meter sample              the sampler: a service, until it is stopped
   claude-meter status              the ledger itself: how big, since when, last read
 
 T, in --since and --until, in local time: 90m, 2h, 2d or 1w (that long ago, a day
 is 24 hours), today, yesterday, monday (this week's), 2026-12-20,
 "2026-12-20 18:00", or all (only in --since). In --until, a day means its end.
 
-In the table, write and read are of the prompt cache. USD is the equivalent at
-API prices, never what a subscription paid. An account is measured (the request
-says it), inferred (from the rest of its session) or unknown. ~W% is an estimate
-of the points of the weekly limit, from the history that claude-usage keeps;
-without that history there is none.
+In the table of report, write and read are of the prompt cache. USD is the
+equivalent at API prices, never what a subscription paid. An account is measured
+(the request says it), inferred (from the rest of its session) or unknown. ~W% is
+an estimate of the points of the weekly limit, from the history that claude-usage
+keeps; without that history there is none.
+
+In the table of resources, all the times are of observed time:
+  cores     of a minute: its CPU time by the seconds of it that were observed
+  relaxed   under 1 core; medium, 1 to 4; intense, over 4 (--cores 1,4)
+  p50, p95  of the active minutes, those with 0.1 cores or more: a session waits
+            for its person most of the day
+  class     that of its p50, `with ... peaks` when its p95 is of a higher one;
+            `mostly idle` when under a tenth of its time is active
+  peak      the highest interval of 10 seconds
+  intense   the time in intense minutes; longest, in ones that follow each other
+  RAM       the most at once, without the cache of the disk; swap goes beside it
+  >50MB/s   the time in minutes that read and wrote more than that (--disk 50)
+What a session launches counts for it. Several that share a cgroup and that nobody
+can tell apart (the panes of a tmux) are one row, `shared`.
 
 The ledger is ~/.local/share/claude-meter/meter.db (CLAUDE_METER_DIR changes the
 folder). It holds numbers, ids, times, paths and names (of models, accounts, types
 of agent, skills and plugins), never a text of a conversation, and nothing leaves
 the machine. Its sources, which are only read:
 Claude Code's transcripts (also those of the agent-box plugin's boxes), the
-accounts of claude-account, the names of the handoff plugin's briefs, and the
-history of claude-usage. The first are undocumented internals, so every field is
-read defensively.
+accounts of claude-account, the names of the handoff plugin's briefs, the
+history of claude-usage and, for the sampler, Claude Code's records of its open
+sessions, /proc and /sys. The first and these records are undocumented internals,
+so every field is read defensively.
 
 To read them every day, so that no transcript goes before it is read (Linux):
   d=~/.claude/plugins/marketplaces/airvzxf/plugins/meter
@@ -39,8 +60,12 @@ To read them every day, so that no transcript goes before it is read (Linux):
   cp $d/systemd/claude-meter.* ~/.config/systemd/user/
   systemctl --user daemon-reload
   systemctl --user enable --now claude-meter.timer
-The timer does not see the variables of your shell: one that you set for these
-folders goes in `systemctl --user edit claude-meter.service` too.
+To record the CPU, memory and disk too (Linux with cgroup v2), after these:
+  cp $d/systemd/claude-meter-sampler.service ~/.config/systemd/user/
+  systemctl --user daemon-reload
+  systemctl --user enable --now claude-meter-sampler.service
+Neither sees the variables of your shell: one that you set for these folders goes
+in `systemctl --user edit claude-meter.service` too, and in that of the sampler.
 """
 from __future__ import annotations
 
@@ -50,10 +75,13 @@ import contextlib
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -61,13 +89,15 @@ import sys
 import time
 import unicodedata
 from datetime import date, datetime, timedelta
+from typing import NamedTuple
 
-VERSION = "0.1.0"
-SCHEMA = 1                    # PRAGMA user_version of the ledger
+VERSION = "0.2.0"
+SCHEMA = 2                    # PRAGMA user_version of the ledger
 MAX_LINE = 64 << 20           # real ones reach some MB
 MAX_COUNT = 10 ** 12          # tokens in one response: far above any real number
 LOCK_WAIT = 3                 # seconds that a report waits for another run
 DAY = 86400
+MINUTE_MS, HOUR_MS = 60_000, 3_600_000
 KEYS = ("project", "folder", "session", "chain", "account", "model", "day", "week")
 HOW = ("unknown", "inferred", "measured")    # what the column `known` of a response says of its account
 UNKNOWN = "unknown"
@@ -92,6 +122,8 @@ class Places:
         self.claude = own or f"{self.home}/.claude"
         self.login = f"{own or self.home}/.claude.json"
         self.projects = f"{self.claude}/projects"
+        self.records = f"{self.claude}/sessions"
+        self.proc, self.cgroups, self.blocks = "/proc", "/sys/fs/cgroup", "/sys/dev/block"
         self.accounts = env.get("CLAUDE_ACCOUNTS_DIR") or f"{self.home}/.local/share/claude-accounts"
         self.usage = env.get("CLAUDE_USAGE_DIR") or f"{data}/claude-usage"
         self.boxes = os.path.realpath(f"{state}/agent-box")
@@ -506,6 +538,33 @@ CREATE TABLE copies (response INTEGER NOT NULL, session INTEGER NOT NULL, at INT
     PRIMARY KEY (response, session)) WITHOUT ROWID;
 CREATE TABLE handoffs (brief TEXT PRIMARY KEY, author TEXT NOT NULL, next TEXT NOT NULL) WITHOUT ROWID
 """
+# What schema 2 added: the CPU, memory and disk that `sample` saw. The sampler writes only here.
+SAMPLES = """
+-- Whose a usage is. key: the id of a session; those of several, with a space between them, that share a cgroup and that
+-- nobody can tell apart; or empty, the whole machine.
+CREATE TABLE owners (n INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
+-- Each session that was seen open. cwd: the first one of its record. wide: its cgroup may hold other programs.
+CREATE TABLE watched (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, wide INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL) WITHOUT ROWID;
+-- A session that another one of its cgroup launched: what it uses counts for that owner.
+CREATE TABLE inside (id TEXT NOT NULL, owner INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (id, owner)) WITHOUT ROWID;
+-- One interval between two samples: at is its end, ms how long it was. cpu and wait (for a CPU) are microseconds, the rest
+-- bytes. NULL: nobody knows.
+CREATE TABLE raw (at INTEGER NOT NULL, owner INTEGER NOT NULL, ms INTEGER NOT NULL, cpu INTEGER NOT NULL, read INTEGER, wrote INTEGER,
+    wait INTEGER, ram INTEGER, swap INTEGER, PRIMARY KEY (at, owner)) WITHOUT ROWID;
+-- The intervals that ended in a minute: at is its start. ms: how much of it was observed. peak: thousandths of a core, and
+-- disk_peak: bytes per second, of one interval. ram and swap: averages by time. no_*: how many of the ms are without that
+-- figure, which is of the rest of them.
+CREATE TABLE minutes (owner INTEGER NOT NULL, at INTEGER NOT NULL, ms INTEGER NOT NULL, cpu INTEGER NOT NULL, read INTEGER, wrote INTEGER,
+    wait INTEGER, peak INTEGER NOT NULL, disk_peak INTEGER, ram INTEGER, ram_max INTEGER, swap INTEGER, swap_max INTEGER,
+    no_disk INTEGER NOT NULL, no_wait INTEGER NOT NULL, no_ram INTEGER NOT NULL, no_swap INTEGER NOT NULL, PRIMARY KEY (owner, at)) WITHOUT ROWID;
+-- The same of an hour, always worked out from its minutes until those are deleted (closed). top: thousandths of a core, of
+-- its highest minute.
+CREATE TABLE hours (owner INTEGER NOT NULL, at INTEGER NOT NULL, ms INTEGER NOT NULL, cpu INTEGER NOT NULL, read INTEGER, wrote INTEGER,
+    wait INTEGER, peak INTEGER NOT NULL, disk_peak INTEGER, ram INTEGER, ram_max INTEGER, swap INTEGER, swap_max INTEGER,
+    no_disk INTEGER NOT NULL, no_wait INTEGER NOT NULL, no_ram INTEGER NOT NULL, no_swap INTEGER NOT NULL, top INTEGER NOT NULL,
+    closed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, at)) WITHOUT ROWID
+"""
+STEPS = {0: (TABLES, SAMPLES), 1: (SAMPLES,)}    # what a ledger of each schema lacks
 PLACE = ("at, cwd, forked, request_ref, agent, entrypoint, version, effort, attribution_agent, attribution_skill, "
          "attribution_plugin, hash")
 USED = "output, input, write_5m, write_1h, read, searches, fetches, thinking, cache_creation, model, speed, geo, service_tier"
@@ -531,19 +590,93 @@ def check_version(path: str, version: int) -> None:
                       f"{SCHEMA}): it was not touched")
 
 
+def statements(script: str) -> list[str]:
+    return re.sub(r"(?m)^--.*$", "", script).split(";")
+
+
+@contextlib.contextmanager
+def transaction(db: sqlite3.Connection):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:    # SQLite ends it by itself after some errors
+            db.execute("ROLLBACK")
+        raise
+
+
+def connect(places: Places, create: bool, wait: float = 30) -> sqlite3.Connection:
+    """The database of the ledger: with `create`, made if there is none, and with all the tables of this version. `wait`: the
+    most seconds for another program to leave it."""
+    path = places.ledger
+    check_file(path)
+    if create:
+        os.makedirs(places.folder, mode=0o700, exist_ok=True)
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))    # SQLite gives its mode to the WAL files
+    elif not os.path.exists(path):
+        raise Problem(f"there is no ledger yet at {path}: run `claude-meter ingest`")
+    for name, mode in ((places.folder, 0o700), (path, 0o600)):
+        if os.stat(name).st_mode & 0o777 != mode:
+            os.chmod(name, mode)
+    db = sqlite3.connect(path, timeout=wait, isolation_level=None)
+    try:
+        version = version_of(db, path)
+        if version < SCHEMA and create:
+            upgrade(db, path, version, wait)
+        elif version == 0:
+            raise Problem(f"there is no ledger yet at {path}: run `claude-meter ingest`")
+        elif version < SCHEMA:    # only read: it stays as it is, and what it lacks is empty
+            for sql in statements(SAMPLES):
+                db.execute(sql.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+        db.execute("PRAGMA synchronous = NORMAL")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def version_of(db: sqlite3.Connection, path: str) -> int:
+    """The schema of a ledger, 0 for an empty file."""
+    def version():
+        return db.execute("PRAGMA user_version").fetchone()[0]
+
+    # The tables come with their version: when they are seen, one of 0 can only be old, of before another program made them.
+    if version() == 0 and db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] and version() == 0:
+        raise Problem(f"{path} is a database of another program: it was not touched")
+    found = version()
+    check_version(path, found)
+    return found
+
+
+def upgrade(db: sqlite3.Connection, path: str, version: int, wait: float) -> None:
+    """Add what a ledger lacks. Two programs can be at it at once: the timer and the sampler start together."""
+    until = time.monotonic() + wait
+    while version == 0:
+        try:
+            db.execute("PRAGMA journal_mode = WAL")
+            break
+        except sqlite3.OperationalError:    # for this one SQLite does not wait
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.02)
+    with transaction(db):
+        for script in STEPS.get(version_of(db, path), ()):
+            for sql in statements(script):
+                db.execute(sql)
+        db.execute(f"PRAGMA user_version = {SCHEMA}")
+
+
 class Ledger:
-    def __init__(self, places: Places, create: bool = False):
+    def __init__(self, places: Places, create: bool = False, blank: bool = False):
+        """`blank`: an empty one in memory, for an answer without a ledger."""
         self.places = places
-        check_file(places.ledger)
-        if create:
-            os.makedirs(places.folder, mode=0o700, exist_ok=True)
-            os.close(os.open(places.ledger, os.O_CREAT | os.O_RDWR, 0o600))    # SQLite gives its mode to the WAL files
-        elif not os.path.exists(places.ledger):
-            raise Problem(f"there is no ledger yet at {places.ledger}: run `claude-meter ingest`")
-        for path, mode in ((places.folder, 0o700), (places.ledger, 0o600)):
-            if os.stat(path).st_mode & 0o777 != mode:
-                os.chmod(path, mode)
-        self.db = sqlite3.connect(places.ledger, timeout=30, isolation_level=None)
+        if blank:
+            self.db = sqlite3.connect(":memory:", isolation_level=None)
+            for sql in statements(f"{TABLES};{SAMPLES}"):
+                self.db.execute(sql)
+        else:
+            self.db = connect(places, create)
         try:
             self.open(create)
         except BaseException:
@@ -551,20 +684,7 @@ class Ledger:
             raise
 
     def open(self, create: bool) -> None:
-        db, places = self.db, self.places
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        check_version(places.ledger, version)
-        if version == 0:
-            if db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
-                raise Problem(f"{places.ledger} is a database of another program: it was not touched")
-            if not create:
-                raise Problem(f"there is no ledger yet at {places.ledger}: run `claude-meter ingest`")
-            db.execute("PRAGMA journal_mode = WAL")
-            with self.transaction():
-                for sql in re.sub(r"(?m)^--.*$", "", TABLES).split(";"):
-                    db.execute(sql)
-                db.execute(f"PRAGMA user_version = {SCHEMA}")
-        db.execute("PRAGMA synchronous = NORMAL")
+        db = self.db
         if not create:
             db.execute("BEGIN")    # one moment of the ledger for the whole answer, with the texts that its rows name
         self.texts: dict[int | None, str] = {None: "", **dict(db.execute("SELECT n, text FROM texts"))}
@@ -577,16 +697,8 @@ class Ledger:
     def close(self) -> None:
         self.db.close()
 
-    @contextlib.contextmanager
     def transaction(self):
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            if self.db.in_transaction:    # SQLite ends it by itself after some errors
-                self.db.execute("ROLLBACK")
-            raise
-        self.db.execute("COMMIT")
+        return transaction(self.db)
 
     def meta(self, key: str):
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -832,11 +944,14 @@ class Ledger:
 
     def link_handoffs(self) -> None:
         """Only from the names of the briefs, which say who wrote each one and who went on with it."""
-        known = {brief: tuple(link) for brief, *link in self.db.execute("SELECT brief, author, next FROM handoffs")}
-        for slug, name, _ in briefs(self.places):
-            m = CLAIMED.fullmatch(name)
-            if m and m.group(2) != m.group(3) and known.get(f"{slug}/{m.group(1)}") != m.groups()[1:]:
-                self.db.execute("REPLACE INTO handoffs VALUES (?, ?, ?)", (f"{slug}/{m.group(1)}", *m.groups()[1:]))
+        known = self.handoffs()
+        for brief, link in claimed_briefs(self.places):
+            if known.get(brief) != link:
+                self.db.execute("REPLACE INTO handoffs VALUES (?, ?, ?)", (brief, *link))
+
+    def handoffs(self) -> dict[str, tuple[str, str]]:
+        """brief -> who wrote it and who went on with it"""
+        return {brief: tuple(link) for brief, *link in self.db.execute("SELECT brief, author, next FROM handoffs")}
 
     # ---- what the reports ask
 
@@ -871,12 +986,20 @@ def briefs(places: Places):
                     yield storable(slug), storable(e.name), e.path
 
 
+def claimed_briefs(places: Places):
+    """The briefs that another session went on with: the name of each one, with who wrote it and who has it."""
+    for slug, name, _ in briefs(places):
+        m = CLAIMED.fullmatch(name)
+        if m and m.group(2) != m.group(3):
+            yield f"{slug}/{m.group(1)}", m.groups()[1:]
+
+
 # ---------------------------------------------------------------- ingest
 
-def lock(places: Places, wait: float | None):
+def lock(places: Places, wait: float | None, name: str = "meter.lock"):
     """The turn to write in the ledger: a file to keep open, or None when another run did not leave it in time."""
     os.makedirs(places.folder, mode=0o700, exist_ok=True)
-    f = open(f"{places.folder}/meter.lock", "w", encoding="utf-8")
+    f = open(f"{places.folder}/{name}", "w", encoding="utf-8")
     until = None if wait is None else time.monotonic() + wait
     while True:
         try:
@@ -925,6 +1048,591 @@ def ingest(places: Places, wait: float | None = None) -> dict | None:
         finally:
             ledger.close()
     return {**done, "seconds": round(time.monotonic() - start, 2)}
+
+
+# ---------------------------------------------------------------- the sampler: what the kernel says
+
+EVERY = 10                    # seconds between two samples
+LONGEST = 60                  # seconds: of a longer interval nobody knows how its usage was spread
+FLUSH = 60                    # seconds between two writes in the ledger
+WAITING = 3600                # seconds of samples that wait in memory for a ledger that cannot be written
+RAW_DAYS, MINUTE_DAYS = 7, 90
+MOST = 10 ** 15               # bytes, or microseconds: more than any machine has, or does in a minute
+NEVER = 78                    # EX_CONFIG: the exit status after which systemd does not start the sampler again
+
+# The cgroups that a terminal, tmux, systemd-run or a container makes for one thing. Any other may hold more programs.
+OF_ITS_OWN = re.compile(r"tab\(\d+\)\.scope|(?:tmux|vte)-spawn-.+\.scope|run-.+\.(?:scope|service)|[0-9a-f]{64}|(?:libpod|docker)-[0-9a-f]{64}\.scope", re.A)
+DEVICE = re.compile(r"\d{1,9}:\d{1,9}", re.A)
+
+
+class Session(NamedTuple):
+    """An open session, from its record."""
+    sid: str
+    pid: int
+    cwd: str
+
+
+class Reading(NamedTuple):
+    """The counters of a cgroup, or of the machine, at one moment. None: nobody knows."""
+    cpu: int
+    wait: int | None
+    disks: dict[str, tuple[int, int]] | None    # device -> bytes read and written
+    ram: int | None
+    swap: int | None
+
+
+class Used(NamedTuple):
+    """What a cgroup, or an owner, used between two samples."""
+    cpu: int
+    read: int | None
+    wrote: int | None
+    wait: int | None
+    ram: int | None
+    swap: int | None
+
+
+def whole(text) -> int | None:
+    """A number of the kernel. One that SQLite could not hold is none."""
+    return int(text) if isinstance(text, str) and re.fullmatch(r"\d{1,18}", text, re.A) else None
+
+
+def figure(text: str | None, name: str) -> int | None:
+    """The number after a name, in a file with one of each per line."""
+    m = re.search(rf"^{name} (\d+)$", text or "", re.M | re.A)
+    return whole(m.group(1)) if m else None
+
+
+def sane(value: int | None) -> int | None:
+    return value if value is None or value <= MOST else None
+
+
+def process(places: Places, pid: int) -> tuple[int, str] | None:
+    """The parent of a process, and when it started. Its name comes first, and can have anything in it."""
+    fields = (small(f"{places.proc}/{pid}/stat", 1 << 16) or "").rpartition(")")[2].split()
+    parent = whole(fields[1]) if len(fields) > 19 else None
+    return None if parent is None else (parent, fields[19])
+
+
+def cgroup_of(places: Places, pid: int | str) -> str | None:
+    """The path of the cgroup of a process, None without cgroup v2."""
+    m = re.search(r"^0::(.*)$", small(f"{places.proc}/{pid}/cgroup", 1 << 16) or "", re.M)
+    return m.group(1) if m else None
+
+
+def open_sessions(places: Places, before: dict[str, dict] | None = None) -> tuple[list[Session], dict[str, dict], list[str]]:
+    """The sessions that are open now, by the records that Claude Code keeps of them; the good records, by the name of
+    their file; and the files whose process may be alive and that say nothing of use. One can be half written: then the
+    one that it had `before` counts, as long as its process is there."""
+    found, records, odd = [], {}, []
+    for e in entries(places.records):
+        m = re.fullmatch(r"(\d{1,10})\.json", e.name, re.A)
+        if not m:
+            continue
+        try:
+            record = json.loads(small(e.path) or "")
+        except (ValueError, RecursionError):
+            record = None
+        if not (isinstance(record, dict) and isinstance(record.get("sessionId"), str) and IDENT.fullmatch(record["sessionId"])):
+            record = (before or {}).get(e.name)
+        if record is None:
+            if process(places, int(m.group(1))):
+                odd.append(e.name)
+            continue
+        pid = record.get("pid")
+        pid = whole(str(pid)) if type(pid) in (int, str) else None
+        alive = None if pid is None else process(places, pid)
+        start = alive and (record.get("procStart") or alive[1])    # without it, as claude-sessions does: of the one that is there
+        if alive and type(start) in (int, str) and str(start) == alive[1]:
+            cwd = record.get("cwd")
+            cwd = cwd if isinstance(cwd, str) and cwd.startswith("/") and "\0" not in cwd and len(cwd) <= 4096 else ""
+            found.append(Session(record["sessionId"], pid, cwd.encode("utf-8", "replace").decode()))
+            records[e.name] = {key: record.get(key) for key in ("sessionId", "pid", "procStart", "cwd")}
+    return found, records, odd
+
+
+def not_launched(places: Places, sessions: list[Session]) -> list[Session]:
+    """Of the sessions in one cgroup, those that no other of them launched."""
+    if len(sessions) < 2:
+        return sessions
+    pids = {s.pid for s in sessions}
+
+    def launched(pid: int) -> bool:
+        seen, found = set(), False
+        while pid > 1:
+            if pid in seen:    # only a broken `stat` goes round, and it tells nothing
+                return False
+            seen.add(pid)
+            of = process(places, pid)
+            pid = of[0] if of else 0
+            found = found or pid in pids
+        return found
+
+    return [s for s in sessions if not launched(s.pid)]
+
+
+def disk_counters(text: str | None) -> dict[str, tuple[int, int]] | None:
+    """Of an `io.stat`: what each device read and wrote. Some kernels leave the devices without any use at the start of the
+    line of the next one."""
+    if text is None:
+        return None
+    out: dict[str, tuple[int, int]] = {}
+    for line in text.splitlines():
+        words = line.split()
+        devices = [w for w in words if DEVICE.fullmatch(w)]
+        values = dict(w.split("=", 1) for w in words if "=" in w)
+        if not values:
+            continue
+        read, wrote = whole(values.get("rbytes")), whole(values.get("wbytes"))
+        if not devices or read is None or wrote is None:
+            return None
+        out[devices[-1]] = read, wrote
+    return out
+
+
+def swap_used(places: Places) -> int | None:
+    """The bytes of swap in use in the whole machine."""
+    text = small(f"{places.proc}/swaps")
+    if text is None:
+        return None
+    used = [whole(line.split()[-2]) if len(line.split()) > 4 else None for line in text.splitlines()[1:]]
+    return None if None in used else sum(used) * 1024
+
+
+def reading(places: Places, path: str = "") -> Reading | None:
+    """The counters of a cgroup, or of the whole machine. None when it is gone."""
+    folder = f"{places.cgroups}{path}"
+    cpu = figure(small(f"{folder}/cpu.stat"), "usage_usec")
+    if cpu is None:
+        return None
+    memory, waited = small(f"{folder}/memory.stat"), re.search(r"^some .*\btotal=(\d+)", small(f"{folder}/cpu.pressure") or "", re.M | re.A)
+    # Not memory.current: most of that one is the cache of the disk, which the system takes back when it needs it.
+    anon, shmem = figure(memory, "anon"), figure(memory, "shmem")
+    swap = whole((small(f"{folder}/memory.swap.current") or "").strip()) if path else swap_used(places)
+    return Reading(cpu, whole(waited.group(1)) if waited else None, disk_counters(small(f"{folder}/io.stat")),
+                   None if anon is None or shmem is None else sane(anon + shmem), sane(swap))
+
+
+def device_kind(places: Places, device: str) -> str | None:
+    """`disk`; `top` for one that others hold up (dm, md) and that holds up none; `none` for what is no disk (zram, loop) and
+    for what is between two others. None: nobody knows."""
+    at = f"{places.blocks}/{device}"
+    if not os.path.isdir(at):
+        return None
+    if os.path.exists(f"{at}/device"):
+        return "disk"
+    return "top" if entries(f"{at}/slaves") and not entries(f"{at}/holders") else "none"
+
+
+def disk_used(before: Reading, now: Reading, kind) -> tuple[int, int] | tuple[None, None]:
+    """The bytes that were read from the disks and written to them. A device is in `io.stat` from its first use, so a new
+    one counts whole; one that went down starts again, and only that one. The traffic of a dm or an md can be in it, in the
+    disks below, or in both: the greater of the two sums, never both."""
+    if before.disks is None or now.disks is None:
+        return None, None
+    sums = {"disk": [0, 0], "top": [0, 0], "none": [0, 0]}
+    for device, figures in now.disks.items():
+        used = [a - b for a, b in zip(figures, before.disks.get(device, (0, 0)))]
+        if min(used) < 0 or not any(used):    # one without traffic can be anything: unplugged, and still listed
+            continue
+        of = kind(device)
+        if of is None:
+            return None, None
+        sums[of] = [a + b for a, b in zip(sums[of], used)]
+    read, wrote = (max(pair) for pair in zip(sums["disk"], sums["top"]))
+    return (None, None) if max(read, wrote) > MOST else (read, wrote)
+
+
+def used_between(before: Reading | None, now: Reading | None, kind) -> Used | None:
+    """None when there is nothing to compare: a cgroup seen for the first time, that is gone, or that was made again."""
+    if before is None or now is None or not 0 <= now.cpu - before.cpu <= MOST:
+        return None
+    wait = None if before.wait is None or now.wait is None else now.wait - before.wait
+    if wait is not None and wait < 0:
+        return None
+    return Used(now.cpu - before.cpu, *disk_used(before, now, kind), sane(wait), now.ram, now.swap)
+
+
+def less(outer: Used, inner: Used) -> Used:
+    """What is left of a cgroup without the part of one below it, which its counters include."""
+    return Used(*(None if a is None or b is None else max(0, a - b) for a, b in zip(outer, inner)))
+
+
+def plus(a, b):
+    """A sum that nobody knows when one of its parts is not known."""
+    return None if a is None or b is None else a + b
+
+
+# ---------------------------------------------------------------- the sampler: minutes and hours
+
+PART = "ms, cpu, read, wrote, wait, peak, disk_peak, ram, ram_max, swap, swap_max, no_disk, no_wait, no_ram, no_swap"
+
+
+class Part(NamedTuple):
+    """A minute or an hour of an owner, or the piece of one that is known until now: the columns of PART."""
+    ms: int
+    cpu: int
+    read: int | None
+    wrote: int | None
+    wait: int | None
+    peak: int
+    disk_peak: int | None
+    ram: int | None
+    ram_max: int | None
+    swap: int | None
+    swap_max: int | None
+    no_disk: int
+    no_wait: int
+    no_ram: int
+    no_swap: int
+
+    @classmethod
+    def of(cls, ms: int, used: Used) -> Part:
+        cpu, read, wrote, wait, ram, swap = used
+        return cls(ms, cpu, read, wrote, wait, round(cpu / ms), None if read is None else round((read + wrote) * 1000 / ms), ram, ram, swap, swap,
+                   *(ms if x is None else 0 for x in (read, wait, ram, swap)))
+
+    def together(self, other: Part) -> Part:
+        """Both together: sums add up, the highest stays, and an average goes by the time that it was known."""
+        def mean(a, a_ms, b, b_ms):
+            return b if a is None else a if b is None else round((a * a_ms + b * b_ms) / (a_ms + b_ms))
+
+        a, b = self, other
+        return Part(a.ms + b.ms, a.cpu + b.cpu, added(a.read, b.read), added(a.wrote, b.wrote), added(a.wait, b.wait), max(a.peak, b.peak),
+                    highest(a.disk_peak, b.disk_peak), mean(a.ram, a.ms - a.no_ram, b.ram, b.ms - b.no_ram), highest(a.ram_max, b.ram_max),
+                    mean(a.swap, a.ms - a.no_swap, b.swap, b.ms - b.no_swap), highest(a.swap_max, b.swap_max),
+                    a.no_disk + b.no_disk, a.no_wait + b.no_wait, a.no_ram + b.no_ram, a.no_swap + b.no_swap)
+
+    @property
+    def cores(self) -> int:
+        """Thousandths of a core."""
+        return round(self.cpu / self.ms)
+
+
+def added(a, b):
+    """The sum of what is known: for figures that keep, apart, the time that they do not cover."""
+    return b if a is None else a if b is None else a + b
+
+
+def highest(a, b):
+    return b if a is None else a if b is None else max(a, b)
+
+
+class Tick(NamedTuple):
+    """The intervals that one sample ends."""
+    clock: float                # the monotonic one
+    at: int                     # milliseconds
+    ms: int                     # how long they were
+    used: dict[str, Used]       # by the key of their owner
+
+
+def store(db: sqlite3.Connection, ticks, watched: dict[str, list], inside: dict[tuple[str, str], list]) -> None:
+    """Write some samples in the ledger. A minute can come in two parts; an hour is worked out again from its minutes, so
+    nothing is added twice. One whose minutes are gone is only reached when the clock went back a long way: that one adds up."""
+    numbers: dict[str, int] = {}
+
+    def number(key: str) -> int:
+        if key not in numbers:
+            db.execute("INSERT OR IGNORE INTO owners (key) VALUES (?)", (key,))
+            numbers[key] = db.execute("SELECT n FROM owners WHERE key = ?", (key,)).fetchone()[0]
+        return numbers[key]
+
+    minutes: dict[tuple[int, int], Part] = {}
+    for tick in ticks:
+        for key, used in tick.used.items():
+            owner, part = number(key), Part.of(tick.ms, used)
+            db.execute("INSERT INTO raw (at, owner, ms, cpu, read, wrote, wait, ram, swap) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       "ON CONFLICT (at, owner) DO UPDATE SET ms = ms + excluded.ms, cpu = cpu + excluded.cpu, read = read + excluded.read, "
+                       "wrote = wrote + excluded.wrote, wait = wait + excluded.wait, ram = excluded.ram, swap = excluded.swap",
+                       (tick.at, owner, tick.ms, *used))    # the same moment again: the clock went back
+            at = owner, tick.at - tick.at % MINUTE_MS
+            minutes[at] = minutes[at].together(part) if at in minutes else part
+    hours = set()
+    for (owner, at), part in minutes.items():
+        hour = at - at % HOUR_MS
+        shut = db.execute(f"SELECT top, {PART} FROM hours WHERE owner = ? AND at = ? AND closed", (owner, hour)).fetchone()
+        if shut:
+            whole_hour = Part(*shut[1:]).together(part)
+            db.execute(f"REPLACE INTO hours (owner, at, {PART}, top, closed) VALUES ({marks(19)})", (owner, hour, *whole_hour, max(shut[0], part.cores), 1))
+            continue
+        was = db.execute(f"SELECT {PART} FROM minutes WHERE owner = ? AND at = ?", (owner, at)).fetchone()
+        db.execute(f"REPLACE INTO minutes (owner, at, {PART}) VALUES ({marks(17)})", (owner, at, *(Part(*was).together(part) if was else part)))
+        hours.add((owner, hour))
+    for owner, hour in hours:
+        parts = [Part(*row) for row in db.execute(f"SELECT {PART} FROM minutes WHERE owner = ? AND at >= ? AND at < ? ORDER BY at", (owner, hour, hour + HOUR_MS))]
+        db.execute(f"REPLACE INTO hours (owner, at, {PART}, top) VALUES ({marks(18)})",
+                   (owner, hour, *functools.reduce(Part.together, parts), max(p.cores for p in parts)))
+    db.executemany("INSERT INTO watched (id, cwd, wide, first, last) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+                   "cwd = CASE cwd WHEN '' THEN excluded.cwd ELSE cwd END, wide = max(wide, excluded.wide), "
+                   "first = min(first, excluded.first), last = max(last, excluded.last)", [(sid, *row) for sid, row in watched.items()])
+    db.executemany("INSERT INTO inside (id, owner, first, last) VALUES (?, ?, ?, ?) ON CONFLICT (id, owner) DO UPDATE SET "
+                   "first = min(first, excluded.first), last = max(last, excluded.last)", [(sid, number(key), *row) for (sid, key), row in inside.items()])
+
+
+def prune(db: sqlite3.Connection, now: int) -> None:
+    """Delete what is kept only for some days. The minutes go by whole hours, which from then on are all there is of them."""
+    edge = now - MINUTE_DAYS * DAY * 1000
+    edge -= edge % HOUR_MS
+    old = "owner IN (SELECT n FROM owners) AND at < ?"
+    db.execute(f"UPDATE hours SET closed = 1 WHERE (owner, at) IN (SELECT DISTINCT owner, at - at % {HOUR_MS} FROM minutes WHERE {old})", (edge,))
+    db.execute(f"DELETE FROM minutes WHERE {old}", (edge,))
+    db.execute("DELETE FROM raw WHERE at < ?", (now - RAW_DAYS * DAY * 1000,))
+
+
+# ---------------------------------------------------------------- the sampler itself
+
+class Clock:
+    """The time, and the signals that end the sampler: they wait until it asks, so none of them cuts a write in half."""
+    ENDS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def __enter__(self) -> Clock:
+        self.ends = [x for x in self.ENDS if signal.getsignal(x) != signal.SIG_IGN]    # nohup, or a shell's &
+        self.mask = signal.pthread_sigmask(signal.SIG_BLOCK, self.ends)
+        return self
+
+    def __exit__(self, *_) -> None:
+        while self.wait(0):
+            pass
+        signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
+
+    def wall(self) -> float:
+        return time.time()
+
+    def steady(self) -> float:
+        """It does not count the time that the machine sleeps."""
+        return time.monotonic()
+
+    def wait(self, seconds: float) -> bool:
+        """Whether a signal to end came meanwhile."""
+        return signal.sigtimedwait(self.ends, max(0.0, seconds)) is not None
+
+
+class Before(NamedTuple):
+    """What a sample leaves for the next one."""
+    clock: float
+    owners: dict[str, str]                # cgroup -> the key of its owner
+    readings: dict[str, Reading | None]   # cgroup -> its counters; the machine is the empty one
+
+
+class Sampler:
+    def __init__(self, places: Places, every: int, clock: Clock, program: str):
+        self.places, self.every, self.clock, self.program = places, every, clock, program
+        self.longest = max(LONGEST, 1.5 * every)    # with one every minute, a moment late is no gap
+        self.patience = min(every / 2, 2)           # seconds to wait for the ledger: the next sample does not wait
+        self.last: Before | None = None
+        self.ticks: collections.deque[Tick] = collections.deque()    # the ones that are not in the ledger yet
+        self.watched: dict[str, list] = {}                # session -> [cwd, wide, first, last]
+        self.inside: dict[tuple[str, str], list] = {}     # session, owner -> [first, last]
+        self.records: dict[str, dict] = {}
+        self.sids: set[str] = set()
+        self.odd: set[str] = set()
+        self.said: set[str] = set()
+        self.count = self.dropped = 0
+        self.db: sqlite3.Connection | None = None
+        self.file = None
+        self.pruned = clock.steady()
+
+    # ---- what it says
+
+    def say(self, text: str) -> None:
+        with contextlib.suppress(OSError, AttributeError):    # nobody has to be listening
+            sys.stderr.write(f"claude-meter: {plain(text)}\n")
+            sys.stderr.flush()
+
+    def once(self, text: str, key: str | None = None) -> None:
+        if (key or text) not in self.said:
+            self.said.add(key or text)
+            self.say(text)
+
+    def lasting(self, problems: set[str]) -> None:
+        """Say the problems that were already there in the sample before: a session that opens or closes can have one for a
+        moment."""
+        for text in sorted(problems & self.odd):
+            self.once(text)
+        self.odd = problems
+
+    # ---- one sample
+
+    def owners(self, at: int) -> dict[str, str]:
+        """Whose each cgroup is now: the session in it, or all of those that nobody can tell apart. What a session launches
+        counts for it."""
+        sessions, self.records, odd = open_sessions(self.places, self.records)
+        problems = {f"{self.places.records}/{name} says nothing of its session: it is not followed" for name in odd}
+        groups: dict[str, list[Session]] = {}
+        for s in sessions:
+            path = cgroup_of(self.places, s.pid)
+            if path is None:    # it ended just now
+                continue
+            if not path.startswith("/") or path == "/" or ".." in path.split("/") or path.endswith(" (deleted)"):
+                problems.add(f"session {s.sid[:8]} is in the cgroup {path!r}, which does not tell what it uses: it is not followed")
+                continue
+            groups.setdefault(path, []).append(s)
+        self.lasting(problems)
+        out = {}
+        for path, group in groups.items():
+            tops = {s.sid for s in not_launched(self.places, group)}
+            key = out[path] = " ".join(sorted(tops))
+            wide = not OF_ITS_OWN.fullmatch(path.removesuffix("/container").rpartition("/")[2])    # Podman can put one more in its own
+            for s in group:
+                row = self.watched.setdefault(s.sid, [s.cwd, wide, at, at])
+                row[:] = row[0] or s.cwd, row[1] or wide, min(row[2], at), max(row[3], at)
+                self.sids.add(s.sid)
+                if s.sid not in tops:
+                    span = self.inside.setdefault((s.sid, key), [at, at])
+                    span[:] = min(span[0], at), max(span[1], at)
+        return out
+
+    def tick(self) -> None:
+        """Read the counters, and give what each cgroup used since the last time to the owner that it had then: a /clear or
+        an exit leaves the interval to the session that was working."""
+        owners = self.owners(round(self.clock.wall() * 1000))
+        before, clock, at = self.last, self.clock.steady(), round(self.clock.wall() * 1000)
+        readings = {path: reading(self.places, path) for path in {"", *owners, *(before.owners if before else ())}}
+        if readings[""] is None:
+            self.once(f"{self.places.cgroups}/cpu.stat cannot be read: the usage of the whole machine is not known")
+        ms = 0 if before is None else round((clock - before.clock) * 1000)
+        if before and ms < 1:
+            return
+        self.count, self.last = self.count + 1, Before(clock, owners, readings)
+        if before is None:
+            return
+        if ms > self.longest * 1000:
+            self.say(f"{ms / 1000:.0f} s went by without a sample: what was used in them is not counted")
+            return
+        kind = functools.lru_cache(maxsize=None)(functools.partial(device_kind, self.places))    # a disk can come and go
+        parts = {path: used_between(before.readings.get(path), readings[path], kind) for path in {"", *before.owners}}
+        machine = parts.pop("")
+        parts = {path: used for path, used in parts.items() if used}
+        used: dict[str, Used] = {} if machine is None else {"": machine}
+        for path, part in parts.items():
+            for other in parts:
+                if other != path and next_above(other, parts) == path:
+                    part = less(part, parts[other])
+            key = before.owners[path]    # one session can be in two cgroups
+            used[key] = Used(*map(plus, used[key], part)) if key in used else part
+        if used:
+            self.ticks.append(Tick(clock, at, ms, used))
+
+    # ---- the ledger
+
+    def write(self) -> bool:
+        """Write what is not in the ledger yet. When that cannot be done now, it waits in memory for the next time."""
+        try:
+            if self.db is not None and self.file != self.ledger():    # somebody put another in its place
+                self.close()
+            if self.db is None:
+                self.db = connect(self.places, True, self.patience)
+                self.file = self.ledger()
+            old = self.clock.steady() - self.pruned >= 3600    # not at the start: the clock of a machine can be wrong until then
+            if self.ticks or self.watched or old:
+                with transaction(self.db):
+                    version_of(self.db, self.places.ledger)    # a newer program can have changed it meanwhile
+                    store(self.db, self.ticks, self.watched, self.inside)
+                    if old:
+                        prune(self.db, round(self.clock.wall() * 1000))
+                if old:
+                    self.pruned = self.clock.steady()
+        except (sqlite3.Error, OSError) as e:
+            self.close()
+            self.once(f"{self.places.ledger}: {e}: the samples wait in memory, and it is tried again every minute", "write")
+            while self.ticks and self.clock.steady() - self.ticks[0].clock > WAITING:
+                self.dropped += self.ticks.popleft().ms
+                self.once("it could not be written for an hour: the oldest samples are lost from now on", "dropped")
+            return False
+        if "write" in self.said:
+            self.say("the ledger is written again" + (f": {self.dropped / 60_000:.0f} minutes of samples were lost" if self.dropped else ""))
+            self.said -= {"write", "dropped"}
+            self.dropped = 0
+        self.ticks.clear()
+        still = {sid for key in (self.last.owners.values() if self.last else ()) for sid in key.split()}
+        self.watched = {sid: row for sid, row in self.watched.items() if sid in still}    # again in the next write, which can be to another file
+        self.inside.clear()
+        return True
+
+    def ledger(self) -> tuple | None:
+        """Which file the ledger is."""
+        st = look(self.places.ledger)
+        return st and (st.st_dev, st.st_ino)
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    # ---- the loop
+
+    def run(self, seconds: int | None = None) -> None:
+        """Until a signal, the time asked for, or a new version of this program: then systemd starts that one."""
+        st = look(self.program)
+        program = st and mark(st)
+        self.write()    # it makes the ledger, or ends here when that is of a newer version
+        start = self.clock.steady()
+        end = math.inf if seconds is None else start + seconds
+        turn = written = 0
+        try:
+            while True:
+                self.tick()
+                gone = self.clock.steady() - start
+                if start + gone >= end:
+                    return
+                if gone // FLUSH > written:
+                    written = gone // FLUSH
+                    if self.write():
+                        st = look(self.program)
+                        if st and mark(st) != program:
+                            return
+                turn = max(turn + 1, math.floor(gone / self.every) + 1)    # from the start, so it does not drift
+                if self.clock.wait(min(start + turn * self.every, end) - self.clock.steady()):
+                    if self.last and self.clock.steady() - self.last.clock >= 1:    # a shorter interval could be a false peak
+                        self.tick()
+                    return
+        finally:
+            if not self.write():
+                self.say(f"it ends, and the last {sum(tick.ms for tick in self.ticks) / 1000:.0f} s of samples could not be written")
+            self.close()
+
+
+def next_above(path: str, others) -> str | None:
+    """The nearest of the other cgroups that a cgroup is in."""
+    while "/" in path[1:]:
+        path = path.rpartition("/")[0]
+        if path in others:
+            return path
+    return None
+
+
+def look(path: str) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def sample(places: Places, every: int, seconds: int | None) -> str | None:
+    if sys.platform != "linux" or cgroup_of(places, "self") is None or reading(places) is None:
+        raise Problem("the sampler needs Linux with cgroup v2 (a `0::` line in /proc/self/cgroup, and /sys/fs/cgroup/cpu.stat): "
+                      "without it nothing tells what a session uses", NEVER)
+    turn = lock(places, 1, "sampler.lock")    # a moment, for a `status` that is looking at it
+    if turn is None:
+        raise Problem(f"another `claude-meter sample` is writing in {places.folder}: one is enough")
+    with turn, Clock() as clock:
+        sampler = Sampler(places, every, clock, __file__)
+        sampler.run(seconds)
+    if seconds is None:
+        return None
+    held = re.search(r"^VmRSS:\s+(\d+) kB$", small("/proc/self/status") or "", re.M | re.A)
+    return (f"{sampler.count:,} samples in {seconds:,} s, {len(sampler.sids)} session{'' if len(sampler.sids) == 1 else 's'} seen; "
+            f"this program used {time.process_time():.2f} s of CPU and holds {size(int(held.group(1)) * 1024 if held else None)} of memory")
+
+
+def sampler_runs(places: Places) -> bool:
+    try:
+        with open(f"{places.folder}/sampler.lock", "rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 # ---------------------------------------------------------------- price
@@ -1143,10 +1851,10 @@ class Chain:
         self.start, self.end = spans[0][0], max(last for *_, last in spans)
 
 
-def handoff_links(ledger: Ledger) -> tuple[list[tuple[str, str]], set[str]]:
+def handoff_links(ledger: Ledger, newer: dict[str, tuple[str, str]] | None = None) -> tuple[list[tuple[str, str]], set[str]]:
     """The links between sessions, by the first 8 characters of their ids, and those of these that are of two sessions: nobody
-    knows which one a link means, so they join nothing."""
-    links = ledger.db.execute("SELECT author, next FROM handoffs ORDER BY brief").fetchall()
+    knows which one a link means, so they join nothing. `newer`: briefs that the ledger may not have yet."""
+    links = [link for _, link in sorted({**ledger.handoffs(), **(newer or {})}.items())]
     ids = collections.Counter(sid[:8] for sid in ledger.sids.values())
     twice = {x for link in links for x in link if ids[x] > 1}
     return [link for link in links if not twice & set(link)], twice
@@ -1249,22 +1957,37 @@ def find_session(ledger: Ledger, spans: dict, value: str) -> int:
     return one([n for n in spans if ledger.sids[n].lower().startswith(value.lower())], "session", value, lambda n: ledger.sids[n])
 
 
+def limits(a: argparse.Namespace, now: float, oldest: int | None) -> tuple[float, float]:
+    """The range of a question. `oldest`: the moment of the first data, for --since all."""
+    since, until = moment(a.since, now), now if a.until is None else moment(a.until, now, end=True)
+    if since is None:
+        since = min(until, now if oldest is None else oldest / 1000)
+    elif since >= until:
+        raise Problem(f"the range ends before it starts: from {plain(a.since)} until {plain(a.until or 'now')}", 2)
+    return since, until
+
+
 def find_project(ledger: Ledger, projects: dict[int, str], value: str) -> str:
     """The project of a path, worked out as that of a session, or the one whose last folder has that name."""
-    places, known = ledger.places, sorted(set(projects.values()))
+    known = sorted(set(projects.values()))
     if value in known:
         return value
     if "/" not in value and value not in (".", ".."):
         named = [name for name in known if name.rpartition("/")[2] == value]
         if named or not os.path.isdir(value):
             return one(named, "project", value)
-    path = os.path.realpath(value)
+    return project_at(ledger, value)
+
+
+def project_at(ledger: Ledger, folder: str) -> str:
+    """The project of a folder, worked out as that of a session."""
+    path = os.path.realpath(folder)
     box = box_in(path)
     if box:
         row = ledger.db.execute("SELECT p.name FROM projects p JOIN sessions s ON s.project = p.n WHERE lower(s.box) = ?",
                                 (box.lower(),)).fetchone()
         return row[0] if row else box.partition("/")[2]
-    name, sure = locate(places, path)
+    name, sure = locate(ledger.places, path)
     return storable(name) if sure else holder(storable(name), ledger.known_folders()) or storable(name)
 
 
@@ -1276,11 +1999,7 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     db, texts, places = ledger.db, ledger.texts, ledger.places
     names, projects = ledger.account_names(), ledger.project_names()
     oldest, = db.execute("SELECT min(at) FROM responses").fetchone()
-    since, until = moment(a.since, now), now if a.until is None else moment(a.until, now, end=True)
-    if since is None:
-        since = min(until, now if oldest is None else oldest / 1000)
-    elif since >= until:
-        raise Problem(f"the range ends before it starts: from {plain(a.since)} until {plain(a.until or 'now')}", 2)
+    since, until = limits(a, now, oldest)
 
     links, twice = handoff_links(ledger)
     spans: dict[int, tuple[int, int]] = {}
@@ -1416,6 +2135,429 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             "last_read": stamp(ledger.meta("last_read")), "refreshed": True, "note": UNSETTLED if unsettled else None}}
 
 
+# ---------------------------------------------------------------- resources
+
+RESOURCE_KEYS = ("session", "project", "chain", "hour", "day", "week", "minute", "sample")
+WHOSE = ("session", "project", "chain")
+ACTIVE = 0.1                  # cores: with less, a session only waits for its person
+LEVELS = ("relaxed", "medium", "intense")
+TURN_ON = "`systemctl --user enable --now claude-meter-sampler.service` turns it on, once it is installed as `claude-meter --help` says"
+
+# What a question reads: the minutes and, of the hours whose minutes were deleted, their sums. For --by sample, the intervals.
+MINUTES, HOURS = "(SELECT *, NULL AS top FROM minutes)", "(SELECT * FROM hours WHERE closed)"
+RAW = ("(SELECT at, owner, ms, cpu, read, wrote, wait, cpu / ms AS peak, (read + wrote) * 1000 / ms AS disk_peak, ram, ram AS ram_max, swap, "
+       "swap AS swap_max, (read IS NULL) * ms AS no_disk, (wait IS NULL) * ms AS no_wait, (ram IS NULL) * ms AS no_ram, "
+       "(swap IS NULL) * ms AS no_swap, NULL AS top FROM raw)")
+
+
+class Thresholds(NamedTuple):
+    low: float     # cores: relaxed under it
+    high: float    # cores: intense over it
+    disk: float    # MB/s
+
+
+def thresholds(a: argparse.Namespace) -> Thresholds:
+    number = r"\s*(\d{1,6}(?:\.\d{1,6})?)\s*"
+    cores, disk = a.cores or os.environ.get("CLAUDE_METER_CORES") or "1,4", a.disk or os.environ.get("CLAUDE_METER_DISK") or "50"
+    m, d = re.fullmatch(f"{number},{number}", cores, re.A), re.fullmatch(number, disk, re.A)
+    if not m or float(m.group(1)) > float(m.group(2)):
+        raise Problem(f"{plain(cores)!r} is not LOW,HIGH for --cores (or CLAUDE_METER_CORES): two numbers of cores, as 1,4", 2)
+    if not d:
+        raise Problem(f"{plain(disk)!r} is not a number of MB per second for --disk (or CLAUDE_METER_DISK), as 50", 2)
+    return Thresholds(float(m.group(1)), float(m.group(2)), float(d.group(1)))
+
+
+def ranked(values: list[float], percent: int) -> float:
+    """The percentile of some values in order, by the nearest rank."""
+    return values[(len(values) * percent + 99) // 100 - 1]
+
+
+def longest_stretch(minutes: list[tuple[int, int]], exact: bool) -> int:
+    """Of some minutes (when, how much was observed), the most time in ones that follow each other. `exact`: of some intervals,
+    where one starts when the other ended, or a second away: the clock of the wall can be adjusted."""
+    best = run = 0
+    before = -math.inf
+    for at, ms in minutes:
+        follows = abs(at - ms - before) <= min(1000, ms // 2) if exact else before == at - MINUTE_MS    # one of a second is no gap of one
+        run = run + ms if follows else ms
+        best, before = max(best, run), at
+    return best
+
+
+def class_of(p50: float, p95: float, active: float, t: Thresholds) -> str:
+    """In words, whether something is relaxed or intense. `active`: which part of its time it was at work."""
+    def level(cores):
+        return 0 if cores < t.low else 2 if cores > t.high else 1
+
+    text = LEVELS[level(p50)]
+    if active < 0.1:
+        text = f"mostly idle, {text} when it works"
+    return text + (f", with {LEVELS[level(p95)]} peaks" if level(p95) > level(p50) else "")
+
+
+def joined(a: str | None, b: str | None) -> str:
+    return ",".join(filter(None, (a, b)))
+
+
+# What a row adds up, and how that of the hours without minutes goes with the rest: PLAIN, whoever each minute is of, and
+# TIMED, of the spans.
+PLAIN = {"cpu": ("sum(cpu)", added), "read": ("sum(read)", added), "wrote": ("sum(wrote)", added), "wait": ("sum(wait)", added), "peak": ("max(peak)", highest),
+         "disk_peak": ("max(disk_peak)", highest), "ram_max": ("max(ram_max)", highest), "swap_max": ("max(swap_max)", highest), "top": ("max(top)", highest),
+         "who": ("group_concat(DISTINCT owner)", joined)}
+TIMED = {"first": ("min(at)", lambda a, b: b if a is None else a if b is None else min(a, b)), "last": ("max(at)", highest), "ms": ("sum(ms)", added),
+               "cores": ("max(cores)", highest), "rate": ("max(rate)", highest), "crowd": ("max(crowd)", highest),
+               "ram": ("sum(ram * ram_ms)", added), "ram_ms": ("sum(ram_ms)", added), "ram_most": ("max(ram)", highest),
+               "swap": ("sum(swap * swap_ms)", added), "swap_ms": ("sum(swap_ms)", added), "swap_most": ("max(swap)", highest)}
+
+
+class Split(NamedTuple):
+    """How the spans of an answer go into rows by their time."""
+    join: str = ""
+    bucket: str = "0"
+
+
+def spans_of(source: str, some: str, several: bool, machine: int | None) -> str:
+    """The minutes (the hours, the intervals) of one owner or, of several, what one cgroup with all of them would have shown.
+    Their time is the sum of theirs, up to what was observed of the machine then, and never under the greatest of theirs: two
+    can follow each other in one minute (a /clear). An average goes by the time that each one had it known. The ledger cannot
+    tell one case: two that both started in the middle of the same minute and ran at once count as if they followed each other."""
+    def time_of(ms):
+        return f"max(max({ms}), ifnull(min(sum({ms}), max(whole)), max({ms})))" if several else f"({ms})"
+
+    def total(what):
+        return f"sum({what})" if several else what
+
+    memory = ", ".join(f"{total(f'1.0 * {name} * (ms - no_{name})')} / {time_of(f'ms - no_{name}')} AS {name}, {time_of(f'ms - no_{name}')} AS {name}_ms"
+                       for name in ("ram", "swap"))
+    whole = f"LEFT JOIN (SELECT at AS moment, ms AS whole FROM {source} WHERE owner = {machine or 0}) ON moment = at" if several else ""
+    return (f"SELECT at, {time_of('ms')} AS ms, {total('cpu')} / ({time_of('ms')} * 1000.0) AS cores, {total('(read + wrote)')} * 1000.0 / {time_of('ms - no_disk')} AS rate, "
+            f"{memory}, {'count(*)' if several else 1} AS crowd FROM {source} {whole} WHERE {some}{' GROUP BY at' if several else ''}")
+
+
+def measure(db: sqlite3.Connection, sources: tuple, owners: list[int], machine: int | None, low: int, high: int, t: Thresholds,
+            split: Split = Split()) -> dict[int, tuple[dict, dict]]:
+    """What some owners used, together, in each bucket of time: its totals and what a row of the answer says. The hours
+    without minutes (the first of the sources) only have sums, averages and maximums: the rest is worked out from the
+    second one alone, and is None without it. SQLite adds up, which is several times faster than bringing every minute."""
+    several, exact, group = len(owners) > 1, sources[1] == RAW, "" if split == Split() else " GROUP BY 1"    # that of a constant sorts it all
+    some = f"owner IN ({', '.join(map(str, owners))}) AND at >= {low} AND at < {high}"
+    totals: dict[int, dict] = {}
+    times: dict[int, list] = {}         # of the second source: milliseconds, active, intense, hard on the disk
+    active: dict[int, list[float]] = {}
+    intense: dict[int, list[tuple[int, int]]] = {}
+    over = {"active": f"cores >= {ACTIVE}", "intense": f"cores > {t.high}", "hard": f"rate > {t.disk * 1e6}"}
+    for source in filter(None, sources):
+        spans = f"({spans_of(source, some, several, machine)})"
+        if several:    # it is read more than once
+            db.execute(f"CREATE TEMP TABLE spans AS SELECT * FROM {spans}")
+            spans = "temp.spans"
+        found: dict[int, dict] = {}
+        for sums, place in (({name: sql for name, (sql, _) in PLAIN.items()}, f"{source} {split.join} WHERE {some}"),
+                            ({**{name: sql for name, (sql, _) in TIMED.items()}, **{name: f"sum(({what}) * ms)" for name, what in over.items()}}, f"{spans} {split.join}")):
+            for bucket, *row in db.execute(f"SELECT {split.bucket}, {', '.join(sums.values())} FROM {place}{group}"):
+                found.setdefault(bucket, {}).update(zip(sums, row))
+        for bucket, mine in found.items():
+            if mine["ms"] is None:    # nothing: without a GROUP BY there is always a row
+                continue
+            was = totals.get(bucket)
+            totals[bucket] = {name: merge(was[name], mine[name]) if was else mine[name] for name, (_, merge) in {**PLAIN, **TIMED}.items()}
+            if source != HOURS:
+                times[bucket] = [mine[name] for name in ("ms", *over)]
+        if source != HOURS:
+            for bucket, cores in db.execute(f"SELECT {split.bucket}, cores FROM {spans} {split.join} WHERE {over['active']}"):
+                active.setdefault(bucket, []).append(cores)
+            for bucket, at, ms in db.execute(f"SELECT {split.bucket}, at, ms FROM {spans} {split.join} WHERE {over['intense']} ORDER BY at"):
+                intense.setdefault(bucket, []).append((at, ms))
+        if several:
+            db.execute("DROP TABLE temp.spans")
+    return {bucket: (total, figures(total, times.get(bucket), sorted(active.get(bucket, ())), intense.get(bucket, []), t, exact))
+            for bucket, total in totals.items()}
+
+
+def figures(total: dict, times: list | None, active: list[float], intense: list[tuple[int, int]], t: Thresholds, exact: bool) -> dict:
+    """What a row of the answer says. `active`: the cores of its active minutes, in order. `intense`: its intense minutes.
+    `exact`: these are intervals and not minutes."""
+    def seconds(ms):
+        return None if ms is None else round(ms / 1000, 3)
+
+    def average(name):
+        return round(total[name] / total[f"{name}_ms"]) if total[f"{name}_ms"] else None
+
+    def most(*names):
+        value = functools.reduce(highest, (total[name] for name in names))
+        return None if value is None else round(value)
+
+    observed, at_work, hard, on_disk = times or (None,) * 4
+    minute = max(total["cores"], (total["top"] or 0) / 1000)
+    # Over all of its minutes these would be 0 for anybody: a session waits for its person most of the day.
+    p50, p95 = (ranked(active, 50), ranked(active, 95)) if active else (None, None)
+    return {
+        "observed_seconds": seconds(total["ms"]), "cpu_seconds": round(total["cpu"] / 1e6, 3), "core_hours": round(total["cpu"] / 3.6e9, 4),
+        "average_cores": round(total["cpu"] / total["ms"] / 1000, 3), "active_seconds": seconds(at_work), "active_percent": observed and share(at_work, observed),
+        "p50_cores": p50 and round(p50, 3), "p95_cores": p95 and round(p95, 3), "highest_minute_cores": round(minute, 3),
+        "peak_cores": round(max(total["peak"] / 1000, minute), 3),
+        "peak_is_lower_bound": not exact and total["crowd"] > 1,    # the intervals of two owners are not matched
+        "class": class_of(p50, p95, at_work / observed, t) if active else "idle" if times else None,
+        "intense_seconds": seconds(hard), "intense_percent": observed and share(hard, observed),
+        "longest_intense_seconds": seconds(longest_stretch(intense, exact)) if times else None,
+        "cpu_wait_seconds": None if total["wait"] is None else round(total["wait"] / 1e6, 3),
+        "ram_average_bytes": average("ram"), "ram_max_bytes": most("ram_max", "ram_most"), "swap_average_bytes": average("swap"), "swap_max_bytes": most("swap_max", "swap_most"),
+        "disk_read_bytes": total["read"], "disk_written_bytes": total["wrote"],
+        "disk_peak_bytes_per_second": most("disk_peak", "rate"), "disk_hard_seconds": seconds(on_disk)}
+
+
+def share(part: float, total: float) -> float | None:
+    return round(100 * part / total, 2) if total else None
+
+
+def time_split(db: sqlite3.Connection, keys: list[str], low: int, high: int):
+    """How spans go into rows by the keys of time, and the function that names the row of a moment. An hour carries its zone:
+    when the clock goes back, one comes twice."""
+    def local(at, detail):
+        return datetime.fromtimestamp(at / 1000).astimezone().isoformat(timespec=detail)
+
+    def day(at):
+        return date.fromtimestamp(at / 1000)
+
+    makers = {"hour": lambda at: local(at - at % HOUR_MS, "minutes"), "minute": lambda at: local(at, "minutes"), "sample": lambda at: local(at, "milliseconds"),
+              "day": lambda at: day(at).isoformat(), "week": lambda at: (day(at) - timedelta(day(at).weekday())).isoformat()}
+
+    def label(at):
+        return tuple([makers[key](at) for key in keys])
+
+    if not keys:
+        return Split(), label
+    if {"minute", "sample"} & set(keys):
+        return Split("", "at"), label
+    # Quarters of an hour: no zone changes its day between two of them. Only those of the hours that have something.
+    numbers: dict[tuple, int] = {}
+    db.execute("CREATE TEMP TABLE quarters (n INTEGER PRIMARY KEY, bucket INTEGER NOT NULL)")
+    hours = db.execute("SELECT DISTINCT at FROM hours WHERE owner IN (SELECT n FROM owners) AND at > ? AND at < ?", (low - HOUR_MS, high)).fetchall()
+    db.executemany("INSERT INTO temp.quarters VALUES (?, ?)", [(n, numbers.setdefault(label(n * 900_000), len(numbers)))
+                                                               for at, in hours for n in range(at // 900_000, at // 900_000 + 4)])
+    return Split("JOIN temp.quarters ON temp.quarters.n = at / 900000", "bucket"), label
+
+
+class Watched:
+    """The sessions that the sampler saw, with what the rest of the ledger knows of them."""
+
+    def __init__(self, ledger: Ledger):
+        self.ledger = ledger
+        self.seen = {sid: row for sid, *row in ledger.db.execute("SELECT id, cwd, wide, first, last FROM watched")}
+        # A ledger that took the place of another can have what a session used and not its row: nobody knows its folder.
+        for key, first, last in ledger.db.execute("SELECT key, min(at), max(at) FROM owners JOIN hours ON owner = n GROUP BY n"):
+            for sid in key.split():
+                self.seen.setdefault(sid, ["", 0, first, last])
+        self.names = ledger.project_names()
+        self.known: dict[str, str | None] = {}
+
+    def project(self, sid: str) -> str | None:
+        """That of its transcript or, while that was not read, the one of the folder in its record."""
+        if sid not in self.known:
+            cwd = self.seen[sid][0] if sid in self.seen else ""
+            self.known[sid] = self.names.get(self.ledger.session_numbers.get(sid)) or (self.at(cwd) if cwd else None)
+        return self.known[sid]
+
+    def at(self, cwd: str) -> str:
+        name, box = project_at(self.ledger, cwd), box_in(os.path.realpath(cwd))
+        if box and name == box.partition("/")[2]:    # no session of that box was read yet, but its project can be known
+            row = self.ledger.db.execute("SELECT p.name FROM origins o JOIN projects p ON p.n = o.project WHERE o.origin = ? ORDER BY p.n", (box.lower(),)).fetchone()
+            return row[0] if row else name
+        return name
+
+    def chains(self) -> dict[str, Chain]:
+        """session -> its chain, also of those whose transcript was not read yet."""
+        ledger = self.ledger
+        spans = {n: (first, last) for n, first, last in ledger.db.execute("SELECT session, min(at), max(at) FROM responses GROUP BY session")}
+        for sid, (_, _, first, last) in self.seen.items():
+            spans.setdefault(self.number(sid), (first, last))
+        links, self.twice = handoff_links(ledger, dict(claimed_briefs(ledger.places)))
+        self.spans = spans
+        return {ledger.sids[n]: chain for n, chain in chains_of(ledger, spans, links).items()}
+
+    def number(self, sid: str) -> int:
+        """That of the ledger or, only here, one under 0."""
+        ledger = self.ledger
+        if sid not in ledger.session_numbers:
+            n = -1 - len(ledger.sids)
+            ledger.session_numbers[sid], ledger.sids[n] = n, sid
+        return ledger.session_numbers[sid]
+
+    def find(self, value: str) -> str:
+        """The session of a filter: one that was seen open or, if none, any with a response."""
+        seen = [self.number(sid) for sid in self.seen]
+        mine = [n for n in seen if self.ledger.sids[n].lower().startswith(value.lower())]
+        return self.ledger.sids[find_session(self.ledger, mine or self.spans, value)]
+
+
+def first_sample(db: sqlite3.Connection, machine: int | None) -> int | None:
+    """Since when there are samples. The machine is in all of them: the intervals tell it best, while they are kept."""
+    raw, minute, hour = ((db.execute(f"SELECT {what} FROM {name} WHERE owner = ? ORDER BY at LIMIT 1", (machine,)).fetchone() or (None, None))
+                         for name, what in (("raw", "at, at - ms"), ("minutes", "at, at"), ("hours", "at, at")))
+    if hour[0] is None or minute[0] is None or minute[0] - minute[0] % HOUR_MS != hour[0]:
+        return hour[1]
+    return raw[1] if raw[0] is not None and raw[0] - raw[0] % MINUTE_MS == minute[0] else minute[1]
+
+
+def last_sample(db: sqlite3.Connection, now: float) -> int | None:
+    return db.execute("SELECT max(at) FROM raw WHERE at <= ?", (round(now * 1000),)).fetchone()[0]
+
+
+def open_now(places: Places) -> set[str]:
+    """The ids of the sessions that are open, as the sampler sees them."""
+    sessions, records, odd = open_sessions(places)
+    if odd:    # half written, maybe
+        time.sleep(0.05)
+        sessions, _, _ = open_sessions(places, records)
+    return {s.sid for s in sessions}
+
+
+def resources(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
+    """The answer to a question about CPU, memory and disk, as --json prints it."""
+    db, places, t, watched = ledger.db, ledger.places, thresholds(a), Watched(ledger)
+    db.execute("PRAGMA cache_size = -64000")    # 64 MB at most, for the minutes of months
+    owners = {n: tuple(key.split()) for n, key in db.execute("SELECT n, key FROM owners")}
+    machine = next((n for n, sids in owners.items() if not sids), None)
+    first, exact = first_sample(db, machine), "sample" in a.by
+    since, until = limits(a, now, first)
+    low, high = round(since * 1000), round(until * 1000)
+    if moment(a.since, now) is None:    # all: also the hour and the minute that it started in
+        low -= low % HOUR_MS
+    sources = (None, RAW) if exact else (HOURS, MINUTES)
+    refuse_what_is_gone(db, a, low, high)
+
+    chains = watched.chains() if a.session is not None or a.chain is not None or {"session", "chain"} & set(a.by) else {}
+    filters, wanted = dict.fromkeys(("project", "session", "chain")), None
+    if a.session is not None:
+        filters["session"] = watched.find(a.session)
+        wanted = {filters["session"]}
+    if a.chain is not None:
+        chain = chains[watched.find(a.chain)]
+        filters["chain"], wanted = chain.id, set(chain.sids) & (wanted or set(chain.sids))
+    if a.project is not None:
+        names = {*watched.names.values(), *filter(None, map(watched.project, watched.seen))}
+        filters["project"] = find_project(ledger, dict(enumerate(names)), a.project)
+    alive = open_now(places)
+
+    def matches(sid):
+        return (wanted is None or sid in wanted) and (a.project is None or watched.project(sid) == filters["project"])
+
+    spent: dict[int, int] = {}                  # owner -> its CPU in the range
+    lacking: dict[int, set[str]] = {}           # owner -> the figures that some of its time is without
+    for source in filter(None, sources):
+        for n, cpu, *without in db.execute(f"SELECT owner, sum(cpu), sum(no_disk), sum(no_wait), sum(no_ram), sum(no_swap) FROM {source} "
+                                           "WHERE owner IN (SELECT n FROM owners) AND at >= ? AND at < ? GROUP BY owner", (low, high)):
+            spent[n] = spent.get(n, 0) + cpu
+            lacking.setdefault(n, set()).update(name for name, ms in zip(("disk", "cpu_wait", "ram", "swap"), without) if ms)
+
+    whose = {"session": lambda sid: sid, "project": watched.project, "chain": lambda sid: chains[sid].sids[0]}
+    groups: dict[tuple, list[int]] = {}         # (value of each key that says whose, the sessions when it is a row apart) -> owners
+    for n in sorted(spent):
+        sids = owners[n]
+        inside = [sid for sid in sids if matches(sid)]
+        if n == machine or not inside or a.live and not alive & set(sids):
+            continue
+        values = [{whose[key](sid) for sid in sids} for key in a.by if key in WHOSE]
+        apart = len(inside) < len(sids) or any(len(x) > 1 for x in values)
+        groups.setdefault((tuple(next(iter(x)) if len(x) == 1 else None for x in values), sids if apart else None), []).append(n)
+
+    split, label = time_split(db, [key for key in a.by if key not in WHOSE], low, high)
+    rows = []
+    for (values, shared), mine in groups.items():
+        for total, facts in measure(db, sources, mine, machine, low, high, t, split).values():
+            which, times = iter(values), iter(label(total["first"]))
+            row = {key: next(which if key in WHOSE else times) for key in a.by}
+            here = {int(n) for n in str(total["who"]).split(",")}
+            sids = sorted({sid for n in here for sid in owners[n]})
+            rows.append(({**row, "shared": list(shared) if shared else None, "sessions": len(sids), "live": bool(alive & set(sids)),
+                          "last_observed": stamp(total["last"])}, facts, here, sids))
+
+    whole_machine = None
+    if machine in spent:
+        (_, whole_machine), = measure(db, sources, [machine], machine, low, high, t).values()
+    threads = os.cpu_count() or 1
+    used, could = (whole_machine["cpu_seconds"], threads * whole_machine["observed_seconds"]) if whole_machine else (0, 0)
+    for _, facts, _, _ in rows:
+        facts.update(share_of_used_percent=share(facts["cpu_seconds"], used), share_of_all_percent=share(facts["cpu_seconds"], could))
+    if whole_machine:
+        others = max(0.0, used - sum(cpu for n, cpu in spent.items() if n != machine) / 1e6)
+        whole_machine.update(threads=threads, share_of_all_percent=share(used, could), other_programs_cpu_seconds=round(others, 3),
+                             other_programs_percent=share(others, used))
+
+    sort = a.sort or ("cpu" if a.by[0] in WHOSE else "time")
+    rank = {"cpu": lambda row, facts: facts["cpu_seconds"], "peak": lambda row, facts: facts["peak_cores"], "intense": lambda row, facts: facts["intense_seconds"],
+            "ram": lambda row, facts: facts["ram_max_bytes"], "time": lambda row, facts: row["last_observed"]["epoch"],
+            "disk": lambda row, facts: added(facts["disk_read_bytes"], facts["disk_written_bytes"])}[sort]
+    rows.sort(key=lambda x: (-(rank(x[0], x[1]) or 0), [str(x[0][key]) for key in a.by]))
+    shown = rows[:a.top] if a.top else rows
+    written = newest_briefs(places) if "chain" in a.by and "session" not in a.by else {}
+    out = [{**more_of(row, a.by, here, sids, owners, spent, watched, chains, written), **facts} for row, facts, here, sids in shown]
+
+    mine = {n for _, _, here, _ in rows for n in here}
+    sids = {sid for n in mine for sid in owners[n]}
+    old = db.execute(f"SELECT max(at) FROM {HOURS} WHERE owner IN (SELECT n FROM owners) AND at >= ? AND at < ?", (low, high)).fetchone()[0]
+    runs, last = sampler_runs(places), last_sample(db, now)
+    note = None
+    if first is None:
+        note = f"nothing was sampled yet: {'the sampler is running, and writes once a minute' if runs else TURN_ON}"
+    elif filters["session"] and filters["session"] not in watched.seen:
+        note = "the sampler never saw that session open"
+    return {
+        "schema": 1, "version": VERSION, "range": {"since": stamp(since * 1000), "until": stamp(until * 1000)}, "by": a.by, "filters": {**filters, "live": a.live},
+        "thresholds": {"active_cores": ACTIVE, "relaxed_under_cores": t.low, "intense_over_cores": t.high, "disk_over_mb_per_second": t.disk},
+        "sort": sort, "rows": out, "more": len(rows) - len(shown), "machine": whole_machine,
+        "coverage": {
+            "first_sample": stamp(first), "starts_before_data": first is None or round(since * 1000) < first,
+            "observed_seconds": whole_machine["observed_seconds"] if whole_machine else 0, "range_seconds": round(min(until, max(now, since)) - since, 3),
+            "sampler_running": runs, "last_sample": stamp(last), "only_sums_until": stamp(None if exact or old is None else old + HOUR_MS),
+            "wide_sessions": sorted(sid for sid in sids if watched.seen.get(sid, (0, 0))[1]),
+            "unknown_figures": {name: sorted({sid for n in mine if name in lacking[n] for sid in owners[n]}) for name in ("disk", "cpu_wait", "ram", "swap")},
+            "counted_inside": counted_inside(db, owners, filters["session"], low, high), "note": note}}
+
+
+def refuse_what_is_gone(db: sqlite3.Connection, a: argparse.Namespace, low: int, high: int) -> None:
+    """The intervals and the minutes are kept for some days: an answer without a part of them would look whole."""
+    older = f"SELECT 1 FROM {HOURS} WHERE owner IN (SELECT n FROM owners) AND at > ? AND at < ? LIMIT 1", (low - HOUR_MS, high)
+    if "minute" in a.by and db.execute(*older).fetchone():
+        raise Problem(f"the minutes are kept for {MINUTE_DAYS} days, and the range starts before: use --by hour, or a later --since", 2)
+    if "sample" in a.by:
+        first, = db.execute("SELECT min(at) FROM raw").fetchone()
+        high = high if first is None else min(high, first)
+        if db.execute(*older).fetchone() or db.execute("SELECT 1 FROM minutes WHERE owner IN (SELECT n FROM owners) AND at >= ? AND at <= ? LIMIT 1",
+                                                       (low, high - MINUTE_MS)).fetchone():
+            since = f", here since {clock(stamp(first))}" if first else ""
+            raise Problem(f"the samples are kept for {RAW_DAYS} days{since}, and the range starts before: use --by minute, or a later --since", 2)
+
+
+def more_of(row: dict, by: list[str], here: set[int], sids: list[str], owners: dict, spent: dict, watched: Watched, chains: dict, written: dict) -> dict:
+    """A row with what else is known of its session or its chain."""
+    def only(values):
+        return next(iter(values)) if len(values) == 1 else None
+
+    if "session" in by:
+        chain = only({chains[sid].id for sid in sids})
+        return {**row, "project": only({watched.project(sid) for sid in sids}), "chain": chain}
+    if "chain" not in by:
+        return row
+    if row["chain"] is None:
+        return {**row, "project": only({watched.project(sid) for sid in sids}), "title": None}
+    chain, by_project = chains[row["chain"]], {}
+    for n in here:    # a chain can go from one project to another
+        for name in {watched.project(sid) for sid in owners[n]}:
+            by_project[name] = by_project.get(name, 0) + spent[n]
+    brief = max((written[sid[:8]] for sid in chain.sids if sid[:8] in written and sid[:8] not in watched.twice), default=None)
+    return {**row, "chain": chain.id, "project": row.get("project") or max(by_project, key=lambda name: (by_project[name], name or "")),
+            "title": title_of(brief[1]) if brief else None}
+
+
+def counted_inside(db: sqlite3.Connection, owners: dict, sid: str | None, low: int, high: int) -> list[dict] | None:
+    """In which sessions the one of the filter was counted, because they launched it."""
+    if sid is None:
+        return None
+    return [{"inside": list(owners[n]), "first": stamp(first), "last": stamp(last)} for n, first, last in db.execute(
+        "SELECT owner, first, last FROM inside WHERE id = ? AND last >= ? AND first < ? ORDER BY first", (sid, low, high))]
+
+
 # ---------------------------------------------------------------- text
 
 class C:
@@ -1493,23 +2635,25 @@ NUMBERS = {"resp": lambda r: f"{r['responses']:,}", "input": lambda r: compact(r
            "write": lambda r: compact(r["cache_write_5m"] + r["cache_write_1h"]), "read": lambda r: compact(r["cache_read"]),
            "output": lambda r: compact(r["output"]), "USD": lambda r: "-" if r["usd"] is None else f"{r['usd']:,.2f}",
            "share": lambda r: percent(r["share"]), "~W%": weekly_cell}
+SHARED = "shared: "
 DROP = ("input", "write", "read", "resp", "share", "~W%", "output")    # what goes first when the terminal is narrow
 
 
-def table(heads: list[str], rows: list[list[str]], names: int, width: int) -> list[str]:
-    """The lines of a table whose first columns are names. To fit, the names are cut, and then numbers are left out."""
+def table(heads: list[str], rows: list[list[str]], names: int, width: int, drop: tuple = DROP, least: int = 12) -> list[str]:
+    """The lines of a table whose first columns are names. To fit, the names are cut, but not under `least`, and then numbers
+    are left out: `drop` says in which order."""
     keep = list(range(len(heads)))
     wide = [max(dwidth(row[i]) for row in [heads, *rows]) for i in keep]
 
     def over():
         return sum(wide[i] + 2 for i in keep) - 2 > width
 
-    def shrink(least):
-        while over() and max(wide[:names]) > least:
+    def shrink(to):
+        while over() and max(wide[:names]) > to:
             wide[max(range(names), key=wide.__getitem__)] -= 1
 
-    shrink(12)
-    for head in DROP:
+    shrink(least)
+    for head in drop:
         if over() and head in heads:
             keep.remove(heads.index(head))
     shrink(4)
@@ -1517,7 +2661,7 @@ def table(heads: list[str], rows: list[list[str]], names: int, width: int) -> li
     def cell(i, text):
         if i >= names:
             return " " * (wide[i] - dwidth(text)) + text
-        text = (clip_left if heads[i] in ("project", "folder") else clip)(text, wide[i])
+        text = (clip_left if heads[i] in ("project", "folder") and not text.startswith(SHARED) else clip)(text, wide[i])
         return text + " " * (wide[i] - dwidth(text))
 
     return [clip("  ".join(cell(i, row[i]) for i in keep).rstrip(), width) for row in [heads, *rows]]
@@ -1615,7 +2759,13 @@ def render(data: dict, places: Places, width: int, now: float) -> str:
     else:
         out.append("Nothing was used in this range.")
     out.append("")
-    for line, warns in coverage_lines(data, now):
+    return "\n".join([*out, *notes(coverage_lines(data, now), width)])
+
+
+def notes(lines_: list[tuple[str, bool]], width: int) -> list[str]:
+    """The lines under a table, each one with whether it is a warning, in the width of the terminal."""
+    out = []
+    for line, warns in lines_:
         words, row = line.split(" "), ""
         for word in words:    # not textwrap: a wide character takes two columns
             if row and dwidth(row) + 1 + dwidth(word) > width:
@@ -1624,7 +2774,147 @@ def render(data: dict, places: Places, width: int, now: float) -> str:
             else:
                 row = f"{row} {word}" if row else word
         out.append(C.w("33" if warns else "90", clip(row, width)))
-    return "\n".join(out)
+    return out
+
+
+def size(n: float | None) -> str:
+    """1234567 -> 1.2 MB, of 10^6 bytes"""
+    if n is None:
+        return "-"
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if n < 999.5 or unit == "TB":
+            break
+        n /= 1000
+    return f"{n:.0f} {unit}" if unit in ("B", "kB") or n >= 99.95 else f"{n:.1f} {unit}"
+
+
+def lasted(seconds: float | None, gap: str = "") -> str:
+    """11400 -> 3h10m, or `3 h 10 min` with a gap"""
+    if seconds is None:
+        return "-"
+    if seconds < 59.5:
+        return f"{seconds:.0f}{gap}s"
+    minutes = round(seconds / 60)
+    hour, rest = divmod(minutes, 60)
+    words = ([f"{hour:,}{gap}h"] if hour else []) + ([f"{rest}{gap}{'min' if gap else 'm'}"] if rest else [])
+    return gap.join(words)
+
+
+def number(value: float | None) -> str:
+    return "-" if value is None else f"{value:,.2f}" if value < 9.995 else f"{value:,.1f}"
+
+
+def resource_columns(disk: float) -> dict:
+    """The figures of the table, the most useful first: the last ones go when the terminal is narrow."""
+    return {"live": lambda r: "yes" if r["live"] else "no", "observed": lambda r: lasted(r["observed_seconds"]), "core-h": lambda r: number(r["core_hours"]),
+            "used": lambda r: percent(r["share_of_used_percent"]), "p50": lambda r: number(r["p50_cores"]), "p95": lambda r: number(r["p95_cores"]),
+            "peak": lambda r: number(r["peak_cores"]), "intense": lambda r: lasted(r["intense_seconds"]), "longest": lambda r: lasted(r["longest_intense_seconds"]),
+            "RAM": lambda r: size(r["ram_max_bytes"]), "swap": lambda r: size(r["swap_max_bytes"]), "read": lambda r: size(r["disk_read_bytes"]),
+            "written": lambda r: size(r["disk_written_bytes"]), f">{disk:g}MB/s": lambda r: lasted(r["disk_hard_seconds"])}
+
+
+def ids(sids: list[str]) -> str:
+    return " + ".join(plain(sid[:8]) for sid in sids)
+
+
+def resource_names(places: Places, row: dict, by: list[str]) -> list[str]:
+    """The first cells of a row: a name for each key, and one more for a row apart when none of these can say it."""
+    cells, told = [], row["shared"] is None
+    for key in by:
+        value = row[key]
+        if key in WHOSE and not told:
+            value, told = SHARED + ids(row["shared"]), True
+        elif value is None:
+            value = UNKNOWN if row["shared"] is None else ""
+        elif key == "project":
+            value = tilde(places, value)
+        elif key == "session":
+            value = value[:8]
+        elif key in ("hour", "minute", "sample"):
+            value = value[:19 if key == "sample" else 16].replace("T", " ")
+        cells.append(plain(value))
+    return [*cells, "" if told else SHARED + ids(row["shared"])]
+
+
+def resource_detail(places: Places, row: dict, by: list[str]) -> str:
+    """The line under a row that is of somebody, empty for the ones that are only of a time."""
+    if not set(WHOSE) & set(by):
+        return ""
+    bits = [tilde(places, row["project"] or UNKNOWN)] if row.get("project") is not None and "project" not in by else []
+    if row["sessions"] > 1 and not row["shared"]:
+        bits.append(f"{row['sessions']} sessions")
+    bits.append(row["class"] or "too old to tell its class")
+    if not row["live"]:
+        bits.append(f"last observed {clock(row['last_observed'])}")
+    return " · ".join([*bits, *([row["title"]] if row.get("title") else [])])
+
+
+def some(sids: list[str]) -> str:
+    return ", ".join(plain(sid[:8]) for sid in sids[:8]) + (f" and {len(sids) - 8} more" if sids[8:] else "")
+
+
+def resource_notes(data: dict, now: float) -> list[tuple[str, bool]]:
+    """What the figures stand on, and whether each line is a warning."""
+    facts, machine, t, out = data["coverage"], data["machine"], data["thresholds"], []
+    if data["rows"]:
+        out.append((f"p50, p95 and the class are of the minutes with {t['active_cores']:g} cores or more; intense is over {t['intense_over_cores']:g} cores, "
+                    f"relaxed under {t['relaxed_under_cores']:g}; used is the share of the CPU that the whole machine used.", False))
+    if any(row["peak_is_lower_bound"] for row in data["rows"]):
+        out.append(("The peak of a row with several sessions can be higher: their intervals are not matched.", False))
+    if any(row["shared"] for row in data["rows"]):
+        out.append(("Shared: these sessions run in one cgroup, and nobody can tell which of them used it.", False))
+    if machine:
+        disk = f", {size(machine['disk_read_bytes'])} read and {size(machine['disk_written_bytes'])} written" if machine["disk_read_bytes"] is not None else ""
+        memory = f", up to {size(machine['ram_max_bytes'])} of RAM and {size(machine['swap_max_bytes'])} of swap"
+        out.append((f"The whole machine: {number(machine['core_hours'])} core-hours, {number(machine['average_cores'])} cores on average, "
+                    f"{percent(machine['share_of_all_percent'])} of its {machine['threads']} threads{memory}{disk}. "
+                    f"{percent(machine['other_programs_percent'])} of its CPU is of other programs, not of any session.", False))
+    if facts["first_sample"]:
+        started = f": the sampler started {clock(facts['first_sample'])}" if facts["starts_before_data"] else ""
+        out.append((f"Observed {lasted(facts['observed_seconds'], ' ')} of {lasted(facts['range_seconds'], ' ')}{started}.", bool(started)))
+        last = f"Last sample {clock(facts['last_sample'])} ({ago(now - facts['last_sample']['epoch'])}). " if facts["last_sample"] else ""
+        out.append((f"{last}The sampler is running, and writes once a minute." if facts["sampler_running"] else f"{last}The sampler is not running: {TURN_ON}.",
+                    not facts["sampler_running"]))
+    if facts["only_sums_until"]:
+        out.append((f"Before {clock(facts['only_sums_until'])} only the sums, averages and maximums of each hour are left: the rest is worked out without that part.", True))
+    if facts["wide_sessions"]:
+        out.append((f"Their cgroup may hold other programs too, an editor for example: {some(facts['wide_sessions'])}.", True))
+    for name, what in (("disk", "The disk"), ("cpu_wait", "The wait for the CPU"), ("ram", "The RAM"), ("swap", "The swap")):
+        if facts["unknown_figures"][name]:
+            out.append((f"{what} is not known, for all or part of the time, of: {some(facts['unknown_figures'][name])}.", True))
+    for x in facts["counted_inside"] or []:
+        out.append((f"Session {plain(data['filters']['session'][:8])} was counted inside {ids(x['inside'])}, which launched it, from {clock(x['first'])} "
+                    f"to {clock(x['last'])}.", False))
+    if facts["note"]:
+        out.append((facts["note"][0].upper() + facts["note"][1:] + ".", True))
+    return out
+
+
+def render_resources(data: dict, places: Places, width: int, now: float) -> str:
+    by, rows, t = data["by"], data["rows"], data["thresholds"]
+    filters = [f"{key} {plain(tilde(places, value) if key == 'project' else value)}" for key, value in data["filters"].items() if value and key != "live"]
+    title = " · ".join([f"{clock(data['range']['since'])} → {clock(data['range']['until'])}", f"by {', '.join(by)}", *filters,
+                        *(["only open now"] if data["filters"]["live"] else [])])
+    out = [C.w("1", clip(title, width)), ""]
+    if rows:
+        columns, names = resource_columns(t["disk_over_mb_per_second"]), [resource_names(places, row, by) for row in rows]
+        heads = [*by, "shared"]
+        if not any(cells[-1] for cells in names):
+            heads, names = by, [cells[:-1] for cells in names]
+        cells = [[*cells, *(f(row) for f in columns.values())] for cells, row in zip(names, rows)]
+        least = 27 if any(row["shared"] for row in rows) else 19    # a moment is whole, and so are the two of a shared cgroup
+        head, *lines_ = table([*heads, *columns], cells, len(heads), width, tuple(columns)[:2:-1], least)
+        out.append(C.w("90", head))
+        for row, line in zip(rows, lines_):
+            out.append(line)
+            more = resource_detail(places, row, by)
+            if more:
+                out.append(C.w("90", clip("  " + more, width)))
+        if data["more"]:
+            out.append(C.w("90", f"… and {data['more']} more"))
+    else:
+        out.append("No session was observed in this range." if not data["filters"]["live"] else "No session that is open now was observed in this range.")
+    return "\n".join([*out, "", *notes(resource_notes(data, now), width)])
 
 
 # ---------------------------------------------------------------- status
@@ -1653,10 +2943,13 @@ def status(ledger: Ledger, now: float) -> dict:
     keeps = keeps if type(keeps) is int and 0 < keeps < 10 ** 6 else 30
     read_at = ledger.meta("last_read")
     late = read_at is None or now - read_at / 1000 > keeps * DAY / 2
+    machine = (db.execute("SELECT n FROM owners WHERE key = ''").fetchone() or (None,))[0]
     return {"schema": 1, "version": VERSION, "ledger": places.ledger, "bytes": size, "responses": n,
             "first_response": stamp(first), "last_response": stamp(last), "sessions": sessions, "projects": projects,
             "accounts": sorted(accounts.values(), key=lambda row: -row["responses"]), "last_read": stamp(read_at),
-            "timer": timer_state(), "cleanup_days": keeps, "late": late}
+            "timer": timer_state(), "cleanup_days": keeps, "late": late, "sampler_running": sampler_runs(places),
+            "first_sample": stamp(first_sample(db, machine)), "last_sample": stamp(last_sample(db, now)),
+            "sample_rows": {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in ("raw", "minutes", "hours")}}
 
 
 def render_status(data: dict, places: Places, now: float) -> str:
@@ -1673,6 +2966,12 @@ def render_status(data: dict, places: Places, now: float) -> str:
     rows.append(("Last read", when(data["last_read"]) + (f" ({ago(now - data['last_read']['epoch'])})" if data["last_read"] else "")))
     rows.append(("Timer", data["timer"] or "unknown (no answer from systemctl --user)"))
     rows.append(("Cleanup", f"Claude Code deletes a transcript after {data['cleanup_days']} days"))
+    last = f", last sample {when(data['last_sample'])} ({ago(now - data['last_sample']['epoch'])})" if data["last_sample"] else ""
+    rows.append(("Sampler", ("running" if data["sampler_running"] else "not running (claude-meter --help says how to turn it on)") + last))
+    if data["first_sample"]:
+        kept = data["sample_rows"]
+        rows.append(("Samples", f"since {when(data['first_sample'])}: {kept['raw']:,} rows of samples ({RAW_DAYS} days), {kept['minutes']:,} of minutes "
+                                f"({MINUTE_DAYS} days) and {kept['hours']:,} of hours"))
     out = [f"{name:<9}  {text}" for name, text in rows]
     if data["late"]:
         out.append(C.w("33", "The last read is older than half of that: run `claude-meter ingest`, or turn the timer on "
@@ -1682,11 +2981,19 @@ def render_status(data: dict, places: Places, now: float) -> str:
 
 # ---------------------------------------------------------------- main
 
-def key_list(value: str) -> list[str]:
+def key_list(value: str, known_keys: tuple = KEYS) -> list[str]:
     keys = [x.strip() for x in value.split(",")]
-    if not set(keys) <= set(KEYS) or len(set(keys)) < len(keys):
-        raise argparse.ArgumentTypeError(f"{value!r}: one or more, with commas, of {', '.join(KEYS)}")
+    if not set(keys) <= set(known_keys) or len(set(keys)) < len(keys):
+        raise argparse.ArgumentTypeError(f"{value!r}: one or more, with commas, of {', '.join(known_keys)}")
     return keys
+
+
+def resource_key_list(value: str) -> list[str]:
+    of_tokens = [x.strip() for x in value.split(",") if x.strip() in ("account", "model", "folder")]
+    if of_tokens:
+        raise argparse.ArgumentTypeError(f"there are no resources by {', '.join(of_tokens)}: they are of a process, which can change its account, its "
+                                         f"model and its folder. Use one or more, with commas, of {', '.join(RESOURCE_KEYS)}")
+    return key_list(value, RESOURCE_KEYS)
 
 
 def filled(value: str) -> str:
@@ -1702,11 +3009,20 @@ def natural(value: str) -> int:
     return int(value)
 
 
+def seconds_of(least: int, most: int):
+    def parse(value: str) -> int:
+        n = natural(value)
+        if not least <= n <= most:
+            raise argparse.ArgumentTypeError(f"{value!r}: from {least} to {most} seconds")
+        return n
+    return parse
+
+
 def arguments(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="claude-meter", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
-    commands = ap.add_subparsers(dest="command", metavar="report | ingest | status")
+    commands = ap.add_subparsers(dest="command", metavar="report | resources | ingest | sample | status")
     r = commands.add_parser("report", help="what was used in a range (the default)", allow_abbrev=False)
     r.add_argument("--by", type=key_list, default=["project"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(KEYS)}")
     r.add_argument("--since", default="7d", metavar="T", help="from when (7d): see claude-meter --help")
@@ -1722,6 +3038,25 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     r.add_argument("--top", type=natural, default=20, metavar="N", help="how many rows (20); 0 for all")
     r.add_argument("--no-refresh", action="store_true", help="do not read the transcripts first")
     r.add_argument("--json", action="store_true", help="print JSON instead of text")
+    about = "In the table of resources" + (__doc__ or "").partition("In the table of resources")[2].partition("The ledger is")[0]
+    u = commands.add_parser("resources", help="the CPU, memory and disk of the sessions in a range", allow_abbrev=False, epilog=about,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
+    u.add_argument("--by", type=resource_key_list, default=["session"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(RESOURCE_KEYS)}")
+    u.add_argument("--since", default="2d", metavar="T", help="from when (2d): see claude-meter --help")
+    u.add_argument("--until", metavar="T", help="until when (now)")
+    u.add_argument("--project", type=filled, metavar="PATH|NAME", help="only the project of this folder, or whose last folder has this name")
+    u.add_argument("--session", type=filled, metavar="SID", help="only this session: its id, or 4 characters or more of its start")
+    u.add_argument("--chain", type=filled, metavar="SID8", help="only the chain of handoffs that this session is in")
+    u.add_argument("--live", action="store_true", help="only the sessions that are open now")
+    u.add_argument("--sort", choices=("cpu", "peak", "intense", "ram", "disk", "time"),
+                   help="the greatest first, or the newest (default: cpu, and time when the first key is one of time)")
+    u.add_argument("--top", type=natural, default=20, metavar="N", help="how many rows (20); 0 for all")
+    u.add_argument("--cores", type=filled, metavar="LOW,HIGH", help="relaxed is under LOW cores and intense over HIGH (1,4, or CLAUDE_METER_CORES)")
+    u.add_argument("--disk", type=filled, metavar="MB", help="hard on the disk is over so many MB per second (50, or CLAUDE_METER_DISK)")
+    u.add_argument("--json", action="store_true", help="print JSON instead of text")
+    m = commands.add_parser("sample", help="record the CPU, memory and disk of every open session, until it is stopped", allow_abbrev=False)
+    m.add_argument("--every", type=seconds_of(1, 60), default=EVERY, metavar="SECONDS", help=f"how often, from 1 to 60 ({EVERY})")
+    m.add_argument("--for", type=seconds_of(1, 10 ** 8), dest="seconds", metavar="SECONDS", help="end after this time, and say what it cost")
     i = commands.add_parser("ingest", help="read the transcripts that changed", allow_abbrev=False)
     i.add_argument("--quiet", action="store_true", help="print nothing but errors")
     i.add_argument("--json", action="store_true", help="print JSON instead of text")
@@ -1734,6 +3069,8 @@ def arguments(argv: list[str]) -> argparse.Namespace:
 
 def run(a: argparse.Namespace, places: Places) -> str | None:
     """What to print."""
+    if a.command == "sample":
+        return sample(places, a.every, a.seconds)
     if a.command == "ingest":
         done = ingest(places)
         if a.quiet:
@@ -1749,9 +3086,10 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
             print("claude-meter: reading every transcript, only this first time...", file=sys.stderr)
         refreshed = ingest(places, LOCK_WAIT) is not None
     now = time.time()
-    ledger = Ledger(places)
+    st = look(places.ledger)
+    ledger = Ledger(places, blank=a.command == "resources" and not (st and st.st_size))
     try:
-        data = status(ledger, now) if a.command == "status" else report(ledger, a, now)
+        data = status(ledger, now) if a.command == "status" else resources(ledger, a, now) if a.command == "resources" else report(ledger, a, now)
     finally:
         ledger.close()
     if a.command == "report":
@@ -1763,7 +3101,7 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
         return dumps(data)
     if a.command == "status":
         return render_status(data, places, now)
-    return render(data, places, max(20, shutil.get_terminal_size((120, 40)).columns), now)
+    return (render_resources if a.command == "resources" else render)(data, places, max(20, shutil.get_terminal_size((120, 40)).columns), now)
 
 
 def dumps(data: dict) -> str:

@@ -193,13 +193,29 @@ class Responses(Case):
         self.assertEqual(self.rows("session", value="output"), {sid(0): 40, sid(1): 40})
 
     def test_what_is_no_response_is_skipped(self):
-        no_id, no_usage = answer("x", sid(1)), answer("msg_2", sid(1))
-        del no_id["message"]["id"], no_usage["message"]["usage"]["input_tokens"]
-        no_usage["message"]["usage"] = None
-        self.write(1, no_id, no_usage, answer("msg_3", sid(1), model="<synthetic>"), {"type": "user", "x": {"usage": 1, "y": "assistant"}},
-                   answer("msg_4", sid(1)))
+        self.write(1, answer("msg_1", sid(1), model="<synthetic>"), {"type": "user", "x": {"usage": 1, "y": "assistant session-owner"}},
+                   {"type": "user", "text": "api-request account"}, answer("msg_2", sid(1)))
         done = self.ingest()
-        self.assertEqual((done["new"], done["bad_lines"]), (1, 0))
+        self.assertEqual((done["new"], done["lines_lost"], done["fields_ignored"]), (1, 0, 0))
+
+    def test_a_space_after_a_colon_loses_nothing(self):
+        self.account("work", WORK)
+        self.write(1, *(json.dumps(x) + "\n" for x in (owner(sid(1), PERSONAL), request(sid(1), "a", WORK), answer("msg_1", sid(1), ref="a"))))
+        self.write(2, *(json.dumps(x, separators=(" , ", " : ")) + "\n" for x in (owner(sid(2), PERSONAL), answer("msg_2", sid(2)))))
+        self.assertEqual(self.rows("account"), {"work": 1, "account-bbbbbbbb": 1})
+
+    def test_what_cannot_be_recovered_later_is_kept(self):
+        self.write(1, answer("msg_1", sid(1), ref="ref-1", agentId="a1", entrypoint="sdk-cli", attributionAgent="Explore", attributionSkill="meter:meter",
+                             attributionPlugin="meter", usage={"service_tier": "priority", "cache_creation_input_tokens": 70,
+                                                               "server_tool_use": {"web_search_requests": 1, "web_fetch_requests": 4},
+                                                               "output_tokens_details": {"thinking_tokens": 7}}))
+        self.write(2, answer("msg_2", sid(2)))
+        self.ingest()
+        texts = ("service_tier", "entrypoint", "version", "effort", "agent", "attribution_agent", "attribution_skill", "attribution_plugin")
+        columns = ", ".join(f"(SELECT text FROM texts WHERE n = {x})" for x in texts)
+        self.assertEqual(self.query(f"SELECT request_ref, fetches, thinking, cache_creation, write_5m, write_1h, {columns} FROM responses ORDER BY id"), [
+            ("ref-1", 4, 7, 70, 50, 20, "priority", "sdk-cli", "2.1.358", "medium", "a1", "Explore", "meter:meter", "meter"),
+            (None, 0, 0, 30, 10, 20, "standard", "cli", "2.1.358", "medium", None, None, None, None)])
 
     def test_a_write_without_its_parts_is_of_5_minutes(self):
         for i, (split, five, hour) in enumerate(((None, 30, 0), ({}, 30, 0), ({"ephemeral_1h_input_tokens": 25}, 5, 25),
@@ -231,55 +247,75 @@ class Responses(Case):
 class Forks(Case):
     """A fork copies the first lines of a session with its own id in them. `of` is the session that says it first."""
 
-    def build(self, first, fork, account=WORK, runs=1, newest_first=False):
+    def build(self, first, fork, account=WORK, runs=1, newest_first=False, marked=False):
         """Where msg_1 and msg_2, which both have, end up. In one run the file whose name sorts first is read first."""
         self.setUp()
         self.account("work", WORK)
-        a = (first, *self.told(first, first, account), answer("own", sid(first), 9)), 1000
-        b = (fork, *self.told(fork, first, account), answer("new", sid(fork), 8)), 2000
-        for (name, *lines), mtime in (b, a) if newest_first else (a, b):
-            self.write(name, *lines, mtime=mtime)
+        a = first, *self.told(first, first, account), answer("own", sid(first), 9)
+        b = fork, *self.told(fork, first, account, marked), answer("new", sid(fork), 8)
+        for name, *lines in (b, a) if newest_first else (a, b):
+            self.write(name, *lines)
             if runs == 2:
                 self.ingest()
         return self.rows("session,account")
 
-    def told(self, session, of, account):
+    def told(self, session, of, account, marked=False):
         for i in (1, 2):
             yield request(sid(session), f"r{i}", account, of=sid(of))
-            yield answer(f"msg_{i}", sid(session), i, ref=f"r{i}")
+            yield answer(f"msg_{i}", sid(session), i, ref=f"r{i}", **({"forkedFrom": {"sessionId": sid(of), "messageUuid": "x"}} if marked else {}))
+
+    WAYS = list(itertools.product((1, 2), (False, True)))
 
     def test_the_session_that_explains_the_hash_has_it_in_any_order(self):
-        for first, fork, runs, newest_first in itertools.product((1, 5), (3,), (1, 2), (False, True)):
-            got = self.build(first, fork, runs=runs, newest_first=newest_first)
-            self.assertEqual(got, {(sid(first), "work"): 3, (sid(fork), None): 1}, (first, runs, newest_first))
+        for first, (runs, newest_first) in itertools.product((1, 5), self.WAYS):
+            got = self.build(first, 3, runs=runs, newest_first=newest_first)
+            self.assertEqual(got, {(sid(first), "work"): 3, (sid(3), None): 1}, (first, runs, newest_first))
 
-    def test_the_hash_wins_over_the_age_of_the_file(self):
+    def test_the_hash_wins_over_all_the_rest(self):
         self.account("work", WORK)
-        self.write(1, *self.told(1, 1, WORK), mtime=9000)
-        self.write(2, *self.told(2, 1, WORK), mtime=10)
-        self.assertEqual(self.rows("session"), {sid(1): 2})
+        self.write(5, *self.told(5, 5, WORK, marked=True))
+        self.write(1, answer("early", sid(1), 0), *self.told(1, 5, WORK))
+        self.assertEqual(self.rows("session"), {sid(5): 2, sid(1): 1})
 
-    def test_without_a_hash_that_decides_the_older_file_has_it(self):
-        for account, first, runs, newest_first in itertools.product((None, PERSONAL), (1, 5), (1, 2), (False, True)):
-            got = self.build(first, 3, account=account, runs=runs, newest_first=newest_first)
+    def test_without_a_hash_that_decides_the_one_that_is_not_marked_has_it(self):
+        for account, first, (runs, newest_first) in itertools.product((None, PERSONAL), (1, 5), self.WAYS):
+            got = self.build(first, 3, account=account, runs=runs, newest_first=newest_first, marked=True)
             self.assertEqual(got, {(sid(first), None): 3, (sid(3), None): 1}, (account, first, runs, newest_first))
+        self.setUp()    # and it wins over an earlier start
+        self.write(1, answer("early", sid(1), 0), *self.told(1, 5, None, marked=True))
+        self.write(5, *self.told(5, 5, None))
+        self.assertEqual(self.rows("session"), {sid(5): 2, sid(1): 1})
 
-    def test_a_file_that_starts_before_is_older_whenever_it_was_written(self):
-        """The origin goes on after a partial copy of it was made."""
-        self.write(2, answer("msg_1", sid(2), 1), answer("msg_2", sid(2), 2), mtime=9000)
-        self.write(1, answer("msg_2", sid(1), 2), answer("msg_3", sid(1), 3), mtime=10)
+    def test_then_the_session_with_the_earliest_response(self):
+        self.write(2, answer("msg_1", sid(2), 1), answer("msg_2", sid(2), 2))
+        self.write(1, answer("msg_2", sid(1), 2), answer("msg_3", sid(1), 3))
         self.assertEqual(self.rows("session"), {sid(1): 1, sid(2): 2})
 
-    def test_an_account_saved_later_moves_it_to_its_session(self):
-        self.write(1, *self.told(1, 1, WORK), mtime=9000)
-        self.write(2, *self.told(2, 1, WORK), mtime=10)
-        self.assertEqual(self.rows("session,account"), {(sid(2), None): 2})
+    def test_and_then_the_smallest_id_whatever_the_age_of_the_files(self):
+        for old, (runs, newest_first) in itertools.product((1, 2), self.WAYS):
+            self.setUp()
+            for n in (2, 1) if newest_first else (1, 2):
+                self.write(n, *self.told(n, n, None), mtime=10 if n == old else 9000)
+                if runs == 2:
+                    self.ingest()
+            self.assertEqual(self.rows("session"), {sid(1): 2})
+            self.write(1, *self.told(1, 1, None), answer("more", sid(1), 60), mtime=90_000)    # it goes on
+            self.assertEqual(self.rows("session"), {sid(1): 3})
+
+    def test_an_account_saved_later_moves_it_to_its_session_after_the_transcripts_are_gone(self):
+        files = [self.write(1, *self.told(1, 2, WORK)), self.write(2, owner(sid(2), PERSONAL), *self.told(2, 2, WORK, marked=True))]
+        self.assertEqual(self.rows("session,account"), {(sid(1), None): 2})
+        for path in files:
+            path.unlink()
         self.account("work", WORK)
-        self.assertEqual(self.rows("session,account"), {(sid(1), "work"): 2})
+        self.assertEqual(self.rows("session,account"), {(sid(2), "work"): 2})
+        self.assertEqual(self.query("SELECT r.id, s.id, s.owner, c.forked, (SELECT text FROM texts WHERE n = c.hash) FROM copies c "
+                                    "JOIN responses r ON r.n = c.response JOIN sessions s ON s.n = c.session WHERE r.id = 'msg_1' ORDER BY s.id"),
+                         [("msg_1", sid(1), None, 0, hashed(sid(2), WORK)), ("msg_1", sid(2), PERSONAL, 1, hashed(sid(2), WORK))])
 
     def test_the_usage_is_the_greatest_of_all_the_copies(self):
-        self.write(1, answer("msg_1", sid(1), 3, output=5), mtime=10)
-        self.write(2, answer("msg_1", sid(2), 3, output=70), mtime=20)
+        self.write(1, answer("msg_1", sid(1), 3, output=5))
+        self.write(2, answer("msg_1", sid(2), 3, output=70))
         self.assertEqual(self.rows("session", value="output"), {sid(1): 70})
 
     def test_any_order_and_any_number_of_runs_give_the_same(self):
@@ -291,6 +327,8 @@ class Forks(Case):
                 if files and rng.random() < 0.6:    # a fork of another: some of its lines, with this id
                     of = rng.choice(list(files))
                     lines = [json.loads(json.dumps(x).replace(sid(of), sid(n))) for x in files[of][0][:rng.randrange(1, 9)]]
+                    for x in lines if rng.random() < 0.5 else ():
+                        x["forkedFrom"] = {"sessionId": sid(of)}
                 for i in range(rng.randrange(1, 5)):
                     ref, who = f"r{n}-{i}", rng.choice((None, WORK, PERSONAL))
                     lines += [request(sid(n), ref, who), answer(f"msg_{n}_{i}", sid(n), minute + i, rng.randrange(1, 99), ref=ref)]
@@ -323,10 +361,10 @@ class Incremental(Case):
         self.write(1, request(sid(1), "r", WORK), answer("msg_1", sid(1), ref="r", cwd=self.api))
         self.write(2, answer("msg_1", sid(2), cwd="/gone"), answer("msg_2", sid(2), cwd="/gone"))
         self.assertEqual({k: v for k, v in self.ingest().items() if k != "seconds"},
-                         {"schema": 1, "read": 2, "unchanged": 0, "unreadable": 0, "new": 2, "updated": 1, "bad_lines": 0})
+                         {"schema": 1, "read": 2, "unchanged": 0, "unreadable": 0, "new": 2, "updated": 1, "lines_lost": 0, "fields_ignored": 0})
         before = self.dump()
         self.assertEqual({k: v for k, v in self.ingest().items() if k != "seconds"},
-                         {"schema": 1, "read": 0, "unchanged": 2, "unreadable": 0, "new": 0, "updated": 0, "bad_lines": 0})
+                         {"schema": 1, "read": 0, "unchanged": 2, "unreadable": 0, "new": 0, "updated": 0, "lines_lost": 0, "fields_ignored": 0})
         self.assertEqual(self.dump(), before)
 
     def test_a_file_that_grows_is_read_again_and_one_that_is_deleted_stays(self):
@@ -344,10 +382,27 @@ class Incremental(Case):
         whole = jsonl(answer("msg_2", sid(1), 1))
         path = self.write(1, answer("msg_1", sid(1)), whole[:-30])
         done = self.ingest()
-        self.assertEqual((done["new"], done["bad_lines"]), (1, 1))
+        self.assertEqual((done["new"], done["lines_lost"]), (1, 1))
+        self.assertIn("Not as expected in the transcripts: 1 lines lost, 0 fields ignored.", self.run_it("report", "--since", "all"))
         path.write_text(jsonl(answer("msg_1", sid(1))) + whole)
         done = self.ingest()
-        self.assertEqual((done["new"], done["updated"], done["bad_lines"]), (1, 0, 0))
+        self.assertEqual((done["new"], done["updated"], done["lines_lost"]), (1, 0, 0))
+        self.assertEqual(self.report()["coverage"]["lines_lost"], 0)
+        self.assertNotIn("Not as expected", self.run_it("report", "--since", "all"))
+
+    def test_what_is_added_while_a_file_is_read_is_read_the_next_time(self):
+        path, read = self.write(1, answer("msg_1", sid(1))), cm.read_transcript
+
+        def slowly(f):
+            found = read(f)
+            with open(path, "a", encoding="utf-8") as more:
+                more.write(jsonl(answer("msg_2", sid(1), 1)))
+            return found
+
+        with mock.patch.object(cm, "read_transcript", slowly):
+            self.assertEqual(self.ingest()["new"], 1)
+        done = self.ingest()
+        self.assertEqual((done["read"], done["new"]), (1, 1))
 
     def test_a_run_that_is_killed_loses_nothing(self):
         self.account("work", WORK)
@@ -373,12 +428,12 @@ class Incremental(Case):
         with mock.patch.object(cm, "MAX_LINE", 2000):
             self.write(1, answer("msg_1", sid(1)), answer("msg_2", sid(1), x="y" * 9000), answer("msg_3", sid(1)))
             done = self.ingest()
-        self.assertEqual((done["new"], done["bad_lines"]), (2, 1))
+        self.assertEqual((done["new"], done["lines_lost"]), (2, 1))
 
     def test_nothing_to_read_is_no_error(self):
         self.assertEqual(self.ingest()["read"], 0)
         self.assertEqual(self.run_it("ingest", "--quiet"), "")
-        self.assertRegex(self.run_it("ingest"), r"^0 transcripts read, 0 unchanged; 0 new responses, 0 updated; 0 bad lines; [\d.]+ s\n$")
+        self.assertRegex(self.run_it("ingest"), r"^0 transcripts read, 0 unchanged; 0 new responses, 0 updated; 0 lines lost, 0 fields ignored; [\d.]+ s\n$")
         self.assertIn("Nothing was used in this range.", self.run_it())
 
     def test_a_file_that_cannot_be_read_does_not_stop_the_others(self):
@@ -610,6 +665,35 @@ class Projects(Case):
         self.write(f"{sid(1)}.jsonl", answer("msg_0", sid(1), 1, cwd=self.home / "projects"), folder="-q")
         self.assertEqual(self.rows("project"), {str(self.home / "projects"): 2, "me/api": 1})
 
+    def test_a_box_is_known_by_where_its_transcripts_are(self):
+        """agent-box keeps those of the clone in the owner's folder, under the name that its path gives."""
+        self.repository(self.api, "git@github.com:me/api.git")
+        self.write(1, answer("msg_1", sid(1), cwd=self.api))
+        (self.box() / "home/.claude/projects").mkdir(parents=True)
+        slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.box() / "api"))
+        (self.box() / "home/.claude/projects" / slug).symlink_to(self.home / ".claude/projects" / slug)
+        self.write(2, answer("msg_2", sid(2), cwd="/tmp/elsewhere"), folder=slug)
+        self.write(f"{sid(2)}/subagents/agent-a.jsonl", answer("sub_2", sid(2), cwd=self.home), folder=slug)
+        self.write(3, answer("msg_3", sid(3), cwd="/tmp/x"), folder=slug, root=self.box(kind="podman") / "home/.claude/projects")
+        self.assertEqual(self.rows("project"), {str(self.api): 4})
+        self.assertEqual(self.query("SELECT DISTINCT box FROM sessions ORDER BY box"), [("",), ("github.com/me/api",)])
+        self.write(4, answer("msg_4", sid(4), cwd=self.box("github.com/me/gone") / "gone"))    # a box that is not there any more
+        self.assertEqual(self.rows("project"), {str(self.api): 4, "me/gone": 1})
+
+    def test_an_origin_that_is_a_path_joins_nothing(self):
+        self.write(1, answer("msg_1", sid(1), cwd=self.box() / "api"))
+        for i, url in enumerate(("/github.com/me/api", "github.com/me/api.git", "../github.com/me/api", "file:///github.com/me/api", "file://github.com/me/api",
+                                 "./github.com:me/api", "git@github.com:/me/api", "C:/github.com/me/api", "https://github.com", "", "https://a:b@c@github.com/me/api"), 2):
+            self.repository(self.api, url)
+            self.write(i, answer(f"msg_{i}", sid(i), cwd=self.api))
+            self.assertEqual(self.rows("project", "--session", sid(1)), {"me/api": 1}, url)
+        for url in ("ssh://github.com/me/api", "github.com:me/api", "git://github.com/me/api.git/", "HTTPS://GitHub.com/Me/Api"):
+            self.setUp()
+            self.repository(self.api, url)
+            self.write(1, answer("msg_1", sid(1), cwd=self.box() / "api"))
+            self.write(2, answer("msg_2", sid(2), cwd=self.api))
+            self.assertEqual(self.rows("project"), {str(self.api): 2}, url)
+
     def test_the_name_of_a_box_without_its_project(self):
         self.write(1, answer("msg_1", sid(1), cwd=self.box("github.com/containers/podman") / "podman/x"))
         for i, name in enumerate(("gitlab.com/group/sub/repo", "github.com/you/tool"), 2):
@@ -617,12 +701,14 @@ class Projects(Case):
         self.assertEqual(self.rows("project"), {"containers/podman": 1, "group/sub/repo": 1, "you/tool": 1})
         self.assertEqual(self.rows("project", "--project", "tool"), {"you/tool": 1})
 
-    def test_of_two_clones_the_one_used_first_has_the_box(self):
+    def test_of_two_clones_the_one_with_the_earliest_response_has_the_box(self):
         for n, name in ((1, "zeta"), (2, "alpha")):
             clone = self.repository(self.home / name, "git@github.com:me/api.git")
             self.write(n, answer(f"msg_{n}", sid(n), n, cwd=clone))
         self.write(3, answer("msg_3", sid(3), 5, cwd=self.box() / "api"))
         self.assertEqual(self.rows("project"), {str(self.home / "zeta"): 2, str(self.home / "alpha"): 1})
+        self.write(4, answer("msg_4", sid(4), 0, cwd=self.home / "alpha"))    # an older one comes later
+        self.assertEqual(self.rows("project"), {str(self.home / "zeta"): 1, str(self.home / "alpha"): 3})
 
     def test_a_box_that_links_to_the_transcripts_of_the_owner_brings_nothing(self):
         self.write(1, answer("msg_1", sid(1), cwd=self.api))
@@ -678,6 +764,30 @@ class Handoffs(Case):
         last.unlink()
         self.assertEqual(self.rows("chain")[f], 2)
 
+    def test_a_chain_can_have_any_shape(self):
+        a, d, e, f = (sid(n)[:8] for n in (1, 4, 5, 6))
+        self.brief(f"20260302-120000-{f}.claimed-{f}.md")    # to itself
+        self.assertEqual(self.rows("chain"), {a: 3, d: 2, f: 1})
+        self.brief(f"20260302-120100-{e}.claimed-{f}.md")
+        self.brief(f"20260302-120200-{d}.claimed-{f}.md")    # d has two next ones, and f two previous ones
+        self.assertEqual(self.rows("chain"), {a: 3, d: 3})
+        self.brief(f"20260302-120300-{f}.claimed-{a}.md")
+        self.brief(f"20260302-120400-{a}.claimed-{d}.md")    # and round
+        self.assertEqual(self.rows("chain"), {a: 6})
+        self.assertEqual([r["session"][7] for r in self.report("--by", "session", "--sort", "time")["rows"]], ["6", "5", "4", "3", "2", "1"])
+
+    def test_an_id_of_two_sessions_joins_nothing(self):
+        twin = sid(2)[:-1] + "9"
+        self.assertEqual(self.report("--by", "chain")["coverage"]["ambiguous_handoff_ids"], 0)
+        self.write(f"{twin}.jsonl", answer("twin", twin, 200))
+        data = self.report("--by", "chain")
+        self.assertEqual(sorted((r["chain"], r["sessions"], (r["title"] or "")[:5]) for r in data["rows"])[:4],
+                         [(sid(1)[:8], 1, "First"), (sid(2)[:8], 1, ""), (sid(2)[:8], 1, ""), (sid(3)[:8], 1, "Third")])
+        self.assertEqual(data["coverage"]["ambiguous_handoff_ids"], 1)
+        self.assertIn("Handoffs that join nothing, because their id is of two sessions: 1.", self.run_it("report", "--since", "all"))
+        self.run_it("report", "--chain", sid(2)[:8], code=2)
+        self.assertEqual(self.rows("session", "--chain", twin), {twin: 1})
+
     def test_a_brief_that_another_session_claims_changes_its_link(self):
         self.ingest()
         archive = self.state / "claude-handoffs/-p/archive"
@@ -708,11 +818,12 @@ class Prices(unittest.TestCase):
         claude-opus-5 5 6.25 10 0.5 25         claude-opus-4-5 5 6.25 10 0.5 25
         claude-opus-4-6 5 6.25 10 0.5 25       claude-opus-4-7 5 6.25 10 0.5 25
         claude-opus-4-8 5 6.25 10 0.5 25       claude-opus-4 15 18.75 30 1.5 75
-        claude-opus-4-0 15 18.75 30 1.5 75     claude-opus-4-1 15 18.75 30 1.5 75
+        claude-opus-4-1 15 18.75 30 1.5 75     claude-opus-4-0 15 18.75 30 1.5 75
         claude-sonnet-5-6 2 2.5 4 0.1 10       claude-sonnet-5-5 2 2.5 4 0.1 10
         claude-sonnet-5 2 2.5 4 0.2 10         claude-sonnet-4 3 3.75 6 0.3 15
         claude-sonnet-4-5 3 3.75 6 0.3 15      claude-sonnet-4-6 3 3.75 6 0.3 15
-        claude-haiku-4-5 1 1.25 2 0.1 5
+        claude-sonnet-4-0 3 3.75 6 0.3 15      claude-haiku-4-5 1 1.25 2 0.1 5
+        claude-haiku-5-5 0.1 0.125 0.2 0.01 0.5
     """
 
     def cost(self, model, *tokens, speed="standard", geo="global", searches=0):
@@ -720,13 +831,13 @@ class Prices(unittest.TestCase):
 
     def test_every_price(self):
         found = re.findall(r"(claude-[a-z0-9-]+) ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)", self.TABLE)
-        self.assertEqual(len(found), 23)
+        self.assertEqual({model for model, *_ in found}, set(cm.PRICES))
         for model, *prices in found:
             for i, price in enumerate(prices):
                 one = [0] * 5
-                one[i] = 1_000_000
-                for name in (model, model + "-20260101"):
-                    self.assertAlmostEqual(self.cost(name, *one), float(price), msg=(name, i))
+                one[i] = 100_000
+                for name in (model, model + "-20260101", model + "[1m]", model + "-20260101[1m]"):
+                    self.assertAlmostEqual(self.cost(name, *one), float(price) / 10, msg=(name, i))
 
     def test_haiku_costs_five_times_more_above_100000_tokens_in(self):
         self.assertAlmostEqual(self.cost("claude-haiku-5-5", 40_000, 10_000, 20_000, 30_000, 1_000_000),
@@ -745,8 +856,9 @@ class Prices(unittest.TestCase):
             self.assertAlmostEqual(self.cost(model, *million, speed="fast"), 2 * self.cost(model, *million))
 
     def test_a_model_that_is_not_there_has_no_price(self):
-        for model in ("claude-opus-5-60", "claude-opus-5-7", "claude-opus-6", "claude-opus-4-9", "claude-opus-50", "claude-sonnet-4-7",
-                      "claude-haiku-5", "gemini-4", "", "claude-opus-5-7-20270101"):
+        for model in ("claude-opus-5-60", "claude-opus-5-7", "claude-opus-6", "claude-opus-4-9", "claude-opus-50", "claude-sonnet-4-7", "claude-sonnet-4-1",
+                      "claude-haiku-5", "gemini-4", "", "claude-opus-5-7-20270101", "claude-opus-5-6-fast", "claude-opus-5-6-2026", "claude-opus-5-6-20260101-x",
+                      "claude-opus-5-6[1m]-20260101", "claude-opus-5-6[1m", "xclaude-opus-5-6", "Claude-opus-5-6"):
             self.assertIsNone(self.cost(model, 1, 1, 1, 1, 1), model)
 
 
@@ -785,13 +897,21 @@ class Weekly(Case):
         return cm.weekly_points(cm.Places(), "work")
 
     def test_the_points_between_readings(self):
-        r = self.RESET
-        self.assertEqual(self.points((10, 5, r), (20, 9, r), (30, 9, r), (40, 12, r)), [(20, 4), (40, 3)])
-        self.assertEqual(self.points((10, 90, r), (20, 3, r + 604800), (30, 5, r + 604800)), [(20, 3), (30, 2)])    # a reset
-        self.assertEqual(self.points((10, 50, r), (20, 20, r), (30, 22, r)), [(30, 2)])                             # set back
-        self.assertEqual(self.points((10, 5, r), (20, 9, r + 120), (30, 10, r - 0), (40, 11, r + 121)), [(20, 4), (30, 1), (40, 11)])    # jitter
-        self.assertEqual(self.points((10, 40, r), (20, 0, 0), (30, 41, r)), [(30, 1)])                              # no window open
-        self.assertEqual(self.points((30, 7, r), (10, 5, r)), [(30, 2)])                                            # not in order
+        r, week = self.RESET, 604_800
+        for readings, want in (
+                (((10, 5, r), (20, 9, r), (30, 9, r), (40, 12, r)), [0, 4, 0, 3]),        # the first one tells nothing
+                (((10, 3, 15), (20, 7, 15 + week)), [0, 7]),                                # the reset had passed
+                (((10, 90, r), (20, 3, r + week), (30, 5, r + week)), [0, 3, 2]),           # or the figure went down
+                (((10, 40, r), (20, 43, r + 3600), (30, 43, r)), [0, 3, 0]),                # neither: only the clock moved
+                (((10, 87, r), (20, 3, r), (30, 4, r)), [0, 3, 1]),                         # a reset out of schedule
+                (((10, 50, r), (20, 45, r), (30, 47, r)), [0, 0, 2]),                       # a correction
+                (((10, 50, r), (20, 44.5, r)), [0, 44.5]),
+                (((10, 50, r), (20, 47, r + 120), (30, 48, r)), [0, 0, 1]),                 # the same reset, with jitter
+                (((10, 50, r), (20, 47, r + 121)), [0, 47]),
+                (((10, 40, r), (30, 0, 0), (40, 41, r)), [0, 1]),                           # no window open
+                (((30, 7, r), (10, 5, r)), [0, 2]),                                         # not in order
+                ((), [])):
+            self.assertEqual([gained for _, gained in self.points(*readings)], want, readings)
 
     def test_odd_readings_are_skipped(self):
         path = self.home / ".local/share/claude-usage/work/usage.jsonl"
@@ -800,7 +920,7 @@ class Weekly(Case):
         good = {"ts": 10, "weekly_used_percent": 5, "weekly_resets_at": self.RESET}
         lines = [good, *({**good, key: x} for key in good for x in odd), "[]\n", "{\n", "null\n", "\0\n", "[" * 100_000 + "\n", {**good, "ts": 20, "weekly_used_percent": 6}]
         path.write_text(jsonl(*lines))
-        self.assertEqual(cm.weekly_points(cm.Places(), "work"), [(20, 1)])
+        self.assertEqual(cm.weekly_points(cm.Places(), "work"), [(10, 0), (20, 1)])
         self.assertEqual(cm.weekly_points(cm.Places(), "nobody"), [])
 
     def test_the_estimate_of_a_row(self):
@@ -810,34 +930,74 @@ class Weekly(Case):
         self.told({2: 0, 3: 20, 4: 50, 5: 70})    # 2 points per USD each day
         data = self.report("--by", "project", since="2026-03-03")
         self.assertEqual({r["project"]: r["weekly_percent"] for r in data["rows"]}, {str(self.api): {"work": 60.0, "personal": 10.0}, "/other": {"work": 10.0}})
-        self.assertEqual(data["coverage"]["weekly_percent"], {"estimated": True, "why_not": None, "days_without_rate": []})
-        self.assertEqual(data["coverage"]["outside_the_ledger"], [])
+        self.assertEqual(data["coverage"]["weekly_percent"],
+                         {"estimated": True, "why_not": None, "days_without_rate": [], "rate_of_all_accounts": ["personal"]})
         self.assertEqual(self.rows("project,account", value="weekly_percent", since="2026-03-03"),
                          {(str(self.api), "work"): {"work": 60.0}, (str(self.api), "personal"): {"personal": 10.0}, ("/other", "work"): {"work": 10.0}})
         out = self.run_it("report", "--since", "2026-03-03")
         self.assertRegex(out, r"~/projects/api .* -\n/other .* ~10%\n")
         self.assertRegex(out, r"total .* -\n")
+        self.assertIn("With under 3 days of its own around, the rate is that of all the accounts: personal.", out)
+
+    def test_the_median_goes_by_the_usd(self):
+        for found, want in (([], None), ([(4, 9)], 4), ([(1, 10), (3, 10)], 2), ([(3, 11), (1, 10)], 3), ([(10, 3), (10, 3), (2, 30)], 2),
+                            ([(1, 1), (2, 1), (3, 1), (4, 1)], 2.5), ([(5, 0.1), (5, 0.2), (7, 0.3)], 6)):
+            self.assertAlmostEqual(cm.middle(found) or 0, want or 0, msg=found)
+        self.usage({3: 5, 4: 5, 5: 40})
+        self.told({2: 0, 3: 50, 4: 100, 5: 180})    # 10, 10 and 2 points per USD
+        self.assertEqual(self.rows("account", value="weekly_percent", since="2026-03-01"), {"work": {"work": 100.0}})
 
     def test_the_median_follows_a_change_of_the_rate_at_its_date(self):
         self.usage({day: 10 for day in range(2, 22)})
         used, figures = 0, {1: 0}
         for day in range(2, 22):
             used += 10 if day <= 11 else 40    # 1 point per USD until the 11th, then 4
-            used += 300 if day == 5 else 0      # an odd day, that the median stands
+            used += 300 if day == 2 else 0      # an odd day, that the median stands
             figures[day] = used
         self.told(figures)
         got = self.rows("day", value="weekly_percent", since="2026-03-02")
         self.assertEqual({day[-2:]: p["work"] for day, p in got.items()},
                          {f"{day:02d}": 10.0 if day <= 11 else 40.0 for day in range(2, 22)})
 
-    def test_a_day_without_samples_has_no_estimate(self):
-        self.usage({2: 10, 12: 10, 20: 2})
-        self.told({1: 0, 2: 10, 12: 10, 20: 30})
-        data = self.report("--by", "day", since="2026-03-01")
-        self.assertEqual({r["day"][-2:]: r["weekly_percent"] for r in data["rows"]}, {"02": {"work": 10.0}, "12": None, "20": None})
-        self.assertEqual(data["coverage"]["weekly_percent"]["days_without_rate"], ["2026-03-12", "2026-03-20"])
-        data = self.report(since="2026-03-12")
+    def test_an_account_has_the_rate_of_its_own_days_when_they_are_three(self):
+        self.usage({3: 10, 4: 10, 5: 10})
+        self.usage({3: 50, 4: 50}, name="personal", uuid=PERSONAL, n=2)
+        self.told({2: 0, 3: 20, 4: 40, 5: 60})                        # 2 points per USD
+        self.told({2: 0, 3: 25, 4: 50}, name="personal")              # half a point
+        self.assertEqual(self.rows("account", value="weekly_percent", since="2026-03-01"), {"work": {"work": 60.0}, "personal": {"personal": 50.0}})
+        self.assertEqual(self.report(since="2026-03-01")["coverage"]["weekly_percent"]["rate_of_all_accounts"], ["personal"])
+        self.usage({3: 50, 4: 50, 5: 50}, name="personal", uuid=PERSONAL, n=2)
+        self.told({2: 0, 3: 25, 4: 50, 5: 75}, name="personal")
+        self.assertEqual(self.report(since="2026-03-01")["coverage"]["weekly_percent"]["rate_of_all_accounts"], [])
+        self.assertEqual(self.report("--account", "work", since="2026-03-01")["total"]["weekly_percent"], {"work": 60.0})
+
+    def test_a_day_with_usage_of_nobody_known_tells_no_rate(self):
+        for unknown, want in ((1, {"work": 20.0}), (2, None)):    # 1 of 11 is under a tenth, 2 of 12 is not
+            self.setUp()
+            self.usage({4: 10})
+            self.told({3: 0, 4: 20})
+            self.write(9, answer("msg_x", sid(9), (self.noon(4) - START.timestamp()) / 60, usage=usd(unknown)))
+            self.assertEqual(self.rows("account", value="weekly_percent", since="2026-03-01"), {"work": want, None: None})
+
+    def test_the_rate_comes_from_7_days_before_to_7_after(self):
+        self.usage({2: 2, 3: 2, 10: 10, 17: 2, 18: 2})
+        self.told({9: 0, 10: 10})
+        self.assertEqual({day[-2:]: p and p["work"] for day, p in self.rows("day", value="weekly_percent", since="2026-03-01").items()},
+                         {"02": None, "03": 2.0, "10": 10.0, "17": 2.0, "18": None})
+
+    def test_a_row_with_much_of_it_in_days_without_a_rate_has_no_percent(self):
+        for far, want in ((5, {"work": 100.0}), (6, None)):    # 5 of 105 is under a twentieth, 6 of 106 is not
+            self.setUp()
+            self.usage({3: 100, 25: far})
+            self.told({2: 0, 3: 100})
+            data = self.report("--by", "account", since="2026-03-01")
+            self.assertEqual((data["rows"][0]["weekly_percent"], data["total"]["weekly_percent"]), (want, want))
+            self.assertEqual(data["coverage"]["weekly_percent"],
+                             {"estimated": True, "why_not": None, "days_without_rate": ["2026-03-25"], "rate_of_all_accounts": ["work"]})
+            self.assertIn("1 day has no rate: a row with more than 5% of its USD there has no percent.", self.run_it("report", "--since", "2026-03-01"))
+        data = self.report(since="2026-03-20")
         self.assertIn("no day around has enough usage", data["coverage"]["weekly_percent"]["why_not"])
+        self.assertFalse(data["coverage"]["weekly_percent"]["estimated"])
 
     def test_none_under_24_hours_and_it_says_why(self):
         self.usage({3: 10, 4: 10})
@@ -857,34 +1017,42 @@ class Weekly(Case):
         self.assertIn("no history of claude-usage", data["coverage"]["weekly_percent"]["why_not"])
         self.assertIsNone(data["coverage"]["outside_the_ledger"])
 
+    def outside(self, *argv, since="2026-03-01"):
+        return [(x["account"], x["days"], x["points_measured"], x["points_explained"], x["outside"])
+                for x in self.report(*argv, since=since)["coverage"]["outside_the_ledger"]]
+
     def test_usage_outside_the_ledger_is_told_and_not_shared_out(self):
         self.usage({day: 6 for day in (2, 3, 4, 5, 6)})
         self.told({1: 0, 2: 6, 3: 12, 4: 18, 5: 24, 6: 47})    # 1 point per USD, and 17 more on the last day
-        data = self.report("--by", "day", since="2026-03-01")
-        self.assertEqual(data["coverage"]["outside_the_ledger"], [{"account": "work", "points_measured": 47, "points_explained": 30.0}])
-        self.assertEqual({r["weekly_percent"]["work"] for r in data["rows"]}, {6.0})
-        for more in (), ("--project", "api"), ("--model", "claude-sonnet"):    # it is of the account, whatever else is asked
-            self.assertIn("Outside the ledger: work: 47 points measured, ~30 explained by the ledger.", self.run_it("report", "--since", "2026-03-01", *more))
+        self.assertEqual(list(self.rows("day", value="weekly_percent", since="2026-03-02").values()), [{"work": 6.0}] * 5)
         self.usage({}, name="personal", uuid=PERSONAL, n=2)
-        self.assertEqual(self.report("--account", "personal", since="2026-03-01")["coverage"]["outside_the_ledger"], [])
+        for more in (), ("--project", "api"), ("--model", "claude-sonnet"):    # it is of the account, whatever else is asked
+            self.assertEqual(self.outside(*more), [("work", 5, 47, 30.0, True)])
+            self.assertIn("Outside the ledger: work: 47 points measured, ~30 explained by the ledger, in the 5 days with readings and a rate.",
+                          self.run_it("report", "--since", "2026-03-01", *more))
+        self.assertEqual(self.outside("--account", "personal"), [])
         self.told({1: 0, 2: 6, 3: 12, 4: 18, 5: 24, 6: 37})    # 7 more, but not a quarter more
-        self.assertEqual(self.report(since="2026-03-01")["coverage"]["outside_the_ledger"], [])
+        self.assertEqual(self.outside(), [("work", 5, 37, 30.0, False)])
+        self.assertIn("No sign of usage outside the ledger: work, in the 5 days with readings and a rate.", self.run_it("report", "--since", "2026-03-01"))
         self.told({1: 0, 2: 6, 3: 12, 4: 18, 5: 24, 6: 34})    # on the last day a quarter more, but only 4
-        self.assertEqual(self.report(since="2026-03-06")["coverage"]["outside_the_ledger"], [])
+        self.assertEqual(self.outside(since="2026-03-06"), [("work", 1, 10, 6.0, False)])
+
+    def test_outside_the_ledger_counts_only_days_with_readings_and_a_rate(self):
+        self.usage({3: 10, 4: 10, 5: 10, 25: 2})
+        self.told({2: 0, 3: 10, 5: 20, 25: 90})    # none on the 4th, and no rate for the 25th
+        self.assertEqual(self.outside(), [("work", 2, 20, 20.0, False)])
+        self.usage({3: 10, 4: 10, 5: 10})
+        self.told({2: 0, 3: 10, 4: 20, 5: 30, 6: 60})    # a day with nothing in the ledger
+        self.assertEqual(self.outside(), [("work", 4, 60, 30.0, True)])
 
     def test_a_filter_leaves_nothing_outside_the_ledger(self):
         self.usage({day: 10 for day in (2, 3, 4)})
         self.usage({day: 10 for day in (2, 3, 4)}, n=2, cwd="/other")
         self.told({1: 0, 2: 20, 3: 40, 4: 60})
-        for more in (), ("--project", "api"), ("--session", sid(2)):
+        for more, percent in (((), {"work": 30.0}), (("--project", "api"), {"work": 30.0}), (("--session", sid(2)), {"work": 30.0})):
             data = self.report(*more, since="2026-03-01")
-            self.assertEqual((data["rows"][0]["weekly_percent"], data["coverage"]["outside_the_ledger"]), ({"work": 30.0}, []), more)
-
-    def test_the_rate_comes_from_3_days_before_to_3_after(self):
-        self.usage({1: 2, 2: 2, 5: 10, 8: 2, 9: 2})
-        self.told({4: 0, 5: 10})
-        self.assertEqual({day[-2:]: p and p["work"] for day, p in self.rows("day", value="weekly_percent", since="2026-03-01").items()},
-                         {"01": None, "02": 2.0, "05": 10.0, "08": 2.0, "09": None})
+            self.assertEqual(data["rows"][0]["weekly_percent"], percent, more)
+            self.assertEqual(self.outside(*more), [("work", 3, 60, 60.0, False)], more)
 
 
 class Times(Case):
@@ -1184,20 +1352,34 @@ class OddText(Case):
     ODD = [None, True, False, 0, -5, 3.5, 10 ** 30, "", "7", "x\033[31m\x9b2J\n\u202e\ud800", [], {}, [1], {"a": 1}, float("nan"), float("inf"), "/\0"]
 
     def test_odd_types_in_every_field(self):
-        """Each odd value in each field, one at a time: no crash, and the lines around it count."""
+        """Each odd value in each field, one at a time: only the field is lost, unless the line is of no use without it."""
         def fields(x, path=()):
             for key, value in x.items():
                 yield (*path, key)
                 if isinstance(value, dict):
                     yield from fields(value, (*path, key))
 
-        lines, n = [], 0
-        for make in (lambda: answer("msg", sid(1), cwd=self.api, ref="r", agentId="a"), lambda: request(sid(1), "r", WORK), lambda: owner(sid(1), WORK)):
+        def full():
+            return answer("msg", sid(1), cwd=self.api, ref="r", agentId="a", attributionAgent="a", attributionSkill="s", attributionPlugin="p", forkedFrom={"x": 1},
+                          usage={"output_tokens_details": {"thinking_tokens": 3}})
+
+        def usable(path, odd):
+            if path in (("message", "id"), ("sessionId",)):
+                return isinstance(odd, str) and bool(cm.IDENT.fullmatch(odd))
+            return isinstance(odd, dict) if path == ("message", "usage") else path not in (("message",), ("type",), ("timestamp",))
+
+        lines, want, kept, n = [], {"good_0", "good_1", "bytes"}, {}, 0
+        for make in (full, lambda: request(sid(1), "r", WORK), lambda: owner(sid(1), WORK)):
             for path, odd in itertools.product(list(fields(make())), [*self.ODD, KeyError]):
                 x = at = make()
                 if x["type"] == "assistant":
                     n += 1
                     x["message"]["id"] = f"msg_{n}"
+                    if path == ("message", "id") and isinstance(odd, str) and usable(path, odd):
+                        want.add(odd)
+                    elif usable(path, odd):
+                        want.add(f"msg_{n}")
+                        kept[f"msg_{n}"] = path
                 for key in path[:-1]:
                     at = at[key]
                 at[path[-1]] = odd
@@ -1205,30 +1387,39 @@ class OddText(Case):
                     del at[path[-1]]
                 lines.append(x)
         whole = [answer(f"good_{i}", sid(1), i, cwd=self.api) for i in range(2)]
-        path = self.write(1, whole[0], *lines, "[]\n", "null\n", '"usage" "assistant"\n', "{" * 50, "\n", '{"type":"assistant","usage":' + "[" * 100_000 + "\n", whole[1])
+        path = self.write(1, whole[0], *lines, '["usage"]\n', "null\n", '"usage" "assistant"\n', "{" * 50, "\n", '{"type":"assistant","usage":' + "[" * 100_000 + "\n", whole[1])
         with open(path, "ab") as f:
             f.write(b'{"type":"assistant","usage":"\xff\xfe\n' + jsonl(answer("bytes", sid(1), cwd=self.api)).encode().replace(b"medium", b"\xff\xc3("))
         self.account("work", WORK)
         done = self.ingest()
-        self.assertGreater(done["bad_lines"], 100)
-        ids = {key for key, in self.query("SELECT id FROM responses")}
-        self.assertLessEqual({"good_0", "good_1", "bytes"}, ids)
-        self.assertEqual({type(v) for row in self.query("SELECT output, input, write_5m, write_1h, read, searches FROM responses") for v in row}, {int})
-        self.assertEqual(self.query("SELECT min(min(output, input, write_5m, write_1h, read, searches)) FROM responses"), [(0,)])
+        self.assertGreater(min(done["lines_lost"], done["fields_ignored"]), 50)
+        got = {row[0]: row[1:] for row in self.query("SELECT id, output, input, read, write_5m, write_1h, cache_creation, thinking FROM responses")}
+        self.assertEqual(set(got), want)
+        self.assertEqual({type(v) for row in got.values() for v in row}, {int})
+        columns = dict(zip(("output_tokens", "input_tokens", "cache_read_input_tokens"), range(3)))
+        for key, path in kept.items():
+            for name, i in columns.items():    # the rest of the numbers are there
+                if path != ("message", "usage") and path[-1] != name:
+                    self.assertEqual(got[key][i], (10, 2, 400)[i], (path, name))
         for by in cm.KEYS:
             out = self.run_it("report", "--since", "all", "--by", by, "--top", "0")
             self.assertEqual(re.findall(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]", out), [])
             self.report("--by", by)
+        facts = self.report()["coverage"]
+        self.assertEqual((facts["lines_lost"], facts["fields_ignored"]), (done["lines_lost"], done["fields_ignored"]))
         self.assertEqual(self.ingest()["updated"], 0)
 
-    def test_a_number_that_is_none_leaves_the_line_out(self):
-        """Counted as 0, it would be wrong for good."""
+    def test_a_field_of_a_wrong_type_spoils_only_itself(self):
         for i, odd in enumerate(("7", True, -1, 1.5, float("nan"), [])):
-            self.write(i, answer(f"msg_{i}", sid(i), usage={"output_tokens": odd}))
+            self.write(i, answer(f"msg_{i}", sid(i), cwd=self.api, usage={"output_tokens": odd}))
+        self.write(6, answer("msg_6", sid(6), cwd=self.api, usage={"output_tokens": None}))    # this one is only missing
+        self.write(7, answer("msg_7", sid(7), cwd=self.api, model=7, usage={"cache_creation": "x", "speed": 1}, effort=[], version=None))
+        self.write(8, answer("msg_8", sid(8), cwd=self.api, timestamp=5), answer("msg_9", None), answer(None, sid(8)), {"type": "assistant", "message": {"id": "x", "usage": 0}})
         done = self.ingest()
-        self.assertEqual((done["new"], done["bad_lines"]), (0, 6))
-        self.write(9, answer("msg_9", sid(9), usage={"output_tokens": None}))
-        self.assertEqual(self.rows("session", value="output"), {sid(9): 0})
+        self.assertEqual((done["new"], done["lines_lost"], done["fields_ignored"]), (8, 4, 10))
+        data = self.report("--by", "model")
+        self.assertEqual({r["model"]: (r["responses"], r["input"], r["output"], r["cache_write_5m"]) for r in data["rows"]}, {OPUS: (7, 14, 0, 70), None: (1, 2, 10, 30)})
+        self.assertIn("Not as expected in the transcripts: 4 lines lost, 10 fields ignored.", self.run_it("report", "--since", "all"))
 
     def test_odd_files_of_the_accounts(self):
         self.write(1, request(sid(1), "a", WORK), answer("msg_1", sid(1), ref="a"))

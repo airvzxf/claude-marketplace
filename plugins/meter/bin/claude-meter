@@ -44,6 +44,7 @@ folders goes in `systemctl --user edit claude-meter.service` too.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import fcntl
 import functools
@@ -164,7 +165,7 @@ def folders(folder: str) -> list[str]:
 # ---------------------------------------------------------------- transcripts
 
 class Odd(ValueError):
-    """A line that does not say what a line of its kind has to."""
+    """A line without something that it is of no use without."""
 
 
 IDENT = re.compile(r"[\w.:-]{1,200}", re.A)
@@ -175,17 +176,6 @@ LAST_MS = 4_102_444_800_000   # the year 2100
 
 def ident(value) -> str:
     if isinstance(value, str) and IDENT.fullmatch(value):
-        return value
-    raise Odd
-
-
-def count(x: dict, key: str) -> int:
-    """A number of tokens, 0 when it is missing. Any other thing is no number to
-    keep for good: the line is left out, and told, instead of counted wrong."""
-    value = x.get(key)
-    if value is None:
-        return 0
-    if type(value) is int and 0 <= value <= MAX_COUNT:
         return value
     raise Odd
 
@@ -207,69 +197,89 @@ def short(value: str) -> str:
     return plain(value)[:200]
 
 
-def label(value) -> str:
-    """A short text of a line, empty for anything else."""
-    return short(value) if isinstance(value, str) else ""
-
-
-def folder_in(value) -> str:
-    """An absolute path, as it is; empty for anything else."""
-    if not isinstance(value, str) or not value.startswith("/") or "\0" in value or len(value) > 4096:
-        return ""
-    return value.encode("utf-8", "replace").decode()    # JSON can bring half a character, which no file can
-
-
-def tokens(message: dict, usage: dict) -> tuple:
-    """The usage of a response. The output comes first: of the lines of one
-    response, the one that counts is the greatest of these."""
-    wrote, split = count(usage, "cache_creation_input_tokens"), inner(usage, "cache_creation")
-    hour = count(split, "ephemeral_1h_input_tokens")
-    five = max(count(split, "ephemeral_5m_input_tokens"), wrote - hour)    # what nobody explains is of 5 minutes
-    return (count(usage, "output_tokens"), count(usage, "input_tokens"), five, hour,
-            count(usage, "cache_read_input_tokens"), count(inner(usage, "server_tool_use"), "web_search_requests"),
-            label(message.get("model")), label(usage.get("speed")), label(usage.get("inference_geo")))
-
-
 class Found:
-    """What one transcript says."""
+    """What one transcript says. A field that is not of its type counts as missing, and is counted; the line is lost only
+    without an id, a session, a time or a usage."""
 
     def __init__(self) -> None:
-        self.responses: dict[str, list] = {}    # id -> [tokens, {session: (place, hash)}]
+        self.responses: dict[str, list] = {}    # id -> [tokens, {session: candidate}]
         self.sessions: dict[str, list] = {}     # id -> [owner, first moment, (moment, folder) of its first folder]
-        self.bad = 0
         self.hashes: dict[str, str] = {}        # of a request -> what tells its account
+        self.lost = self.ignored = 0            # lines and fields
+
+    # ---- the fields
+
+    def part(self, x: dict, key: str) -> dict:
+        value = x.get(key)
+        if isinstance(value, dict):
+            return value
+        self.ignored += value is not None
+        return {}
+
+    def count(self, x: dict, key: str) -> int:
+        """A number of tokens, or of anything else."""
+        value = x.get(key)
+        if type(value) is int and 0 <= value <= MAX_COUNT:
+            return value
+        self.ignored += value is not None
+        return 0
+
+    def label(self, x: dict, key: str) -> str:
+        """A short text."""
+        value = x.get(key)
+        if isinstance(value, str):
+            return short(value)
+        self.ignored += value is not None
+        return ""
+
+    def exact(self, x: dict, key: str, form: re.Pattern) -> str:
+        """A text of a known form."""
+        value = x.get(key)
+        if isinstance(value, str) and form.fullmatch(value):
+            return value
+        self.ignored += value is not None
+        return ""
+
+    def folder(self, x: dict, key: str) -> str:
+        """An absolute path, as it is."""
+        value = x.get(key)
+        if isinstance(value, str) and value.startswith("/") and "\0" not in value and len(value) <= 4096:
+            return value.encode("utf-8", "replace").decode()    # JSON can bring half a character, which no file can
+        self.ignored += value is not None
+        return ""
+
+    # ---- the lines
 
     def session(self, sid: str) -> list:
         return self.sessions.setdefault(sid, [None, None, None])
 
     def line(self, x) -> None:
-        kind = x.get("type") if isinstance(x, dict) else None
+        if not isinstance(x, dict):
+            raise Odd
+        kind = x.get("type")
         if kind == "api-request":
-            if isinstance(x.get("id"), str) and isinstance(x.get("account"), str) and HASH.fullmatch(x["account"]):
-                self.hashes[x["id"]] = x["account"]
+            ref, hashed = ident(x.get("id")), self.exact(x, "account", HASH)
+            if hashed:
+                self.hashes[ref] = hashed
         elif kind == "session-owner":
-            owner, sid = x.get("accountUuid"), ident(x.get("sessionId"))
-            if isinstance(owner, str) and UUID.fullmatch(owner):
-                known = self.session(sid)
-                known[0] = known[0] or owner.lower()
+            known = self.session(ident(x.get("sessionId")))
+            known[0] = known[0] or self.exact(x, "accountUuid", UUID).lower() or None
         elif kind == "assistant":
             self.response(x)
-        elif not isinstance(x, dict):
-            raise Odd
 
     def response(self, x: dict) -> None:
         message = x.get("message")
         if not isinstance(message, dict):
             raise Odd
-        usage = message.get("usage")
-        if message.get("model") == "<synthetic>" or message.get("id") is None or usage is None:
+        if message.get("model") == "<synthetic>":
             return
+        usage = message.get("usage")
         if not isinstance(usage, dict):
             raise Odd
-        key, sid, at, used = ident(message["id"]), ident(x.get("sessionId")), instant(x.get("timestamp")), tokens(message, usage)
-        cwd, ref = folder_in(x.get("cwd")), x.get("requestRef")
-        place = (at, cwd, label(x.get("agentId")), label(x.get("entrypoint")), label(x.get("version")), label(x.get("effort")))
-        mine = (place, self.hashes.get(ref, "") if isinstance(ref, str) else "")
+        key, sid, at = ident(message.get("id")), ident(x.get("sessionId")), instant(x.get("timestamp"))
+        used, cwd, ref = self.tokens(message, usage), self.folder(x, "cwd"), self.exact(x, "requestRef", IDENT)
+        words = [self.label(x, name) for name in WORDS]
+        mine = (at, cwd), int(x.get("forkedFrom") is not None), ref, (*words, self.hashes.get(ref, ""))
         before = self.responses.setdefault(key, [used, {}])
         before[0] = max(before[0], used)
         before[1][sid] = merged(before[1].get(sid), mine)
@@ -278,14 +288,31 @@ class Found:
         if cwd:
             known[2] = least(known[2], (at, cwd))
 
+    def tokens(self, message: dict, usage: dict) -> tuple:
+        """The columns of USED. The output comes first: of the lines of one response, the one that counts is the greatest
+        of these."""
+        split, tools = self.part(usage, "cache_creation"), self.part(usage, "server_tool_use")
+        wrote, hour = self.count(usage, "cache_creation_input_tokens"), self.count(split, "ephemeral_1h_input_tokens")
+        five = max(self.count(split, "ephemeral_5m_input_tokens"), wrote - hour)    # what nobody explains is of 5 minutes
+        return (self.count(usage, "output_tokens"), self.count(usage, "input_tokens"), five, hour,
+                self.count(usage, "cache_read_input_tokens"), self.count(tools, "web_search_requests"),
+                self.count(tools, "web_fetch_requests"), self.count(self.part(usage, "output_tokens_details"), "thinking_tokens"),
+                wrote, self.label(message, "model"), self.label(usage, "speed"), self.label(usage, "inference_geo"),
+                self.label(usage, "service_tier"))
+
+
+# The fields of a line that say who asked and how, in the order of the columns of PLACE.
+WORDS = ("agentId", "entrypoint", "version", "effort", "attributionAgent", "attributionSkill", "attributionPlugin")
+
 
 def least(a, b):
     return b if a is None else a if b is None else min(a, b)
 
 
 def merged(a: tuple | None, b: tuple) -> tuple:
-    """Two lines of one response in one session: the earliest place, and a hash if any has it."""
-    return b if a is None else (min(a[0], b[0]), max(a[1], b[1]))
+    """Two lines of one response in one session, whichever comes first: the earliest moment with its folder, not a copy if
+    one is not, and each text if any has it."""
+    return b if a is None else (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), tuple(map(max, a[3], b[3])))
 
 
 def lines(f):
@@ -303,20 +330,18 @@ def lines(f):
 
 
 def read_transcript(f) -> Found:
-    """The bytes are searched first: parsing every line takes several times longer."""
+    """The bytes are searched first: parsing every line takes several times longer. Only for words, and not for how they
+    are written around: a space after a colon would lose every account, and tell nobody."""
     found = Found()
     for raw in lines(f):
-        if raw is not None:
-            if b'"usage"' in raw and b'"assistant"' in raw or b'"session-owner"' in raw:
-                pass
-            elif b'"type":"api-request"' not in raw or b'"account"' not in raw:
-                continue
+        if raw is not None and not (b'"usage"' in raw or b"session-owner" in raw or b"api-request" in raw and b"account" in raw):
+            continue
         try:
             if raw is None:
                 raise Odd
             found.line(json.loads(raw.decode("utf-8", "replace")))
         except (ValueError, RecursionError):    # Odd is a ValueError
-            found.bad += 1
+            found.lost += 1
     return found
 
 
@@ -330,7 +355,8 @@ def box_in(path: str) -> str:
 
 
 def box_folders(top: str):
-    """The transcripts folder of each box, and the project of the box."""
+    """The transcripts folder of each box, the project of the box, and the name of the folder where the owner's Claude Code
+    has the transcripts of the box's clone: agent-box keeps those there, and lays a link to it in the box."""
     todo = [""]
     while todo:
         name = todo.pop()
@@ -338,7 +364,7 @@ def box_folders(top: str):
         for kind in kinds:
             root = f"{top}/{name}/{kind}/home/.claude/projects"
             if os.path.realpath(root) == root:    # the box could make it a link to the transcripts of others
-                yield root, name
+                yield root, name, re.sub(r"[^A-Za-z0-9]", "-", f"{top}/{name}/{kind}/{os.path.basename(name)}")
         inside = [] if kinds else folders(f"{top}/{name}")
         if "mirror.git" not in inside and name.count("/") < 8:    # that one is of a project: from there on it is the box's
             todo += [f"{name}/{x}".lstrip("/") for x in inside]
@@ -347,16 +373,17 @@ def box_folders(top: str):
 def transcripts(places: Places) -> list[tuple[str, str, tuple]]:
     """Every transcript: its path, its box if any, and its mark. A link is followed
     only when it is one of the owner's own project folders: a box can write inside
-    one of them, and lays links to the owner's in its home."""
-    out = []
-    for root, box in [(places.projects, ""), *box_folders(places.boxes)]:
-        todo = [root]
+    one of them, and has links to the owner's in its home."""
+    out, boxes = [], list(box_folders(places.boxes))
+    lent = {slug: box for _, box, slug in boxes}
+    for root, box in [(places.projects, ""), *((root, box) for root, box, _ in boxes)]:
+        todo = [(root, box)]
         while todo:
-            folder = todo.pop()
+            folder, box = todo.pop()
             for e in entries(folder):
                 try:
-                    if e.is_dir(follow_symlinks=folder == root and not box):
-                        todo.append(e.path)
+                    if e.is_dir(follow_symlinks=folder == places.projects):
+                        todo.append((e.path, lent.get(e.name, "") if folder == places.projects else box))
                     elif e.name.endswith(".jsonl") and e.is_file(follow_symlinks=False):
                         out.append((e.path, box, mark(e.stat(follow_symlinks=False))))
                 except OSError:
@@ -424,15 +451,18 @@ def locate(places: Places, cwd: str) -> tuple[str, bool]:
     return folder, os.path.isdir(folder)
 
 
+# ssh://git@host:22/owner/repo.git and https://host/owner/repo, or git@host:owner/repo.git. Nothing else is of a server.
+REMOTE = re.compile(r"(?:(?:https?|ssh|git|git\+ssh)://(?:[^@/]*@)?([^@/:]+)(?::\d+)?/|(?:[^@/:]+@)?([^@/:]+):(?!/))(.+)", re.I | re.A)
+
+
 def origin_of(folder: str) -> str | None:
     """The `origin` of a project as agent-box names it, <host>/<owner>/<repo>. What else its URL holds, a token
-    for example, is not kept."""
+    for example, is not kept. None for a path of this machine."""
     git = git_dir(folder) or (folder if os.path.isfile(f"{folder}/HEAD") else None)    # a bare one has no .git
-    url = git and git_setting(git, 'remote "origin"', "url") or ""
-    name = url.split("://", 1)[-1].split("@", 1)[-1].replace(":", "/", 1).removeprefix("/").removesuffix("/")
-    if "://" in url:
-        name = re.sub(r"^([^/]+)/\d+/", r"\1/", name)    # host:port
-    name = name.removesuffix(".git").lower()
+    m = REMOTE.fullmatch(git and git_setting(git, 'remote "origin"', "url") or "")
+    if not m:
+        return None
+    name = f"{m.group(1) or m.group(2)}/{m.group(3)}".removesuffix("/").removesuffix(".git").lower()
     return name if re.fullmatch(r"[a-z0-9._-]+(/[a-z0-9._-]+)+", name) else None
 
 
@@ -443,35 +473,41 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 -- Every text that repeats (paths, models, hashes...) is here once; the other tables have its number.
 CREATE TABLE texts (n INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE);
 CREATE TABLE files (n INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, box TEXT NOT NULL,
-    size INTEGER NOT NULL, mtime INTEGER NOT NULL, inode INTEGER NOT NULL);
+    size INTEGER NOT NULL, mtime INTEGER NOT NULL, inode INTEGER NOT NULL, lost INTEGER NOT NULL, ignored INTEGER NOT NULL);
 -- name: the uuid is shown instead when it is NULL.
 CREATE TABLE accounts (n INTEGER PRIMARY KEY, uuid TEXT NOT NULL UNIQUE, name TEXT);
 -- name: a path, or <owner>/<repo> for a box whose project is not known.
 CREATE TABLE projects (n INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 -- Each origin that a project had: a box keeps the name of the one of its day.
 CREATE TABLE origins (project INTEGER NOT NULL, origin TEXT NOT NULL, PRIMARY KEY (project, origin)) WITHOUT ROWID;
--- settled: its accounts are worked out. placed: its project is, for good.
+-- box: <host>/<owner>/<repo>, or empty. settled: its accounts are worked out. placed: its project is, for good.
 CREATE TABLE sessions (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, owner TEXT, first INTEGER, cwd INTEGER,
     box TEXT NOT NULL DEFAULT '', project INTEGER, settled INTEGER NOT NULL DEFAULT 0, placed INTEGER NOT NULL DEFAULT 0);
 -- What each file says of each session: all that `sessions` has comes from here.
 CREATE TABLE seen (session INTEGER NOT NULL, file INTEGER NOT NULL, owner TEXT, first INTEGER, cwd_at INTEGER, cwd INTEGER,
     PRIMARY KEY (session, file)) WITHOUT ROWID;
--- Times are milliseconds. known: 2 the account is measured, 1 inferred, 0 unknown.
+-- Times are milliseconds. forked: Claude Code marks the line as a copy. cache_creation: the writes of any duration, as they
+-- came. known: 2 the account is measured, 1 inferred, 0 unknown.
 CREATE TABLE responses (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, session INTEGER NOT NULL, at INTEGER NOT NULL,
-    cwd INTEGER, agent INTEGER, entrypoint INTEGER, version INTEGER, effort INTEGER, hash INTEGER,
+    cwd INTEGER, forked INTEGER NOT NULL, request_ref TEXT, agent INTEGER, entrypoint INTEGER, version INTEGER, effort INTEGER,
+    attribution_agent INTEGER, attribution_skill INTEGER, attribution_plugin INTEGER, hash INTEGER,
     output INTEGER NOT NULL, input INTEGER NOT NULL, write_5m INTEGER NOT NULL, write_1h INTEGER NOT NULL,
-    read INTEGER NOT NULL, searches INTEGER NOT NULL, model INTEGER, speed INTEGER, geo INTEGER,
+    read INTEGER NOT NULL, searches INTEGER NOT NULL, fetches INTEGER NOT NULL, thinking INTEGER NOT NULL,
+    cache_creation INTEGER NOT NULL, model INTEGER, speed INTEGER, geo INTEGER, service_tier INTEGER,
     account INTEGER, known INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX responses_at ON responses (at);
 CREATE INDEX responses_session ON responses (session, at);
--- A response that two or more sessions have, once per session: which one it counts for can change.
+-- A response that two or more sessions have, once per session: the one it counts for is chosen again on every run. The
+-- owner of each session is in `sessions`.
 CREATE TABLE copies (response INTEGER NOT NULL, session INTEGER NOT NULL, at INTEGER NOT NULL,
-    cwd INTEGER, agent INTEGER, entrypoint INTEGER, version INTEGER, effort INTEGER, hash INTEGER,
+    cwd INTEGER, forked INTEGER NOT NULL, request_ref TEXT, agent INTEGER, entrypoint INTEGER, version INTEGER, effort INTEGER,
+    attribution_agent INTEGER, attribution_skill INTEGER, attribution_plugin INTEGER, hash INTEGER,
     PRIMARY KEY (response, session)) WITHOUT ROWID;
 CREATE TABLE handoffs (brief TEXT PRIMARY KEY, author TEXT NOT NULL, next TEXT NOT NULL) WITHOUT ROWID
 """
-PLACE = "at, cwd, agent, entrypoint, version, effort, hash"
-USED = "output, input, write_5m, write_1h, read, searches, model, speed, geo"
+PLACE = ("at, cwd, forked, request_ref, agent, entrypoint, version, effort, attribution_agent, attribution_skill, "
+         "attribution_plugin, hash")
+USED = "output, input, write_5m, write_1h, read, searches, fetches, thinking, cache_creation, model, speed, geo, service_tier"
 CLAIMED = re.compile(r"(\d{8}-\d{6}-([0-9a-f]{8}))\.claimed-([0-9a-f]{8})\.md")
 BRIEF = re.compile(r"(\d{8}-\d{6})-([0-9a-f]{8})(?:\..*)?\.md")
 
@@ -565,9 +601,10 @@ class Ledger:
         Nothing here depends on what came before: each value is the least or the greatest of all that were seen."""
         db, new, updated, touched = self.db, 0, 0, set()
         with self.transaction():
-            db.execute("INSERT INTO files (path, box, size, mtime, inode) VALUES (?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE "
-                       "SET box = excluded.box, size = excluded.size, mtime = excluded.mtime, inode = excluded.inode",
-                       (path, box, *the_mark))
+            db.execute("INSERT INTO files (path, box, size, mtime, inode, lost, ignored) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                       "ON CONFLICT (path) DO UPDATE SET box = excluded.box, size = excluded.size, mtime = excluded.mtime, "
+                       "inode = excluded.inode, lost = excluded.lost, ignored = excluded.ignored",
+                       (path, box, *the_mark, found.lost, found.ignored))
             file = db.execute("SELECT n FROM files WHERE path = ?", (path,)).fetchone()[0]
             for sid, (owner, first, start) in found.sessions.items():
                 n = self.session(sid)
@@ -583,14 +620,14 @@ class Ledger:
             for i in range(0, len(ids), 500):
                 part = ids[i:i + 500]
                 old = {row[1]: row for row in db.execute(
-                    f"SELECT n, id, session, {PLACE}, {USED} FROM responses WHERE id IN ({','.join('?' * len(part))})", part)}
+                    f"SELECT n, id, session, {PLACE}, {USED} FROM responses WHERE id IN ({marks(len(part))})", part)}
                 for key in part:
                     used, places = found.responses[key]
                     row, n, sid = old.get(key), None, min(places)
                     if row:
                         n, sid = row[0], self.sids[row[2]]
-                        was_used = (*row[10:16], *(self.texts[x] for x in row[16:19]))
-                        was = self.copies(n) if n in self.copied else {sid: self.place(row[3:10])}
+                        was_used = (*row[15:24], *(self.texts[x] for x in row[24:]))
+                        was = self.copies(n) if n in self.copied else {sid: self.candidate(row[3:15])}
                         used = max(used, was_used)
                         places = {**was, **{s: merged(was.get(s), p) for s, p in places.items()}}
                         if used == was_used and places == was:
@@ -603,29 +640,29 @@ class Ledger:
             db.executemany("UPDATE sessions SET settled = 0 WHERE id = ?", [(sid,) for sid in touched])
         return new, updated
 
-    def place(self, row: tuple) -> tuple:
+    def candidate(self, row: tuple) -> tuple:
         """The columns of PLACE as merged() takes them."""
-        return (row[0], *(self.texts[x] for x in row[1:6])), self.texts[row[6]]
+        at, cwd, forked, ref, *words = row
+        return (at, self.texts[cwd]), forked, ref or "", tuple(self.texts[x] for x in words)
 
     def copies(self, n: int) -> dict[str, tuple]:
-        return {self.sids[row[0]]: self.place(row[1:]) for row in
+        return {self.sids[session]: self.candidate(row) for session, *row in
                 self.db.execute(f"SELECT session, {PLACE} FROM copies WHERE response = ?", (n,))}
 
     def write(self, n: int | None, key: str, sid: str, used: tuple, places: dict[str, tuple]) -> None:
         def row(of):
-            (at, *where), hashed = places[of]
-            return self.session(of), at, *map(self.text, where), self.text(hashed)
+            (at, cwd), forked, ref, words = places[of]
+            return self.session(of), at, self.text(cwd), forked, ref or None, *map(self.text, words)
 
         session, _, *where = row(sid)
-        values = (key, session, min(p[0][0] for p in places.values()), *where, *used[:6], *map(self.text, used[6:]))
+        values = (key, session, min(p[0][0] for p in places.values()), *where, *used[:9], *map(self.text, used[9:]))
         if n is None:
-            n = self.db.execute(f"INSERT INTO responses (id, session, {PLACE}, {USED}) VALUES ({','.join('?' * 18)})", values).lastrowid
+            n = self.db.execute(f"INSERT INTO responses (id, session, {PLACE}, {USED}) VALUES ({marks(len(values))})", values).lastrowid
         else:
-            self.db.execute(f"UPDATE responses SET (id, session, {PLACE}, {USED}) = ({','.join('?' * 18)}) WHERE n = ?", (*values, n))
+            self.db.execute(f"UPDATE responses SET (id, session, {PLACE}, {USED}) = ({marks(len(values))}) WHERE n = ?", (*values, n))
         if len(places) > 1:
             self.copied.add(n)
-            self.db.executemany(f"REPLACE INTO copies (response, session, {PLACE}) VALUES ({','.join('?' * 9)})",
-                                [(n, *row(of)) for of in places])
+            self.db.executemany(f"REPLACE INTO copies (response, session, {PLACE}) VALUES ({marks(14)})", [(n, *row(of)) for of in places])
 
     # ---- what depends on more than one file
 
@@ -673,7 +710,8 @@ class Ledger:
 
     def gather_sessions(self) -> None:
         """What the files say of each session that changed. The owner comes from the first path: the session's own file
-        sorts before those of its subagents."""
+        sorts before those of its subagents. The box too, from where the files are; its first folder tells the box only of
+        transcripts that the owner has, when the box itself is gone."""
         for n, was_cwd, was_box in self.db.execute("SELECT n, cwd, box FROM sessions WHERE settled = 0").fetchall():
             rows = self.db.execute("SELECT s.owner, s.first, s.cwd_at, s.cwd, f.box FROM seen s JOIN files f ON f.n = s.file "
                                    "WHERE s.session = ? ORDER BY f.path", (n,)).fetchall()
@@ -685,26 +723,24 @@ class Ledger:
                              cwd, box, (cwd, box) == (was_cwd, was_box), n))
 
     def choose_sessions(self) -> None:
-        """Give a response that several sessions have to the one where it happened: the one that explains its hash or,
-        when that does not decide it, the one with the oldest file. A fork has the first lines of its origin, so of two
-        that start at the same moment it is the one whose file was written last."""
+        """Give a response that several sessions have to the one where it happened: the one that explains the hash of its
+        request, or one whose line is not marked as a copy, or the one with the earliest response, or the smallest id.
+        Never by the age of the files: a session that goes on changes it."""
         db = self.db
         if not self.copied:
             return
-        ages = {n: (first, mtime) for n, first, mtime in db.execute(
-            "SELECT s.n, s.first, min(f.mtime) FROM sessions s JOIN seen x ON x.session = s.n JOIN files f ON f.n = x.file "
-            "WHERE s.n IN (SELECT session FROM copies) GROUP BY s.n")}
+        firsts = dict(db.execute("SELECT n, first FROM sessions WHERE n IN (SELECT session FROM copies)"))
         best: dict[int, tuple] = {}
         for n, session, _, *where in db.execute(f"SELECT response, session, {PLACE} FROM copies"):
             sid = self.sids[session]
-            rank = (self.resolve(sid, self.texts[where[-1]]) is None, *ages[session], sid)
+            rank = self.resolve(sid, self.texts[where[-1]]) is None, where[1], firsts[session], sid
             if n not in best or rank < best[n][0]:
                 best[n] = rank, session, where
+        columns = PLACE.partition(", ")[2]    # not the moment: a response has the earliest of all its copies
         for n, was in db.execute("SELECT n, session FROM responses WHERE n IN (SELECT response FROM copies)").fetchall():
             _, session, where = best[n]
             if session != was:
-                db.execute("UPDATE responses SET (session, cwd, agent, entrypoint, version, effort, hash) = (?, ?, ?, ?, ?, ?, ?) "
-                           "WHERE n = ?", (session, *where, n))
+                db.execute(f"UPDATE responses SET (session, {columns}) = ({marks(12)}) WHERE n = ?", (session, *where, n))
                 db.execute("UPDATE sessions SET settled = 0 WHERE n IN (?, ?)", (session, was))
 
     def resolve_accounts(self) -> None:
@@ -766,11 +802,13 @@ class Ledger:
                                                   "WHERE s.placed = 1") if name.startswith("/") and not self.places.holds_home(name)}
 
     def origins(self) -> dict[str, str]:
-        """origin -> the project that has it or, if none does now, that had it. Of several clones, the one used first."""
+        """origin -> the project that has it or, if none does now, that had it. Of several clones, the one with the earliest
+        response."""
         has: dict[str, str] = {}
         had: dict[str, str] = {}
-        for n, name in self.db.execute("SELECT p.n, p.name FROM projects p JOIN sessions s ON s.project = p.n WHERE s.placed = 1 "
-                                       "GROUP BY p.n ORDER BY min(s.first), p.name").fetchall():
+        for n, name in self.db.execute(
+                "SELECT p.n, p.name FROM projects p JOIN (SELECT project, (SELECT min(at) FROM responses WHERE session = s.n) AS at "
+                "FROM sessions s WHERE placed = 1) x ON x.project = p.n GROUP BY p.n ORDER BY min(x.at) IS NULL, min(x.at), p.name").fetchall():
             origin = None if within(name, self.places.boxes) else origin_of(name)
             if origin:
                 has.setdefault(origin, name)
@@ -795,6 +833,10 @@ class Ledger:
     def project_names(self) -> dict[int, str]:
         """session -> its project, for those that have one"""
         return dict(self.db.execute("SELECT s.n, p.name FROM sessions s JOIN projects p ON p.n = s.project"))
+
+
+def marks(n: int) -> str:
+    return ",".join("?" * n)
 
 
 def storable(path: str) -> str:
@@ -844,7 +886,7 @@ def ingest(places: Places, wait: float | None = None) -> dict | None:
     with turn:
         ledger = Ledger(places, create=True)
         try:
-            done = dict.fromkeys(("read", "unchanged", "unreadable", "new", "updated", "bad_lines"), 0)
+            done = dict.fromkeys(("read", "unchanged", "unreadable", "new", "updated", "lines_lost", "fields_ignored"), 0)
             known = {path: tuple(m) for path, *m in ledger.db.execute("SELECT path, size, mtime, inode FROM files")}
             for path, box, the_mark in transcripts(places):
                 name = storable(path)
@@ -864,7 +906,8 @@ def ingest(places: Places, wait: float | None = None) -> dict | None:
                 done["read"] += 1
                 done["new"] += new
                 done["updated"] += updated
-                done["bad_lines"] += found.bad
+                done["lines_lost"] += found.lost
+                done["fields_ignored"] += found.ignored
             ledger.settle(time.time())
         finally:
             ledger.close()
@@ -881,11 +924,11 @@ PRICES = {
     **dict.fromkeys(("claude-fable-5", "claude-mythos-5"), (10, 12.5, 20, 1, 50)),
     **dict.fromkeys(("claude-opus-5-6", "claude-opus-5-5"), (4, 5, 8, 0.2, 20)),
     "claude-opus-5": (5, 6.25, 10, 0.5, 25),
-    **dict.fromkeys((f"claude-opus-4-{n}" for n in (5, 6, 7, 8)), (5, 6.25, 10, 0.5, 25)),
-    **dict.fromkeys(("claude-opus-4", "claude-opus-4-0", "claude-opus-4-1"), (15, 18.75, 30, 1.5, 75)),
+    **dict.fromkeys(("claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"), (5, 6.25, 10, 0.5, 25)),
+    **dict.fromkeys(("claude-opus-4-1", "claude-opus-4-0", "claude-opus-4"), (15, 18.75, 30, 1.5, 75)),
     **dict.fromkeys(("claude-sonnet-5-6", "claude-sonnet-5-5"), (2, 2.5, 4, 0.1, 10)),
     "claude-sonnet-5": (2, 2.5, 4, 0.2, 10),
-    **dict.fromkeys(("claude-sonnet-4", *(f"claude-sonnet-4-{n}" for n in range(7))), (3, 3.75, 6, 0.3, 15)),
+    **dict.fromkeys(("claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4-0", "claude-sonnet-4"), (3, 3.75, 6, 0.3, 15)),
     "claude-haiku-5-5": (0.1, 0.125, 0.2, 0.01, 0.5),
     "claude-haiku-4-5": (1, 1.25, 2, 0.1, 5),
 }
@@ -894,14 +937,15 @@ LONG = {"claude-haiku-5-5": (100_000, 5)}    # above so many tokens in, a reques
 SEARCH = 0.01
 
 
+NAMED = re.compile(r"(.+?)(?:-\d{8})?(?:\[[^\[\]]*\])?", re.A)    # claude-opus-4-5-20251101, claude-opus-5-6[1m]
+
+
 @functools.lru_cache(maxsize=4096)
 def price_of(model: str) -> str | None:
-    """The entry of PRICES for a model, the longest that its id starts with. What follows it can be a date or a word,
-    never another number of version: claude-opus-5-60 is neither claude-opus-5-6 nor claude-opus-5."""
-    for name in sorted(PRICES, key=len, reverse=True):
-        if model.startswith(name) and re.match(r"$|-(?!\d{1,3}(?:-|$))", model[len(name):]):
-            return name
-    return None
+    """The entry of PRICES for a model: its id without a final date or a note in brackets, and nothing like it. A price that
+    is missing is seen in the report; that of another model is not."""
+    m = NAMED.fullmatch(model)
+    return m.group(1) if m and m.group(1) in PRICES else None
 
 
 def cost(model: str, speed: str, geo: str, into: int, five: int, hour: int, read: int, output: int, searches: int) -> float | None:
@@ -972,7 +1016,7 @@ def stamp(ms: float | None) -> dict | None:
 # ---------------------------------------------------------------- the weekly limit
 
 def weekly_points(places: Places, name: str) -> list[tuple[float, float]]:
-    """How many points of its weekly limit an account used, and when each reading of claude-usage saw them."""
+    """When each reading of claude-usage was, and the points of its weekly limit that the account used since the one before."""
     readings = []
     for raw in (small(f"{places.usage}/{name}/usage.jsonl", 256 << 20) or "").splitlines():
         try:
@@ -984,16 +1028,19 @@ def weekly_points(places: Places, name: str) -> list[tuple[float, float]]:
         if row and all(type(v) in (int, float) and 0 <= v < 1e11 for v in row) and row[2]:
             readings.append(row)
     readings.sort(key=lambda row: row[0])
-    out = []
+    out = [(ts, 0) for ts, _, _ in readings[:1]]    # nobody knows when its points were used
     for (_, before, reset), (ts, used, new_reset) in zip(readings, readings[1:]):
-        gained = used - before if abs(new_reset - reset) <= 120 else used    # another reset time: a week that starts at 0
-        if gained > 0:    # less than before in the same week: the usage was set back
-            out.append((ts, gained))
+        if abs(new_reset - reset) <= 120:
+            restarted = before - used > 5    # a reset out of schedule; less than that is a correction
+        else:
+            restarted = reset <= ts or used < before    # or else it is the same week, and only its clock moved
+        out.append((ts, used if restarted else max(0, used - before)))
     return out
 
 
 class Weekly:
     """The estimate of the points of the weekly limit that some usage took."""
+    AROUND, OWN = 7, 3    # days before and after; days of its own that an account needs
 
     def __init__(self, places: Places, names: dict[int, str]):
         self.gains = {n: weekly_points(places, name) for n, name in names.items()}
@@ -1002,35 +1049,74 @@ class Weekly:
             for ts, gained in gains:
                 key = n, date.fromtimestamp(ts)
                 self.points[key] = self.points.get(key, 0) + gained
-        self.spent: dict[tuple[int, date], float] = {}    # the USD of each account and day, of the whole ledger
-        self.rates: dict[date, float | None] = {}
+        self.spent: dict[tuple[int | None, date], float] = {}    # USD of each account and day, of the whole ledger
+        self.whole: dict[date, float] = {}
+        self.rates: dict[tuple[int, date], float | None] = {}
+        self.borrowed: set[int] = set()    # the accounts with a rate that is of all
 
-    def rate(self, day: date) -> float | None:
-        """Points per USD: the median of the days around, which follows a change of the limits at its date and stands a
-        few odd days."""
-        if day not in self.rates:
-            near = [(n, day + timedelta(d)) for n in self.gains for d in range(-3, 4)]
-            found = sorted(self.points[k] / self.spent[k] for k in near if self.spent.get(k, 0) >= 3 and self.points.get(k, 0) >= 1)
-            half = len(found) // 2
-            self.rates[day] = (found[half] + found[~half]) / 2 if found else None
-        return self.rates[day]
+    def add(self, account: int | None, day: date, usd: float) -> None:
+        self.spent[account, day] = self.spent.get((account, day), 0) + usd
+        self.whole[day] = self.whole.get(day, 0) + usd
 
-    def estimate(self, spent: dict[tuple[int, date], float]) -> dict[int, float]:
-        """account -> points, without the days that have no rate"""
-        out: dict[int, float] = {}
-        for (account, day), usd in spent.items():
-            rate = self.rate(day)
-            if rate is not None and usd:
-                out[account] = out.get(account, 0) + usd * rate
+    def samples(self, accounts, day: date) -> list[tuple[float, float]]:
+        """(points per USD, USD) of the days around that can tell it"""
+        out = []
+        for near in (day + timedelta(d) for d in range(-self.AROUND, self.AROUND + 1)):
+            if self.spent.get((None, near), 0) > 0.1 * self.whole.get(near, 0):
+                continue    # part of what nobody knows whose it is could be behind those points
+            for n in accounts:
+                usd, points = self.spent.get((n, near), 0), self.points.get((n, near), 0)
+                if usd >= 3 and points >= 1:
+                    out.append((points / usd, usd))
         return out
 
-    def outside(self, spent: dict[tuple[int, date], float], account: int, since: float, until: float) -> tuple[float, float] | None:
-        """The points an account really used in a range and those that its usage explains, when they are clearly more."""
-        blind = {day for (n, day), usd in spent.items() if n == account and usd and self.rate(day) is None}
-        real = sum(gained for ts, gained in self.gains[account]
-                   if since <= ts < until and date.fromtimestamp(ts) not in blind)
-        explained = self.estimate({k: usd for k, usd in spent.items() if k[0] == account}).get(account, 0)
-        return (real, explained) if real > explained * 1.25 and real > explained + 5 else None
+    def rate(self, account: int, day: date) -> float | None:
+        """Points per USD: the median of the days around, by their USD. It follows a change of the limits, and stands the
+        days with usage from outside the ledger."""
+        key = account, day
+        if key not in self.rates:
+            found = self.samples([account], day)
+            if len(found) < self.OWN:
+                found = self.samples(self.gains, day)
+                if found:
+                    self.borrowed.add(account)
+            self.rates[key] = middle(found)
+        return self.rates[key]
+
+    def estimate(self, spent: dict[tuple[int, date], float], usd: float) -> dict[int, float | None] | None:
+        """account -> points, None for the one with no rate at all. None when what the days without a rate hold, which is not
+        in the estimate, is more than a twentieth of the USD of the row."""
+        out: dict[int, float | None] = {}
+        blind = 0.0
+        for (account, day), part in spent.items():
+            rate = self.rate(account, day)
+            out.setdefault(account, None)
+            if rate is None:
+                blind += part
+            else:
+                out[account] = (out[account] or 0) + part * rate
+        return None if blind > 0.05 * usd or not any(v is not None for v in out.values()) else out
+
+    def outside(self, spent: dict[tuple[int, date], float], account: int, since: float, until: float) -> tuple[int, float, float]:
+        """Of the days of a range with a reading and a rate: how many they are, the points that the account really used in
+        them, and those that its usage explains."""
+        read = [(date.fromtimestamp(ts), gained) for ts, gained in self.gains[account] if since <= ts < until]
+        days = {day: self.rate(account, day) for day, _ in read}
+        days = {day: rate for day, rate in days.items() if rate is not None}
+        return (len(days), sum(gained for day, gained in read if day in days),
+                sum(spent.get((account, day), 0) * rate for day, rate in days.items()))
+
+
+def middle(found: list[tuple[float, float]]) -> float | None:
+    """The median of some values, each with its weight."""
+    found, half, seen = sorted(found), sum(weight for _, weight in found) / 2, 0.0
+    for i, (value, weight) in enumerate(found):
+        seen += weight
+        if abs(seen - half) <= 1e-9 * half and i + 1 < len(found):    # right between two
+            return (value + found[i + 1][0]) / 2
+        if seen > half:
+            return value
+    return None
 
 
 # ---------------------------------------------------------------- handoff chains
@@ -1046,8 +1132,18 @@ class Chain:
         self.start, self.end = spans[0][0], max(last for *_, last in spans)
 
 
-def chains_of(ledger: Ledger, spans: dict[int, tuple[int, int]]) -> dict[int, Chain]:
-    """session -> its chain. A link counts also when the ledger lacks one of its sessions: it may join two that it has."""
+def handoff_links(ledger: Ledger) -> tuple[list[tuple[str, str]], set[str]]:
+    """The links between sessions, by the first 8 characters of their ids, and those of these that are of two sessions: nobody
+    knows which one a link means, so they join nothing."""
+    links = ledger.db.execute("SELECT author, next FROM handoffs ORDER BY brief").fetchall()
+    ids = collections.Counter(sid[:8] for sid in ledger.sids.values())
+    twice = {x for link in links for x in link if ids[x] > 1}
+    return [link for link in links if not twice & set(link)], twice
+
+
+def chains_of(ledger: Ledger, spans: dict[int, tuple[int, int]], links: list[tuple[str, str]]) -> dict[int, Chain]:
+    """session -> its chain: all that the links join, whatever its shape. A link counts also when the ledger has no response
+    of one of its sessions: it may join two that it has."""
     up: dict[str, str] = {}
 
     def top(x):
@@ -1055,7 +1151,7 @@ def chains_of(ledger: Ledger, spans: dict[int, tuple[int, int]]) -> dict[int, Ch
             x = up[x]
         return x
 
-    for author, following in ledger.db.execute("SELECT author, next FROM handoffs ORDER BY brief"):
+    for author, following in links:
         up[top(author)] = top(following)
     groups: dict[str, list] = {}
     for n, (first, last) in spans.items():
@@ -1116,13 +1212,13 @@ class Sum:
 
     def facts(self, total: float, names: dict[int, str], weekly: Weekly | None) -> dict:
         usd = None if self.responses and self.unpriced == self.responses else self.usd    # no price is not a price of 0
-        points = weekly.estimate(self.spent) if weekly else {}
+        points = weekly.estimate(self.spent, self.usd) if weekly else None
         return {"responses": self.responses, "input": self.input, "cache_write_5m": self.write_5m, "cache_write_1h": self.write_1h,
                 "cache_read": self.read, "output": self.output, "web_searches": self.searches,
                 "usd": None if usd is None else round(usd, 6), "share": None if usd is None or not total else round(100 * usd / total, 2),
                 "responses_without_price": self.unpriced,
                 "accounts": sorted((names.get(a) for a in self.accounts), key=lambda a: (a is None, a)),
-                "weekly_percent": {names[a]: round(p, 2) for a, p in sorted(points.items())} or None}
+                "weekly_percent": points and {names[a]: None if p is None else round(p, 2) for a, p in sorted(points.items())}}
 
 
 def one(found: list, what: str, value: str, shown=str):
@@ -1171,11 +1267,12 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     elif since >= until:
         raise Problem(f"the range ends before it starts: from {plain(a.since)} until {plain(a.until or 'now')}", 2)
 
+    links, twice = handoff_links(ledger)
     spans: dict[int, tuple[int, int]] = {}
     chains: dict[int, Chain] = {}
     if a.session is not None or a.chain is not None or {"session", "chain"} & set(a.by):
         spans = {n: (first, last) for n, first, last in db.execute("SELECT session, min(at), max(at) FROM responses GROUP BY session")}
-        chains = chains_of(ledger, spans)
+        chains = chains_of(ledger, spans, links)
     filters = dict.fromkeys(("account", "project", "folder", "session", "chain", "model"))
     sessions = cwds = models = None    # the ones that a filter lets in, None for all
     if a.session is not None:
@@ -1211,10 +1308,11 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     low, high = round(since * 1000), round(until * 1000)
     wide = (low, high)
     if weekly:    # the rate of a day comes from the ones around it
-        wide = tuple(round(day_start(date.fromtimestamp(t) + timedelta(d)) * 1000) for t, d in ((since, -3), (min(until, now), 4)))
+        wide = tuple(round(day_start(date.fromtimestamp(t) + timedelta(d)) * 1000)
+                     for t, d in ((since, -Weekly.AROUND), (min(until, now), Weekly.AROUND + 1)))
 
     makers = {"project": lambda r, day: projects.get(r[1]), "folder": lambda r, day: texts[r[2]] or None,
-              "session": lambda r, day: ledger.sids[r[1]], "chain": lambda r, day: chains[r[1]].id,
+              "session": lambda r, day: ledger.sids[r[1]], "chain": lambda r, day: chains[r[1]].sids[0],
               "account": lambda r, day: names.get(r[3]), "model": lambda r, day: texts[r[5]] or None,
               "day": lambda r, day: day.isoformat(), "week": lambda r, day: (day - timedelta(day.weekday())).isoformat()}
     make = [makers[key] for key in a.by]
@@ -1229,8 +1327,8 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
         if day is None:
             day = days[at // 900_000] = date.fromtimestamp(at / 1000)
         usd = cost(texts[model], texts[speed], texts[geo], *used)
-        if weekly and who and usd:
-            weekly.spent[who, day] = weekly.spent.get((who, day), 0) + usd
+        if weekly and usd:
+            weekly.add(who, day, usd)
         if not low <= at < high:
             continue
         if who and usd:
@@ -1253,31 +1351,36 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
     order = sorted(rows, key=lambda key: (-rank(rows[key]), [str(x) for x in key]))
     shown = order[:a.top] if a.top else order
     written = newest_briefs(places) if "chain" in a.by and "session" not in a.by else {}
-    first_of = {chain.id: chain for chain in chains.values()}
+    first_of = {chain.sids[0]: chain for chain in chains.values()}    # two of them can have the same id
     out = []
     for key in shown:
         row = dict(zip(a.by, key))
         if "session" in row:
             n = ledger.session_numbers[row["session"]]
+            row.pop("chain", None)
             row = {**row, "project": projects.get(n), "chain": chains[n].id, "start": stamp(spans[n][0]), "end": stamp(spans[n][1]), **row}
         elif "chain" in row:
             chain = first_of[row["chain"]]
-            brief = max((written[sid[:8]] for sid in chain.sids if sid[:8] in written), default=None)
+            row["chain"] = chain.id
+            brief = max((written[sid[:8]] for sid in chain.sids if sid[:8] in written and sid[:8] not in twice), default=None)
             row = {**row, "project": projects.get(chain.sessions[0]), "sessions": len(chain.sessions), "start": stamp(chain.start),
                    "end": stamp(chain.end), "title": title_of(brief[1]) if brief else None, **row}
         out.append({**row, **rows[key].facts(total.usd, names, weekly)})
 
-    outside, blind = None, []
+    checked, blind, borrowed = None, [], []
     if weekly:
-        used_days = {day for _, day in total.spent}
-        blind = sorted(day.isoformat() for day in used_days if weekly.rate(day) is None)
-        if len(blind) == len(used_days):
-            why = "no day around has enough usage to learn from (3 USD and 1 point)" if blind else "no usage of a known account"
-        outside = []
+        rated = {key: weekly.rate(*key) is not None for key in total.spent}
+        blind = sorted({day.isoformat() for (_, day), found in rated.items() if not found})
+        borrowed = sorted(names[n] for n in {n for n, _ in rated} & weekly.borrowed)
+        if not any(rated.values()):
+            why = "no day around has enough usage to learn from (3 USD and 1 point)" if rated else "no usage of a known account"
+        checked = []
         for n in names if a.account is None else [account] if account else []:
-            found = weekly.outside(spent, n, max(since, (oldest or 0) / 1000), until)
-            if found:
-                outside.append({"account": names[n], "points_measured": round(found[0], 1), "points_explained": round(found[1], 1)})
+            count, real, explained = weekly.outside(spent, n, max(since, (oldest or 0) / 1000), until)
+            if count:
+                checked.append({"account": names[n], "days": count, "points_measured": round(real, 1), "points_explained": round(explained, 1),
+                                "outside": real > explained * 1.25 and real > explained + 5})
+    lost, ignored = db.execute("SELECT ifnull(sum(lost), 0), ifnull(sum(ignored), 0) FROM files").fetchone()
     return {
         "schema": 1, "version": VERSION, "usd_is": "the equivalent at API prices, not what was paid",
         "range": {"since": stamp(since * 1000), "until": stamp(until * 1000)}, "by": a.by, "filters": filters, "sort": sort,
@@ -1287,8 +1390,8 @@ def report(ledger: Ledger, a: argparse.Namespace, now: float) -> dict:
             "usd_by_account_basis": {how: round(known_usd[i], 6) for i, how in reversed([*enumerate(HOW)])},
             "responses_without_price": total.unpriced,
             "models_without_price": dict(sorted(((model or UNKNOWN, n) for model, n in unpriced.items()), key=lambda x: (-x[1], x[0]))),
-            "weekly_percent": {"estimated": weekly is not None and why is None, "why_not": why, "days_without_rate": blind},
-            "outside_the_ledger": outside,
+            "weekly_percent": {"estimated": why is None, "why_not": why, "days_without_rate": blind, "rate_of_all_accounts": borrowed},
+            "outside_the_ledger": checked, "ambiguous_handoff_ids": len(twice), "lines_lost": lost, "fields_ignored": ignored,
             "last_read": stamp(ledger.meta("last_read")), "refreshed": True, "note": None}}
 
 
@@ -1359,9 +1462,9 @@ def tilde(places: Places, path: str) -> str:
 
 def weekly_cell(row: dict) -> str:
     """Only for the usage of one account: the percents of two are of two different limits."""
-    if len(row["accounts"]) != 1 or not row["weekly_percent"]:
+    value = next(iter((row["weekly_percent"] or {}).values()), None)
+    if len(row["accounts"]) != 1 or value is None:
         return "-"
-    value, = row["weekly_percent"].values()
     return f"~{value:.0f}%" if value >= 9.95 or value < 0.05 else f"~{value:.1f}%"
 
 
@@ -1436,13 +1539,23 @@ def coverage_lines(data: dict, now: float) -> list[tuple[str, bool]]:
     if weekly["why_not"]:
         out.append((f"No percent of the weekly limit: {weekly['why_not']}.", False))
     else:
-        out.append(("~W% is an estimate of the points of the weekly limit, only for rows of one account"
-                    + (f"; without {len(weekly['days_without_rate'])} days that have no rate." if weekly["days_without_rate"] else "."), False))
-    if facts["outside_the_ledger"] == []:
-        out.append(("No sign of usage outside the ledger.", False))
+        blind, borrowed = len(weekly["days_without_rate"]), weekly["rate_of_all_accounts"]
+        out.append(("~W% is an estimate of the points of the weekly limit, only for rows of one account.", False))
+        if blind:
+            out.append((f"{blind} day{' has' if blind == 1 else 's have'} no rate: a row with more than 5% of its USD there has no percent.", True))
+        if borrowed:
+            out.append((f"With under {Weekly.OWN} days of its own around, the rate is that of all the accounts: {', '.join(map(plain, borrowed))}.", False))
     for x in facts["outside_the_ledger"] or []:
-        out.append((f"Outside the ledger: {plain(x['account'])}: {x['points_measured']:.0f} points measured, "
-                    f"~{x['points_explained']:.0f} explained by the ledger.", True))
+        days = f"in the {x['days']} day{'' if x['days'] == 1 else 's'} with readings and a rate"
+        if x["outside"]:
+            out.append((f"Outside the ledger: {plain(x['account'])}: {x['points_measured']:.0f} points measured, "
+                        f"~{x['points_explained']:.0f} explained by the ledger, {days}.", True))
+        else:
+            out.append((f"No sign of usage outside the ledger: {plain(x['account'])}, {days}.", False))
+    if facts["ambiguous_handoff_ids"]:
+        out.append((f"Handoffs that join nothing, because their id is of two sessions: {facts['ambiguous_handoff_ids']:,}.", True))
+    if facts["lines_lost"] or facts["fields_ignored"]:
+        out.append((f"Not as expected in the transcripts: {facts['lines_lost']:,} lines lost, {facts['fields_ignored']:,} fields ignored.", True))
     if facts["last_read"]:
         out.append((f"Transcripts read {clock(facts['last_read'])} ({ago(now - facts['last_read']['epoch'])}).", False))
     if facts["note"]:
@@ -1605,7 +1718,7 @@ def run(a: argparse.Namespace, places: Places) -> str | None:
             return dumps({"schema": 1, **done})
         lost = f", {done['unreadable']} could not be read" if done["unreadable"] else ""
         return (f"{done['read']:,} transcripts read, {done['unchanged']:,} unchanged{lost}; {done['new']:,} new responses, "
-                f"{done['updated']:,} updated; {done['bad_lines']:,} bad lines; {done['seconds']} s")
+                f"{done['updated']:,} updated; {done['lines_lost']:,} lines lost, {done['fields_ignored']:,} fields ignored; {done['seconds']} s")
     refreshed = False
     if a.command == "report" and not a.no_refresh:
         if sys.stderr.isatty() and not os.path.exists(places.ledger):

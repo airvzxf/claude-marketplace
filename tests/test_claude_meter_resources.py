@@ -598,8 +598,17 @@ class Records(Base):
         self.m.session(1, 10, "/0/tab(5).scope")
         self.tick()
         self.sampler.write()
+        self.tick()
+        self.sampler.write()    # also when the next write did not see it
         self.assertEqual(self.ask()["coverage"]["wide_sessions"], [sid(1), *(sid(n) for n in range(len(own) + 1, len(own + wide) + 1))])
         self.assertIn(f"Their cgroup may hold other programs too, an editor for example: {sid(1)[:8]}, {sid(7)[:8]}, ", self.run_it("resources"))
+
+    def test_the_folder_of_a_session_is_the_first_one_that_it_says(self):
+        for cwd, kept in ((7, ""), ("/first", "/first"), ("/second", "/first")):
+            self.m.session(1, 10, cwd=cwd)
+            self.tick()
+            self.sampler.write()
+            self.assertEqual(self.query("SELECT cwd, last - first FROM watched"), [(kept, {7: 0, "/first": 10_000, "/second": 20_000}[cwd])])
 
     def test_only_ids_and_folders_of_a_record_are_kept(self):
         self.m.session(1, 10, cwd="/work/api")
@@ -1104,7 +1113,8 @@ class Command(Base):
         for folder in folders.values():
             self.wait_for((folder / "meter.db").exists)
         self.m.use(TAB, cpu=1)
-        time.sleep(1)
+        for _ in range(2):    # more than one interval
+            time.sleep(0.7)
         for name, p in ps.items():
             p.send_signal(getattr(signal, name))
         for name, p in ps.items():
@@ -1161,6 +1171,14 @@ class Command(Base):
             self.assertTrue(clock.wait(5))
             os.kill(os.getpid(), signal.SIGINT)    # one that nobody waited for ends nothing afterwards
         self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, ()) & {signal.SIGTERM, signal.SIGINT}, set())
+
+    def test_the_help_has_the_definitions(self):
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "COLUMNS": "100"}
+        whole, own, _ = (subprocess.run([sys.executable, SCRIPT, *argv, "--help"], env=env, capture_output=True, text=True, timeout=30, check=True).stdout
+                         for argv in ((), ("resources",), ("sample",)))
+        for text in ("relaxed   under 1 core; medium, 1 to 4; intense, over 4", "p50, p95  of the active minutes, those with 0.1 cores or more", "peak      the highest interval of 10 seconds"):
+            self.assertIn(text, whole)
+            self.assertIn(text, own)
 
     def test_the_unit(self):
         unit = (PLUGIN / "systemd/claude-meter-sampler.service").read_text()

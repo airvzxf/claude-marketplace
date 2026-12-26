@@ -274,7 +274,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 
 ### CPU, memory and disk
 
-Nothing keeps what a session used of the machine, so this part starts the day that you turn its sampler on: a small service that every 10 seconds reads the counters that the kernel already has. It needs Linux with cgroup v2, which any distribution of these years has.
+Nothing keeps what a session used of the machine, so this part starts the day that you turn its sampler on: a small service that every 10 seconds reads the counters that the kernel already has. It needs Linux with cgroup v2, as every current distribution has.
 
 ```
 $ claude-meter resources
@@ -311,17 +311,17 @@ The last 2 days by session, if you ask nothing else. `--live` leaves only the se
 - **A row with several sessions** (a project, a chain, a day) is worked out minute by minute, as if it were one: the time is the same time, so it is not added up, and what they use is. Its peak is the highest that is sure, of a minute of all of them or of an interval of one; the real one can be higher, because their intervals are not matched.
 - **`-`** is that nobody knows, which is not 0. Many systems do not give the counters of the disk to the programs of a user, for example.
 
-**What counts for whom.** The kernel counts by [cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html), and each tab of Konsole, pane of a recent tmux with systemd, or container has its own. A session has all that runs in its cgroup while it is open: its builds, its servers, and also what you run by hand in that tab.
+**What counts for whom.** The kernel counts by [cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html), and each tab of Konsole and each container has its own; so has each pane of a tmux that gives them one (`tmux-spawn-….scope`). A session has all that runs in its cgroup while it is open: its builds, its servers, and also what you run by hand in that tab.
 
 - What a session launches in it (`claude -p`, an `srt` box of [`agent-box`](#agent-box)) counts for that session. A Podman box has its own cgroup, and its own row.
-- Several sessions that share a cgroup, and that none of them launched, are one row, `shared`: it is never split, nor given to one of them. It counts for their project, or their chain, when it is the same one. The panes of a tmux without a cgroup of their own are like this.
+- Several sessions that share a cgroup, and that none of them launched, are one row, `shared`: it is never split, nor given to one of them. It counts for their project, or their chain, when it is the same one. The panes of a tmux that does not give them one are like this.
 - A terminal that puts all of its windows in one cgroup, an editor or a plain desktop session can hold other programs too: a line under the table says of which sessions. `systemd-run --user --scope claude` gives a session a cgroup of its own anywhere.
 - After a `/clear` the usage is of the new session, and what no session has shows as other programs of the machine.
 - Not counted: the last seconds of a cgroup that disappears with its session (up to 10), and what a session starts through systemd or another service (the Docker daemon, `systemctl --user start`), which is of that service. A report can be a minute behind.
 
 **What is kept.** The intervals of 10 seconds for 7 days, the minutes for 90 days, and the sums, averages and maximums of each hour for good. Of what is older than the minutes there is no `p50`, `p95`, class, nor active, intense or hard on the disk time: these come only from the part of the range that has them, and the answer says it.
 
-**What it costs.** About 1 to 3 milliseconds of CPU each 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs), a write to the ledger once a minute, and up to 80 MB of ledger in 90 days with 5 sessions open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit. To see it before you turn it on: `claude-meter sample --for 60`.
+**What it costs.** With 6 sessions open, about 2 milliseconds of CPU every 10 seconds, some 40 MB of memory (almost half of it is shared with any other Python that runs) and a write of some 80 kB once a minute; the ledger grows up to 80 MB in 90 days with 5 of them open all the time. It reads `/proc`, `/sys` and the records of the open sessions in `~/.claude/sessions`, and writes only the ledger: it never changes a priority or a limit. To see it before you turn it on: `claude-meter sample --for 60`.
 
 After the link in your `PATH` of the next part, turn it on with:
 

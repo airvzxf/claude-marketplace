@@ -29,7 +29,7 @@ equivalent at API prices, never what a subscription paid. An account is measured
 an estimate of the points of the weekly limit, from the history that claude-usage
 keeps; without that history there is none.
 
-In that of resources, all the times are of observed time:
+In the table of resources, all the times are of observed time:
   cores     of a minute: its CPU time by the seconds of it that were observed
   relaxed   under 1 core; medium, 1 to 4; intense, over 4 (--cores 1,4)
   p50, p95  of the active minutes, those with 0.1 cores or more: a session waits
@@ -3005,7 +3005,9 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     r.add_argument("--top", type=natural, default=20, metavar="N", help="how many rows (20); 0 for all")
     r.add_argument("--no-refresh", action="store_true", help="do not read the transcripts first")
     r.add_argument("--json", action="store_true", help="print JSON instead of text")
-    u = commands.add_parser("resources", help="the CPU, memory and disk of the sessions in a range", allow_abbrev=False)
+    about = "In the table of resources" + (__doc__ or "").partition("In the table of resources")[2].partition("The ledger is")[0]
+    u = commands.add_parser("resources", help="the CPU, memory and disk of the sessions in a range", allow_abbrev=False, epilog=about,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
     u.add_argument("--by", type=resource_key_list, default=["session"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(RESOURCE_KEYS)}")
     u.add_argument("--since", default="2d", metavar="T", help="from when (2d): see claude-meter --help")
     u.add_argument("--until", metavar="T", help="until when (now)")

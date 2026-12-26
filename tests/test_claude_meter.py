@@ -204,6 +204,15 @@ class Responses(Case):
         self.write(2, *(json.dumps(x, separators=(" , ", " : ")) + "\n" for x in (owner(sid(2), PERSONAL), answer("msg_2", sid(2)))))
         self.assertEqual(self.rows("account"), {"work": 1, "account-bbbbbbbb": 1})
 
+    def test_a_text_that_only_some_lines_of_a_response_have_is_kept(self):
+        some, none = answer("msg_1", sid(1), 1, attributionSkill="meter:meter"), answer("msg_1", sid(1), 1, effort=None)
+        for lines in ((some, none), (none, some)):
+            self.setUp()
+            self.write(1, *lines)
+            self.ingest()
+            self.assertEqual(self.query("SELECT (SELECT text FROM texts WHERE n = attribution_skill), (SELECT text FROM texts WHERE n = effort) FROM responses"),
+                             [("meter:meter", "medium")])
+
     def test_what_cannot_be_recovered_later_is_kept(self):
         self.write(1, answer("msg_1", sid(1), ref="ref-1", agentId="a1", entrypoint="sdk-cli", attributionAgent="Explore", attributionSkill="meter:meter",
                              attributionPlugin="meter", usage={"service_tier": "priority", "cache_creation_input_tokens": 70,
@@ -292,15 +301,24 @@ class Forks(Case):
         self.assertEqual(self.rows("session"), {sid(1): 1, sid(2): 2})
 
     def test_and_then_the_smallest_id_whatever_the_age_of_the_files(self):
-        for old, (runs, newest_first) in itertools.product((1, 2), self.WAYS):
+        a, b = 0x12, 0x21
+        for old, (runs, newest_first) in itertools.product((a, b), self.WAYS):
             self.setUp()
-            for n in (2, 1) if newest_first else (1, 2):
+            for n in (b, a) if newest_first else (a, b):
                 self.write(n, *self.told(n, n, None), mtime=10 if n == old else 9000)
                 if runs == 2:
                     self.ingest()
-            self.assertEqual(self.rows("session"), {sid(1): 2})
-            self.write(1, *self.told(1, 1, None), answer("more", sid(1), 60), mtime=90_000)    # it goes on
-            self.assertEqual(self.rows("session"), {sid(1): 3})
+            self.assertEqual(self.rows("session"), {sid(a): 2})
+            self.write(a, *self.told(a, a, None), answer("more", sid(a), 60), mtime=90_000)    # it goes on
+            self.assertEqual(self.rows("session"), {sid(a): 3})
+
+    def test_a_line_that_is_not_marked_is_enough(self):
+        plain, marked = answer("msg_1", sid(5), 1), answer("msg_1", sid(5), 1, forkedFrom={"sessionId": sid(9)})
+        for lines in ((plain, marked), (marked, plain)):
+            self.setUp()
+            self.write(1, answer("msg_1", sid(1), 1, forkedFrom={"sessionId": sid(5)}))
+            self.write(5, *lines)
+            self.assertEqual(self.rows("session"), {sid(5): 1})
 
     def test_an_account_saved_later_moves_it_to_its_session_after_the_transcripts_are_gone(self):
         files = [self.write(1, *self.told(1, 2, WORK)), self.write(2, owner(sid(2), PERSONAL), *self.told(2, 2, WORK, marked=True))]
@@ -768,6 +786,7 @@ class Handoffs(Case):
         a, d, e, f = (sid(n)[:8] for n in (1, 4, 5, 6))
         self.brief(f"20260302-120000-{f}.claimed-{f}.md")    # to itself
         self.assertEqual(self.rows("chain"), {a: 3, d: 2, f: 1})
+        self.assertEqual(self.query("SELECT count(*) FROM handoffs WHERE author = next"), [(0,)])
         self.brief(f"20260302-120100-{e}.claimed-{f}.md")
         self.brief(f"20260302-120200-{d}.claimed-{f}.md")    # d has two next ones, and f two previous ones
         self.assertEqual(self.rows("chain"), {a: 3, d: 3})
@@ -984,6 +1003,8 @@ class Weekly(Case):
         self.told({9: 0, 10: 10})
         self.assertEqual({day[-2:]: p and p["work"] for day, p in self.rows("day", value="weekly_percent", since="2026-03-01").items()},
                          {"02": None, "03": 2.0, "10": 10.0, "17": 2.0, "18": None})
+        for since, until in (("2026-03-03", "2026-03-04"), ("2026-03-16", "2026-03-17")):    # also from out of the range
+            self.assertEqual(self.report("--until", until, since=since)["total"]["weekly_percent"], {"work": 2.0})
 
     def test_a_row_with_much_of_it_in_days_without_a_rate_has_no_percent(self):
         for far, want in ((5, {"work": 100.0}), (6, None)):    # 5 of 105 is under a twentieth, 6 of 106 is not

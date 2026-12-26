@@ -452,7 +452,7 @@ def locate(places: Places, cwd: str) -> tuple[str, bool]:
 
 
 # ssh://git@host:22/owner/repo.git and https://host/owner/repo, or git@host:owner/repo.git. Nothing else is of a server.
-REMOTE = re.compile(r"(?:(?:https?|ssh|git|git\+ssh)://(?:[^@/]*@)?([^@/:]+)(?::\d+)?/|(?:[^@/:]+@)?([^@/:]+):(?!/))(.+)", re.I | re.A)
+REMOTE = re.compile(r"(?:(?:https?|ssh|git|git\+ssh)://(?:[^@/]*@)?([^@/:]+)(?::\d+)?/|(?:[^@/:]+@)?([^@/:]+):)(.+)", re.I | re.A)
 
 
 def origin_of(folder: str) -> str | None:

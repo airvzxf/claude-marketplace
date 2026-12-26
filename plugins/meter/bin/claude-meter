@@ -1,6 +1,18 @@
-#!/usr/bin/env python3
-"""claude-meter: a ledger of what Claude Code uses, kept for good: the tokens and,
-with its sampler on, the CPU, memory and disk.
+#!/bin/sh
+''':'
+# These lines are for the shell, and for Python only a text. `run` goes before every build, and Python takes longer to
+# compile this file than to do that: so there, and only there, it keeps the bytecode in __pycache__, as it does of a module.
+[ "$1" = run ] || exec python3 "$0" "$@"
+exec python3 -Ic 'import importlib.machinery, os, sys
+sys.argv.pop(0)
+__file__ = sys.argv[0]
+exec(importlib.machinery.SourceFileLoader("__main__", os.path.realpath(__file__)).get_code("__main__"))' "$0" "$@"
+'''
+from __future__ import annotations
+
+__doc__ = """claude-meter: a ledger of what Claude Code uses, kept for good: the tokens and,
+with its sampler on, the CPU, memory and disk. It also runs heavy work so that it
+yields to the rest of the machine, and tells how fast a program is.
 
 Claude Code deletes its transcripts after about 30 days. This keeps their numbers
 in a local SQLite file and tells what each project, folder, session, handoff
@@ -18,6 +30,8 @@ sessions used of this machine: that is known only from the day the sampler is on
   claude-meter ingest              only read the transcripts that changed
   claude-meter sample              the sampler: a service, until it is stopped
   claude-meter status              the ledger itself: how big, since when, last read
+  claude-meter run -- make -j8     a command that yields to all the rest (--help)
+  claude-meter bench --a './old' --b './new'   which one is faster, if any (--help)
 
 T, in --since and --until, in local time: 90m, 2h, 2d or 1w (that long ago, a day
 is 24 hours), today, yesterday, monday (this week's), 2026-12-20,
@@ -41,7 +55,8 @@ In the table of resources, all the times are of observed time:
   RAM       the most at once, without the cache of the disk; swap goes beside it
   >50MB/s   the time in minutes that read and wrote more than that (--disk 50)
 What a session launches counts for it. Several that share a cgroup and that nobody
-can tell apart (the panes of a tmux) are one row, `shared`.
+can tell apart (the panes of a tmux) are one row, `shared`. What went through `run`
+counts for the session that launched it, also when that one is not open any more.
 
 The ledger is ~/.local/share/claude-meter/meter.db (CLAUDE_METER_DIR changes the
 folder). It holds numbers, ids, times, paths and names (of models, accounts, types
@@ -52,6 +67,11 @@ accounts of claude-account, the names of the handoff plugin's briefs, the
 history of claude-usage and, for the sampler, Claude Code's records of its open
 sessions, /proc and /sys. The first and these records are undocumented internals,
 so every field is read defensively.
+
+Apart from reading, and from its ledger, the sampler does one thing: it stops the
+slices of systemd that `run` made for a session (claudeheavy-<its id>.slice) when
+nothing ran in them for an hour. It never touches a process, a cgroup or a unit
+that this program did not make, nor a priority or a limit.
 
 To read them every day, so that no transcript goes before it is read (Linux):
   d=~/.claude/plugins/marketplaces/airvzxf/plugins/meter
@@ -67,11 +87,11 @@ To record the CPU, memory and disk too (Linux with cgroup v2), after these:
 Neither sees the variables of your shell: one that you set for these folders goes
 in `systemctl --user edit claude-meter.service` too, and in that of the sampler.
 """
-from __future__ import annotations
 
 import argparse
 import collections
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
@@ -79,11 +99,15 @@ import itertools
 import json
 import math
 import os
+import random
 import re
+import resource
+import select
 import shutil
 import signal
 import sqlite3
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -91,7 +115,7 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA = 2                    # PRAGMA user_version of the ledger
 MAX_LINE = 64 << 20           # real ones reach some MB
 MAX_COUNT = 10 ** 12          # tokens in one response: far above any real number
@@ -124,6 +148,8 @@ class Places:
         self.projects = f"{self.claude}/projects"
         self.records = f"{self.claude}/sessions"
         self.proc, self.cgroups, self.blocks = "/proc", "/sys/fs/cgroup", "/sys/dev/block"
+        self.cpus, self.thermal = "/sys/devices/system/cpu", "/sys/class/thermal"
+        self.runtime = env.get("XDG_RUNTIME_DIR") or ""
         self.accounts = env.get("CLAUDE_ACCOUNTS_DIR") or f"{self.home}/.local/share/claude-accounts"
         self.usage = env.get("CLAUDE_USAGE_DIR") or f"{data}/claude-usage"
         self.boxes = os.path.realpath(f"{state}/agent-box")
@@ -149,6 +175,13 @@ def plain(value: str) -> str:
     """A text in one line, without what a terminal obeys or hides."""
     return "".join(c for c in BREAKS.sub(" ", value) if c.isascii() and c.isprintable()
                    or unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+
+
+def tell(text: str) -> None:
+    """A line on standard error. Nobody has to be listening."""
+    with contextlib.suppress(OSError, AttributeError):
+        sys.stderr.write(f"claude-meter: {plain(text)}\n")
+        sys.stderr.flush()
 
 
 def opener(path: str, flags: int) -> int:
@@ -998,12 +1031,17 @@ def claimed_briefs(places: Places):
 
 def lock(places: Places, wait: float | None, name: str = "meter.lock"):
     """The turn to write in the ledger: a file to keep open, or None when another run did not leave it in time."""
-    os.makedirs(places.folder, mode=0o700, exist_ok=True)
-    f = open(f"{places.folder}/{name}", "w", encoding="utf-8")
+    return locked(f"{places.folder}/{name}", wait)
+
+
+def locked(path: str, wait: float | None, how: int = fcntl.LOCK_EX):
+    """The same, of any file. `how`: with LOCK_SH, others that ask for that one can have it at once."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    f = open(path, "w", encoding="utf-8")
     until = None if wait is None else time.monotonic() + wait
     while True:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | (0 if until is None else fcntl.LOCK_NB))
+            fcntl.flock(f, how | (0 if until is None else fcntl.LOCK_NB))
             return f
         except BlockingIOError:
             if time.monotonic() >= until:
@@ -1061,7 +1099,7 @@ MOST = 10 ** 15               # bytes, or microseconds: more than any machine ha
 NEVER = 78                    # EX_CONFIG: the exit status after which systemd does not start the sampler again
 
 # The cgroups that a terminal, tmux, systemd-run or a container makes for one thing. Any other may hold more programs.
-OF_ITS_OWN = re.compile(r"tab\(\d+\)\.scope|(?:tmux|vte)-spawn-.+\.scope|run-.+\.(?:scope|service)|[0-9a-f]{64}|(?:libpod|docker)-[0-9a-f]{64}\.scope", re.A)
+OF_ITS_OWN = re.compile(r"tab\(\d+\)\.scope|(?:tmux|vte)-spawn-.+\.scope|(?:claudeheavy-)?run-.+\.(?:scope|service)|[0-9a-f]{64}|(?:libpod|docker)-[0-9a-f]{64}\.scope", re.A)
 DEVICE = re.compile(r"\d{1,9}:\d{1,9}", re.A)
 
 
@@ -1119,6 +1157,12 @@ def cgroup_of(places: Places, pid: int | str) -> str | None:
     return m.group(1) if m else None
 
 
+def folder_in(record: dict) -> str:
+    """The folder that the record of a session says, empty when it is not one."""
+    cwd = record.get("cwd")
+    return cwd.encode("utf-8", "replace").decode() if isinstance(cwd, str) and cwd.startswith("/") and "\0" not in cwd and len(cwd) <= 4096 else ""
+
+
 def open_sessions(places: Places, before: dict[str, dict] | None = None) -> tuple[list[Session], dict[str, dict], list[str]]:
     """The sessions that are open now, by the records that Claude Code keeps of them; the good records, by the name of
     their file; and the files whose process may be alive and that say nothing of use. One can be half written: then the
@@ -1143,11 +1187,22 @@ def open_sessions(places: Places, before: dict[str, dict] | None = None) -> tupl
         alive = None if pid is None else process(places, pid)
         start = alive and (record.get("procStart") or alive[1])    # without it, as claude-sessions does: of the one that is there
         if alive and type(start) in (int, str) and str(start) == alive[1]:
-            cwd = record.get("cwd")
-            cwd = cwd if isinstance(cwd, str) and cwd.startswith("/") and "\0" not in cwd and len(cwd) <= 4096 else ""
-            found.append(Session(record["sessionId"], pid, cwd.encode("utf-8", "replace").decode()))
+            found.append(Session(record["sessionId"], pid, folder_in(record)))
             records[e.name] = {key: record.get(key) for key in ("sessionId", "pid", "procStart", "cwd")}
     return found, records, odd
+
+
+def above(places: Places, pid: int) -> list[int]:
+    """The processes that a process comes from, the nearest one first."""
+    found, seen = [], set()
+    while pid > 1:
+        if pid in seen:    # only a broken `stat` goes round, and it tells nothing
+            return []
+        seen.add(pid)
+        of = process(places, pid)
+        pid = of[0] if of else 0
+        found.append(pid)
+    return found
 
 
 def not_launched(places: Places, sessions: list[Session]) -> list[Session]:
@@ -1155,19 +1210,7 @@ def not_launched(places: Places, sessions: list[Session]) -> list[Session]:
     if len(sessions) < 2:
         return sessions
     pids = {s.pid for s in sessions}
-
-    def launched(pid: int) -> bool:
-        seen, found = set(), False
-        while pid > 1:
-            if pid in seen:    # only a broken `stat` goes round, and it tells nothing
-                return False
-            seen.add(pid)
-            of = process(places, pid)
-            pid = of[0] if of else 0
-            found = found or pid in pids
-        return found
-
-    return [s for s in sessions if not launched(s.pid)]
+    return [s for s in sessions if not pids & set(above(places, s.pid))]
 
 
 def disk_counters(text: str | None) -> dict[str, tuple[int, int]] | None:
@@ -1260,6 +1303,71 @@ def less(outer: Used, inner: Used) -> Used:
 def plus(a, b):
     """A sum that nobody knows when one of its parts is not known."""
     return None if a is None or b is None else a + b
+
+
+# ---------------------------------------------------------------- the slices of `run`
+
+# A dash in the name of a slice is a level: the ones of the sessions live inside the outer one, which has none and so is
+# next to app.slice, where its weight counts against that of everything else.
+OUTER, OTHERS = "claudeheavy.slice", "claudeheavy-other.slice"
+OF_SESSION = re.compile(r"claudeheavy-([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})\.slice")
+UNUSED = 3600                 # seconds without any use after which the sampler stops the slice of a session
+
+
+def outer_slice() -> str:
+    """The cgroup that all the heavy work of this user is in."""
+    uid = os.getuid()
+    return f"/user.slice/user-{uid}.slice/user@{uid}.service/{OUTER}"
+
+
+def session_slices(places: Places) -> dict[str, str]:
+    """The cgroup of each slice that is of a session -> the id of that session."""
+    outer = outer_slice()
+    found = ((name, OF_SESSION.fullmatch(name)) for name in folders(f"{places.cgroups}{outer}"))
+    return {f"{outer}/{name}": "-".join(m.groups()) for name, m in found if m}
+
+
+def empty(places: Places, path: str) -> bool:
+    """Whether a cgroup is there without any process, in it or below."""
+    return figure(small(f"{places.cgroups}{path}/cgroup.events"), "populated") == 0
+
+
+def used_by_slice(before: Reading | None, now: Reading | None, kind, idle: bool) -> Used | None:
+    """The same as used_between, of the slice of a session, which has nothing from before `run` made it: one that was not
+    there (`before` is None), or whose counters went back because it was made again, counts from zero. None when nothing
+    ran in it. `idle`: nothing runs now, so what is left of its memory (files in a tmpfs) is of no program."""
+    if now is None:
+        return None
+    if before is not None:
+        pairs = [(now.cpu, before.cpu), (now.wait, before.wait)]
+        pairs += [pair for device, was in (before.disks or {}).items() if device in (now.disks or {}) for pair in zip(now.disks[device], was)]
+        if any(a < b for a, b in pairs if a is not None and b is not None):
+            before = None
+    before = before or Reading(0, 0, {}, None, None)
+    used = used_between(before, now, kind)
+    if used is None or idle and not (used.cpu or used.read or used.wrote):
+        return None
+    return used._replace(ram=0, swap=0) if idle else used
+
+
+def slices_lock(places: Places, how: int, wait: float):
+    """What `run` holds, with others, while it makes its slices and moves into them, and the sampler, alone, while it stops
+    those that nobody uses. None when it cannot be had in time."""
+    if not os.path.isdir(places.runtime):
+        return None
+    return locked(f"{places.runtime}/claude-meter/slices.lock", wait, how)
+
+
+def ask(wait: float, *command: str) -> str | None:
+    """Ask systemd for something: why it could not be, None when it could."""
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=max(0.1, wait))
+    except subprocess.TimeoutExpired:
+        return f"{command[0]} did not answer in time"
+    except OSError as e:
+        return f"{command[0]}: {e.strerror}"
+    said = done.stderr.decode("utf-8", "replace").strip().splitlines()
+    return f"{command[0]}: {said[-1] if said else f'exit status {done.returncode}'}" if done.returncode else None
 
 
 # ---------------------------------------------------------------- the sampler: minutes and hours
@@ -1414,6 +1522,8 @@ class Before(NamedTuple):
 
 
 class Sampler:
+    """It reads, and writes in the ledger. One thing apart from that: see `tidy`."""
+
     def __init__(self, places: Places, every: int, clock: Clock, program: str):
         self.places, self.every, self.clock, self.program = places, every, clock, program
         self.longest = max(LONGEST, 1.5 * every)    # with one every minute, a moment late is no gap
@@ -1422,6 +1532,7 @@ class Sampler:
         self.ticks: collections.deque[Tick] = collections.deque()    # the ones that are not in the ledger yet
         self.watched: dict[str, list] = {}                # session -> [cwd, wide, first, last]
         self.inside: dict[tuple[str, str], list] = {}     # session, owner -> [first, last]
+        self.unused: dict[str, tuple[tuple, float]] = {}    # slice of a session -> its counters, and since when they are the same
         self.records: dict[str, dict] = {}
         self.sids: set[str] = set()
         self.odd: set[str] = set()
@@ -1434,9 +1545,7 @@ class Sampler:
     # ---- what it says
 
     def say(self, text: str) -> None:
-        with contextlib.suppress(OSError, AttributeError):    # nobody has to be listening
-            sys.stderr.write(f"claude-meter: {plain(text)}\n")
-            sys.stderr.flush()
+        tell(text)
 
     def once(self, text: str, key: str | None = None) -> None:
         if (key or text) not in self.said:
@@ -1483,16 +1592,19 @@ class Sampler:
 
     def tick(self) -> None:
         """Read the counters, and give what each cgroup used since the last time to the owner that it had then: a /clear or
-        an exit leaves the interval to the session that was working."""
-        owners = self.owners(round(self.clock.wall() * 1000))
+        an exit leaves the interval to the session that was working. The slice of `run` has always the same owner, open or
+        not."""
+        owners, slices = self.owners(round(self.clock.wall() * 1000)), session_slices(self.places)
         before, clock, at = self.last, self.clock.steady(), round(self.clock.wall() * 1000)
-        readings = {path: reading(self.places, path) for path in {"", *owners, *(before.owners if before else ())}}
+        readings = {path: reading(self.places, path) for path in {"", *owners, *slices, *(before.owners if before else ())}}
+        idle = {path for path in slices if empty(self.places, path)}
         if readings[""] is None:
             self.once(f"{self.places.cgroups}/cpu.stat cannot be read: the usage of the whole machine is not known")
         ms = 0 if before is None else round((clock - before.clock) * 1000)
         if before and ms < 1:
             return
         self.count, self.last = self.count + 1, Before(clock, owners, readings)
+        self.tidy({path: readings[path] for path in slices}, idle, clock)
         if before is None:
             return
         if ms > self.longest * 1000:
@@ -1501,16 +1613,59 @@ class Sampler:
         kind = functools.lru_cache(maxsize=None)(functools.partial(device_kind, self.places))    # a disk can come and go
         parts = {path: used_between(before.readings.get(path), readings[path], kind) for path in {"", *before.owners}}
         machine = parts.pop("")
+        parts.update({path: used_by_slice(before.readings.get(path), readings[path], kind, path in idle) for path in slices})
         parts = {path: used for path, used in parts.items() if used}
+        whose = {**before.owners, **slices}
         used: dict[str, Used] = {} if machine is None else {"": machine}
         for path, part in parts.items():
             for other in parts:
                 if other != path and next_above(other, parts) == path:
                     part = less(part, parts[other])
-            key = before.owners[path]    # one session can be in two cgroups
+            key = whose[path]    # one session can be in two cgroups: its tab and its slice
+            if path in slices and key not in self.watched:    # it is not open: its folder, if a record is left
+                cwd = self.recorded(key)
+                if cwd:
+                    self.watched[key] = [cwd, False, at, at]
             used[key] = Used(*map(plus, used[key], part)) if key in used else part
         if used:
             self.ticks.append(Tick(clock, at, ms, used))
+
+    def recorded(self, sid: str) -> str:
+        """The folder of a session by its record, when Claude Code left one."""
+        for e in entries(self.places.records):
+            with contextlib.suppress(ValueError, RecursionError):
+                record = json.loads(small(e.path) or "") if e.name.endswith(".json") else None
+                if isinstance(record, dict) and record.get("sessionId") == sid:
+                    return folder_in(record)
+        return ""
+
+    def tidy(self, slices: dict[str, Reading | None], idle: set[str], clock: float) -> None:
+        """Stop the slices of sessions that nobody used for an hour, or they would pile up until the next reboot. Only
+        those: with that name, with no process, and with counters that were read and did not move since. A `run` that
+        starts now has the lock, or waits for it: then it is for the next time."""
+        unused = {}
+        for path, now in slices.items():
+            if now and path in idle:
+                counters, (was, since) = (now.cpu, now.disks), self.unused.get(path, (None, clock))
+                unused[path] = counters, since if counters == was else clock
+        self.unused = unused
+        old = [path for path, (_, since) in unused.items() if clock - since >= UNUSED]
+        try:
+            turn = slices_lock(self.places, fcntl.LOCK_EX, 0) if old else None
+        except OSError:
+            turn = None
+        if turn is None:
+            return
+        with turn:
+            for path in old:
+                now = reading(self.places, path)
+                if now and empty(self.places, path) and (now.cpu, now.disks) == unused[path][0]:
+                    name = path.rpartition("/")[2]
+                    why = ask(5, "systemctl", "--user", "stop", name)
+                    if why:
+                        self.once(f"{name}, which nobody uses, could not be stopped: {why}", "stop")
+                        self.unused = {}    # again in an hour: systemd can be slow to say no, and the samples do not wait
+                        return
 
     # ---- the ledger
 
@@ -2979,6 +3134,414 @@ def render_status(data: dict, places: Places, now: float) -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------- run
+
+ASKING, MOVING = 5, 2         # seconds: the most that a command waits for systemd to answer, and then to move it
+
+
+class Unable(Exception):
+    """Why a command cannot yield to all the rest."""
+
+
+def session_here(places: Places) -> str | None:
+    """The session that this process works for: what Claude Code says to its commands or, without it, the nearest process
+    above this one that has a record."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if UUID.fullmatch(sid):
+        return sid
+    known = {s.pid: s.sid for s in open_sessions(places)[0] if UUID.fullmatch(s.sid)}
+    return next((known[pid] for pid in [os.getppid(), *above(places, os.getppid())] if pid in known), None) if known else None
+
+
+def step_aside(places: Places) -> None:
+    """Move this process to a scope of its own, in the slice of its session, inside one that only gets the CPU that nobody
+    else wants. Not with systemd-run: there a failure of systemd looks the same as one of the command."""
+    outer, sid = outer_slice(), session_here(places)
+    inner = f"claudeheavy-{sid.replace('-', '').lower()}.slice" if sid else OTHERS
+    scope, until = f"claudeheavy-run-{os.getpid()}-{os.urandom(4).hex()}.scope", time.monotonic() + ASKING
+
+    def yields() -> bool:
+        return (small(f"{places.cgroups}{outer}/cpu.idle") or "").strip() == "1"
+
+    def do(*command: str) -> None:
+        why = ask(until - time.monotonic(), *command)
+        if why:
+            raise Unable(why)
+
+    turn = slices_lock(places, fcntl.LOCK_SH, ASKING)
+    if turn is None:
+        raise Unable("its lock is taken" if places.runtime else "there is no XDG_RUNTIME_DIR, so no systemd of the user")
+    with turn:
+        if not yields():
+            do("systemctl", "--user", "set-property", "--runtime", OUTER, "CPUWeight=idle", "IOAccounting=yes")
+        if not os.path.exists(f"{places.cgroups}{outer}/{inner}/io.stat"):    # without its own properties, nothing counts its disk
+            do("systemctl", "--user", "set-property", "--runtime", inner, "IOAccounting=yes", "CPUWeight=100")
+        do("busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+           "ssa(sv)a(sa(sv))", scope, "fail", "3", "PIDs", "au", "1", str(os.getpid()), "Slice", "s", inner, "CollectMode", "s", "inactive-or-failed", "0")
+        until = time.monotonic() + MOVING    # systemd answers before it does it
+        while not (cgroup_of(places, "self") or "").endswith(f"/{inner}/{scope}"):
+            if time.monotonic() >= until:
+                raise Unable(f"systemd said yes, and did not move it in {MOVING} seconds")
+            time.sleep(0.001)
+        if not yields():
+            raise Unable(f"{OUTER} has no idle priority")
+
+
+def become(words: list[str]) -> int:
+    """Turn this process into the command. Only when that cannot be there is an exit status: that of a shell."""
+    for name in ("SIGPIPE", "SIGXFSZ"):    # Python ignores them, and the command would too
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+    if "LC_CTYPE" in os.environ and "\0LC_CTYPE=" not in "\0" + (small("/proc/self/environ") or "LC_CTYPE="):
+        del os.environ["LC_CTYPE"]    # Python itself puts it there in the C locale
+    try:
+        try:
+            os.execvp(words[0], words)
+        except OSError as e:
+            if e.errno != errno.ENOEXEC:
+                raise
+            os.execv("/bin/sh", ["sh", shutil.which(words[0]) or words[0], *words[1:]])    # a script without its first line
+    except OSError as e:
+        tell(f"{words[0]}: {e.strerror}")
+        return 127 if isinstance(e, FileNotFoundError) else 126
+
+
+def launch(places: Places, words: list[str]) -> int:
+    """Run a command with the lowest priority. The priority never costs the command: it runs once, whatever systemd does."""
+    if OUTER not in (cgroup_of(places, "self") or "").split("/"):
+        try:
+            step_aside(places)
+        except Exception as e:    # whatever it is, the command goes on
+            level = "the nice it had"
+            with contextlib.suppress(OSError):
+                level = f"nice {os.nice(19)}"    # it adds: Claude Code can have less than 0
+            tell(f"the command could not yield fully, and runs with {level}: {e}")
+    return become(words)
+
+
+# ---------------------------------------------------------------- bench: the machine
+
+LOOK = 0.5                    # seconds between two looks at the outside while a line runs
+CALM, CALM_LOOKS = 1.5, 2     # seconds of a look for a quiet machine, and how many of them in a row it takes
+TAIL = 1 << 14                # bytes: of the output of a line, the end that is kept in case that it fails
+GRACE = 1                     # seconds from asking what a line left running to end, to ending it
+
+
+class Moment(NamedTuple):
+    clock: float
+    used: float    # the CPU seconds of the whole machine since it started
+    own: float     # those of what this program ran
+
+
+class Ran(NamedTuple):
+    """How a line ended."""
+    status: int    # as a shell gives it
+    clock: float
+    used: float
+    tail: bytes
+
+
+class Stopped(Exception):
+    """A signal asked to end. `number`: which one."""
+
+    def __init__(self, number: int):
+        super().__init__(number)
+        self.number = number
+
+
+def machine_cpu(places: Places) -> float:
+    """The CPU seconds that the whole machine used since it started."""
+    fields = [whole(x) for x in (small(f"{places.proc}/stat") or "").partition("\n")[0].split()[1:]]
+    if len(fields) < 5 or None in fields:
+        raise Problem(f"{places.proc}/stat does not say what the machine uses: this needs Linux")
+    # user, nice, system, idle, iowait, irq, softirq, steal, guest, guest_nice: the last two are in the first two as well.
+    return (sum(fields[:8]) - fields[3] - fields[4]) / os.sysconf("SC_CLK_TCK")
+
+
+class Host:
+    """The machine that the lines run on, and the signals: they wait until it looks, so that no line is left without its end."""
+
+    def __init__(self, places: Places):
+        self.places, self.ended, self.heard = places, 0, 0.0
+
+    def __enter__(self) -> Host:
+        self.bell, self.ring = os.pipe()
+        for end in (self.bell, self.ring):
+            os.set_blocking(end, False)
+        ends = [x for x in Clock.ENDS if signal.getsignal(x) != signal.SIG_IGN]    # nohup, or a shell's &
+        self.were = {x: signal.signal(x, self.hear) for x in (signal.SIGCHLD, *ends)}
+        self.wakes = signal.set_wakeup_fd(self.ring, warn_on_full_buffer=False)
+        return self
+
+    def __exit__(self, *_) -> None:
+        signal.set_wakeup_fd(self.wakes)
+        for number, was in self.were.items():
+            signal.signal(number, was)
+        os.close(self.bell)
+        os.close(self.ring)
+
+    def hear(self, number: int, _) -> None:
+        if number == signal.SIGCHLD:
+            self.heard = self.steady()    # here, and not when it is looked at: a look at every process takes a while
+        else:
+            self.ended = self.ended or number
+
+    def steady(self) -> float:
+        return time.monotonic()
+
+    def children(self) -> float:
+        """The CPU seconds of the lines that ended."""
+        used = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return used.ru_utime + used.ru_stime
+
+    def moment(self, running: float = 0) -> Moment:
+        return Moment(self.steady(), machine_cpu(self.places), self.children() + running)
+
+    def wait(self, seconds: float, *files) -> list:
+        """Until something comes from one of the files, a line ends, a signal, or that time."""
+        ready = select.select([self.bell, *files], [], [], max(0.0, seconds))[0]
+        if self.bell in ready:
+            with contextlib.suppress(BlockingIOError):
+                os.read(self.bell, 4096)
+        return ready
+
+    def pause(self, seconds: float) -> None:
+        until = self.steady() + seconds
+        while self.steady() < until:
+            if self.ended:
+                raise Stopped(self.ended)
+            self.wait(until - self.steady())
+
+    def processes(self, session: int) -> list[list[str]]:
+        """What /proc/<pid>/stat says, after the name, of each process of a session."""
+        found = []
+        for name in os.listdir(self.places.proc):
+            if name.isdigit():
+                fields = (small(f"{self.places.proc}/{name}/stat", 4096) or "").rpartition(")")[2].split()
+                if len(fields) > 14 and fields[3] == str(session):
+                    found.append(fields)
+        return found
+
+    @contextlib.contextmanager
+    def line(self, text: str, look=None):
+        """Run a line of shell to its end, in a session and a process group of its own. What it leaves running goes on
+        inside the `with`, and is stopped at its end. `look` gets a moment every half a second."""
+        child = subprocess.Popen(["/bin/sh", "-c", text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            yield self.follow(child, look)
+        finally:
+            self.stop(child)
+
+    def follow(self, child: subprocess.Popen, look) -> Ran:
+        out, tail, files, again = child.stdout.fileno(), b"", [child.stdout.fileno()], self.steady() + LOOK
+        os.set_blocking(out, False)
+
+        def read() -> bool:
+            """Whether there can be more."""
+            nonlocal tail
+            try:
+                data = os.read(out, 1 << 16)
+            except BlockingIOError:
+                return False
+            tail = (tail + data)[-TAIL:]
+            return bool(data)
+
+        while True:
+            # It stays unreaped: until then its number is of nobody else, and `stop` can trust it.
+            end = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            if end:
+                clock, used = self.heard or self.steady(), machine_cpu(self.places)
+                for _ in range(64):    # what is left in the pipe, which another process can keep open
+                    if not read():
+                        break
+                return Ran(end.si_status if end.si_code == os.CLD_EXITED else 128 + end.si_status, clock, used, tail)
+            if self.ended:
+                raise Stopped(self.ended)
+            if out in self.wait(again - self.steady(), *files) and not read():
+                files = []
+            if self.steady() >= again:
+                if look:
+                    look(self.moment(sum(int(x) for fields in self.processes(child.pid) for x in fields[11:15]) / os.sysconf("SC_CLK_TCK")))
+                again = self.steady() + LOOK
+
+    def stop(self, child: subprocess.Popen) -> None:
+        """End all that is left of a line, and then reap it."""
+        def left() -> set[int]:
+            return {int(fields[2]) for fields in self.processes(child.pid) if fields[0] not in "ZX"}
+
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            groups, until = left(), self.steady() + GRACE
+            for group in groups:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, number)
+            while groups and self.steady() < until:
+                time.sleep(0.01)
+                groups = left()
+            if not groups:
+                break
+        child.stdout.close()
+        child.wait()
+
+    def heat(self) -> tuple[int | None, float | None]:
+        """The frequency of its fastest core, in MHz, and the temperature of the package, when they can be read."""
+        cores = [whole((small(f"{self.places.cpus}/{e.name}/cpufreq/scaling_cur_freq") or "").strip()) for e in entries(self.places.cpus) if re.fullmatch(r"cpu\d+", e.name, re.A)]
+        zones = [f"{self.places.thermal}/{e.name}" for e in entries(self.places.thermal) if (small(f"{e.path}/type") or "").strip() == "x86_pkg_temp"]
+        speed, warmth = max(filter(None, cores), default=None), whole((small(f"{zones[0]}/temp") or "").strip()) if zones else None
+        return speed and round(speed / 1000), warmth and warmth / 1000
+
+
+# ---------------------------------------------------------------- bench: what can be believed
+
+PAIRS = 6                     # with fewer, an interval would say more than they know
+SEED, RESAMPLES = 1, 4000     # the same pairs give always the same interval
+
+
+class Rep(NamedTuple):
+    """One repetition of a line."""
+    name: str
+    seconds: float
+    outside: float    # cores that the rest of the machine used meanwhile
+    peak: float       # the most of them in half a second
+    mhz: int | None
+    celsius: float | None
+    clean: bool = True
+
+
+def outside(before: Moment, now: Moment) -> float:
+    """The cores that the rest of the machine used between two moments."""
+    return max(0.0, (now.used - before.used - (now.own - before.own)) / max(1e-6, now.clock - before.clock))
+
+
+def repeat(host: Host, name: str, line: str, setup: str | None) -> Rep:
+    """Run a line once, after its setup."""
+    def check(what: str, text: str, ran: Ran) -> None:
+        if ran.status:
+            with contextlib.suppress(OSError, AttributeError):
+                sys.stderr.write("".join(f"{plain(x)}\n" for x in ran.tail.decode("utf-8", "replace").splitlines()[-20:]))
+            raise Problem(f"{what} failed with exit status {ran.status}{', and this is how its output ended' if ran.tail.strip() else ''}: {text}")
+
+    last, peak = None, 0.0
+
+    def look(now: Moment) -> None:
+        nonlocal last, peak
+        if now.own >= last.own:    # a process that nobody waited for takes its figures with it
+            peak = max(peak, outside(last, now))
+        last = now
+
+    with host.line(setup) if setup else contextlib.nullcontext() as ready:
+        if ready:
+            check(f"the --setup of {name}", setup, ready)
+        start = last = host.moment()
+        with host.line(line, look) as ran:
+            check(name, line, ran)
+        mean = outside(start, Moment(ran.clock, ran.used, host.children()))    # now that the line is reaped, and its setup is not
+        return Rep(name, ran.clock - start.clock, mean, max(mean, peak), *host.heat())
+
+
+def wait_for_quiet(host: Host, most: float, patience: float) -> float | None:
+    """Wait until the rest of the machine uses `most` cores or less in some looks in a row. The seconds that this took apart
+    from those looks, None when they are more than `patience`."""
+    start, calm = host.steady(), 0
+    while calm < CALM_LOOKS:
+        before = host.moment()
+        host.pause(CALM)
+        calm = calm + 1 if outside(before, host.moment()) <= most else 0
+        if not calm and host.steady() - start >= patience:
+            return None
+    return max(0.0, host.steady() - start - CALM * CALM_LOOKS)
+
+
+def summary(name: str, line: str, reps: list[Rep]) -> dict:
+    clean = [r for r in reps if r.name == name and r.clean]
+    times = [r.seconds for r in clean]
+    return {"name": name, "line": line, "clean": len(clean), "dirty": sum(r.name == name for r in reps) - len(clean),
+            "median_seconds": statistics.median(times) if times else None, "fastest_seconds": min(times, default=None), "slowest_seconds": max(times, default=None),
+            "variation_percent": 100 * statistics.stdev(times) / statistics.fmean(times) if times[1:] else None,
+            "outside_cores": statistics.median(r.outside for r in clean) if clean else None}
+
+
+def compared(reps: list[Rep]) -> dict | None:
+    """How B differs from A, pair by pair."""
+    a, b = ([r.seconds for r in reps if r.name == name and r.clean] for name in "AB")
+    changes = [100 * (y - x) / x for x, y in zip(a, b)]
+    if not changes:
+        return None
+    middle, low, high, sentence = statistics.median(changes), None, None, None
+    if len(changes) >= PAIRS:
+        chance = random.Random(SEED)
+        medians = sorted(statistics.median(chance.choices(changes, k=len(changes))) for _ in range(RESAMPLES))
+        low, high = medians[RESAMPLES // 40], medians[-1 - RESAMPLES // 40]    # 2.5% on each side
+        if low <= 0 <= high:
+            sentence = f"no difference that this can tell: it would have to be over about {f'{max(-low, high):.1f}'.removesuffix('.0')}%"
+        else:
+            sides = sorted((abs(low), abs(high)))
+            sentence = f"B is {abs(middle):.1f}% {'slower' if low > 0 else 'faster'} than A ({sides[0]:.1f}% to {sides[1]:.1f}%)"
+    return {"pairs": len(changes), "median_percent": middle, "low_percent": low, "high_percent": high, "sentence": sentence}
+
+
+def bench(a: argparse.Namespace, host: Host, chance: random.Random) -> tuple[str, int]:
+    """Run the lines, and say what can be believed of their times: the text, and the exit status."""
+    lines_, reps, waited, why, code = {name: line for name, line in (("A", a.a), ("B", a.b)) if line is not None}, [], 0.0, None, 0
+    try:
+        with host:
+            for _ in range(a.warmup):
+                for name in lines_:
+                    repeat(host, name, lines_[name], a.setup)
+            for _ in range(a.reps):
+                for _ in range(1 + a.retries):
+                    took = wait_for_quiet(host, a.max_outside, a.wait - waited)
+                    if took is None:
+                        raise TimeoutError
+                    waited += took
+                    names = chance.sample(list(lines_), len(lines_))
+                    pair = [repeat(host, name, lines_[name], a.setup) for name in names]
+                    clean = all(r.outside <= a.max_outside for r in pair)
+                    reps += [r._replace(clean=clean) for r in pair]
+                    if clean:
+                        break
+    except TimeoutError:
+        why = f"the rest of the machine was too busy, for longer than --wait {a.wait} seconds"
+    except Stopped as e:
+        why, code = "it was stopped", 128 + e.number
+    rows = [summary(name, line, reps) for name, line in lines_.items()]
+    enough = rows[0]["clean"] >= a.reps
+    if not enough:
+        why, code = why or f"some were still dirty after {a.retries} retries", code or 3
+    data = {"schema": 1, "version": VERSION, "enough": enough, "why_not": None if enough else why, "asked": a.reps, "max_outside_cores": a.max_outside,
+            "lines": rows, "difference": compared(reps) if a.b is not None else None,
+            "repetitions": [{"name": r.name, "clean": r.clean, "seconds": r.seconds, "outside_cores": r.outside, "peak_outside_cores": r.peak, "mhz": r.mhz, "celsius": r.celsius}
+                            for r in reps]}
+    return dumps(data) if a.json else render_bench(data, max(20, shutil.get_terminal_size((120, 40)).columns)), code
+
+
+def took(seconds: float | None) -> str:
+    return "-" if seconds is None else f"{seconds * 1000:.1f} ms" if seconds < 1 else f"{seconds:.2f} s"
+
+
+def render_bench(data: dict, width: int) -> str:
+    rows, change, limit = data["lines"], data["difference"], data["max_outside_cores"]
+    out = [] if data["enough"] else [*notes([(f"Not enough: {rows[0]['clean']} clean of the {data['asked']} asked for, {data['why_not']}.", True)], width), ""]
+    cells = [[f"{r['name']}  {plain(r['line'])}", str(r["clean"]), str(r["dirty"]), took(r["median_seconds"]), took(r["fastest_seconds"]), took(r["slowest_seconds"]),
+              "-" if r["variation_percent"] is None else f"{r['variation_percent']:.1f}%", number(r["outside_cores"])] for r in rows]
+    head, *lines_ = table(["line", "clean", "dirty", "median", "fastest", "slowest", "variation", "outside"], cells, 1, width, ("slowest", "fastest", "dirty"))
+    out += [C.w("90", head), *lines_, ""]
+    under = []
+    if change and change["sentence"]:
+        out += [C.w("1", clip(change["sentence"][0].upper() + change["sentence"][1:] + ".", width))]
+        under.append((f"Of {change['pairs']} pairs; between brackets, the interval of 95%.", False))
+    elif change:
+        under.append((f"In the middle of {change['pairs']} pair{'s' * (change['pairs'] > 1)} B took {change['median_percent']:+.1f}%: with fewer than {PAIRS} clean ones, that says "
+                      "nothing of a difference.", True))
+    clean = [r for r in data["repetitions"] if r["clean"]]
+    if clean:
+        under.append((f"Outside: the cores that the rest of the machine used meanwhile, up to {number(max(r['peak_outside_cores'] for r in clean))} in half a second. "
+                      f"Over {limit:g}, a repetition is dirty and is done again{', with the other one of its pair' if change else ''}.", False))
+    for name, what, unit in (("mhz", "The fastest core", "MHz"), ("celsius", "The package", "°C")):
+        seen = [r[name] for r in clean if r[name] is not None]
+        if seen:
+            under.append((f"{what}, after each clean one: {min(seen):.0f} to {max(seen):.0f} {unit}.", False))
+    return "\n".join([*out, *notes(under, width)])
+
+
 # ---------------------------------------------------------------- main
 
 def key_list(value: str, known_keys: tuple = KEYS) -> list[str]:
@@ -3009,6 +3572,28 @@ def natural(value: str) -> int:
     return int(value)
 
 
+def from_(least: int):
+    def parse(value: str) -> int:
+        n = natural(value)
+        if n < least:
+            raise argparse.ArgumentTypeError(f"{value!r}: {least} or more")
+        return n
+    return parse
+
+
+def cores_of(value: str) -> float:
+    if not re.fullmatch(r"\d{1,6}(\.\d{1,6})?", value, re.A):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number of cores, as 2 or 0.5")
+    return float(value)
+
+
+def patience_of(value: str) -> int:
+    m = re.fullmatch(r"(\d{1,6})([smh])", value, re.A)
+    if not m:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a time, as 90s, 10m or 1h")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
 def seconds_of(least: int, most: int):
     def parse(value: str) -> int:
         n = natural(value)
@@ -3018,11 +3603,61 @@ def seconds_of(least: int, most: int):
     return parse
 
 
+RUN = """Run a command with the lowest priority: it gets the CPU that nobody else wants, so
+a build or a long test run does not slow down the desktop, a game or the turn of
+another session. With the machine idle it takes about the same time.
+
+It takes a program and its arguments, not a line of shell. For one of those:
+  claude-meter run -- bash -c 'make && make test'
+
+The exit status is that of the command: 127 when there is no such command, and 126
+when it cannot be run. It needs Linux with systemd: without it, or when systemd
+fails, the command runs all the same, with the highest nice, and a line on standard
+error says so. nice orders only what runs in the same tab.
+
+The sampler counts what it uses for the session that launched it. The disk and the
+memory do not yield, and it is no way to measure a time: see claude-meter bench."""
+
+
+BENCH = """Run one or two lines of shell many times, and say what can be believed of how long
+they take. With --a and --b they go in pairs, one right after the other and in a
+random order, so that a machine that gets slower does it to both.
+
+Every repetition waits for a quiet machine: two looks of 1.5 seconds in a row with
+the rest of it under --max-outside cores. One during which it used more is dirty:
+it is told, not used, and done again, with the other one of its pair.
+
+  outside     the cores that the rest of the machine used while a line ran
+  variation   the standard deviation by the mean
+  the answer  the median of the differences of the pairs, with an interval of 95%
+              (bootstrap); with fewer than 6 clean pairs there is none
+
+It sees the CPU, and not the memory bandwidth, the cache or the disk that a
+neighbour takes: those spoil a time and nobody tells. What a line leaves running
+counts as outside, and is stopped at its end (what --setup leaves, at the end of
+the repetition). /proc counts hundredths of a second: a line that takes less than
+a tenth or two has no outside to trust.
+
+It writes no file and throws away what the lines print, unless one fails. Exit
+status: 1 when a line fails, 3 when there were not enough clean repetitions, and
+130 after a Ctrl-C, which stops all that it launched and shows what there is."""
+
+
+def after_run(argv: list[str]) -> list[str]:
+    """The command of `run`: all that follows, or what follows a --. Empty when there is none, or an option before it."""
+    words = argv[1:]
+    if words[:1] == ["--"]:
+        return words[1:]
+    return [] if words and words[0].startswith("-") else words
+
+
 def arguments(argv: list[str]) -> argparse.Namespace:
+    if argv[:1] == ["run"] and after_run(argv):    # argparse would take a part of it, and it takes longer than all the rest
+        return argparse.Namespace(command="run", words=after_run(argv))
     ap = argparse.ArgumentParser(prog="claude-meter", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
-    commands = ap.add_subparsers(dest="command", metavar="report | resources | ingest | sample | status")
+    commands = ap.add_subparsers(dest="command", metavar="report | resources | ingest | sample | status | run | bench")
     r = commands.add_parser("report", help="what was used in a range (the default)", allow_abbrev=False)
     r.add_argument("--by", type=key_list, default=["project"], metavar="KEYS", help=f"one or more, with commas, of {', '.join(KEYS)}")
     r.add_argument("--since", default="7d", metavar="T", help="from when (7d): see claude-meter --help")
@@ -3062,6 +3697,22 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     i.add_argument("--json", action="store_true", help="print JSON instead of text")
     s = commands.add_parser("status", help="the state of the ledger", allow_abbrev=False)
     s.add_argument("--json", action="store_true", help="print JSON instead of text")
+    h = commands.add_parser("run", help="run a command that yields to everything else", usage="claude-meter run [--] COMMAND [ARG...]", description=RUN,
+                            formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    b = commands.add_parser("bench", help="how long one or two lines of shell take, and what can be believed of it", description=BENCH,
+                            formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    b.add_argument("--a", type=filled, required=True, metavar="LINE", help="a line of shell")
+    b.add_argument("--b", type=filled, metavar="LINE", help="another one, to compare with it")
+    b.add_argument("--setup", type=filled, metavar="LINE", help="run before every repetition, and not measured")
+    b.add_argument("--reps", type=from_(1), default=10, metavar="N", help="clean repetitions of each (10)")
+    b.add_argument("--warmup", type=natural, default=1, metavar="N", help="repetitions before those, thrown away (1)")
+    b.add_argument("--retries", type=natural, default=3, metavar="N", help="how many times a dirty one is done again (3)")
+    b.add_argument("--max-outside", type=cores_of, default=2.0, metavar="CORES", help="what the rest of the machine may use (2)")
+    b.add_argument("--wait", type=patience_of, default=600, metavar="T", help="the most to wait for a quiet machine, in all: 90s, 10m or 1h (10m)")
+    b.add_argument("--json", action="store_true", help="print JSON instead of text")
+    if argv[:1] == ["run"]:
+        h.parse_args(argv[1:])    # --help, or an error
+        h.error("it needs a command")
     if not argv or argv[0] not in (*commands.choices, "-h", "--help", "-V", "--version"):
         argv = ["report", *argv]
     return ap.parse_args(argv)
@@ -3112,14 +3763,21 @@ def dumps(data: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     if sys.stdout is None:    # it is closed: the same as with > /dev/null
         sys.stdout = open(os.devnull, "w")
-    os.umask(0o077)
+    mask = os.umask(0o077)
     a = arguments(sys.argv[1:] if argv is None else argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")    # a terminal that cannot write a character shows a ?
     C.on = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-    places = Places()
+    places, code = Places(), 0
     try:
-        text = run(a, places)
+        if a.command in ("run", "bench"):    # what they start gets that of whoever called
+            os.umask(mask)
+        if a.command == "run":
+            return launch(places, a.words)
+        if a.command == "bench":
+            text, code = bench(a, Host(places), random.Random())
+        else:
+            text = run(a, places)
     except Problem as e:
         print(f"claude-meter: {plain(str(e))}", file=sys.stderr)
         return e.code
@@ -3131,7 +3789,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if text is not None:
         print(text)
-    return 0
+    return code
 
 
 if __name__ == "__main__":

@@ -1193,7 +1193,7 @@ class Report(Case):
                     "outside_the_ledger", "ambiguous_handoff_ids", "lines_lost", "fields_ignored", "last_read", "refreshed", "note"}
         report = {"schema", "version", "usd_is", "range", "by", "filters", "sort", "rows", "more", "total", "coverage"}
         status = {"schema", "version", "ledger", "bytes", "responses", "first_response", "last_response", "sessions", "projects", "accounts",
-                  "last_read", "timer", "cleanup_days", "late"}
+                  "last_read", "timer", "cleanup_days", "late", "sampler_running", "first_sample", "last_sample", "sample_rows"}
         start = int(START.timestamp())
         self.readings("work", *((start + day * 86400 + 3600, day + 2, start + 60 * 86400) for day in (-1, 0, 1, 2)))
         for by, more in (("project", ()), ("folder", ()), ("account", ()), ("model", ()), ("day", ()), ("week", ()), ("session", ("project", "chain", "start", "end")),
@@ -1214,6 +1214,7 @@ class Report(Case):
         self.assertEqual(set(self.ingest()), {"schema", "read", "unchanged", "unreadable", "new", "updated", "lines_lost", "fields_ignored", "seconds"})
         text = (ROOT / "README.md").read_text().partition("### The JSON")[2].partition("\n## ")[0]
         parts = re.split(r"(?m)^\*\*(?=`|A row)", text)[1:]
+        parts = [*parts[:3], parts[-1]]    # those of `resources`, between them, have their own test
         self.assertEqual([set(re.findall(r"(?m)^\| `(\w+)` \|", part)) for part in parts], [report, total, coverage, status])
 
     def test_every_key(self):

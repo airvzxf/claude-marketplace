@@ -2877,7 +2877,8 @@ def render_resources(data: dict, places: Places, width: int, now: float) -> str:
         if not any(cells[-1] for cells in names):
             heads, names = by, [cells[:-1] for cells in names]
         cells = [[*cells, *(f(row) for f in columns.values())] for cells, row in zip(names, rows)]
-        head, *lines_ = table([*heads, *columns], cells, len(heads), width, tuple(columns)[:2:-1], 19)    # a moment is whole
+        least = 27 if any(row["shared"] for row in rows) else 19    # a moment is whole, and so are the two of a shared cgroup
+        head, *lines_ = table([*heads, *columns], cells, len(heads), width, tuple(columns)[:2:-1], least)
         out.append(C.w("90", head))
         for row, line in zip(rows, lines_):
             out.append(line)

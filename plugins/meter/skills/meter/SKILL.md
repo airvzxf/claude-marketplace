@@ -1,15 +1,18 @@
 ---
 name: meter
-description: Ask the local ledger of Claude Code usage (claude-meter) how many tokens, how much money at API prices, or about which percent of the weekly limit something used. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts. Not for what is left of the limits right now, and it does not know CPU, RAM, disk or network yet.
+description: Ask the local ledger of what Claude Code uses (claude-meter). Tokens, money at API prices, or about which percent of the weekly limit something used; and the CPU, RAM and disk of each session. Use when the user asks what a project, a folder, a session (this one too), a handoff or its whole chain, an account or a model used or cost, which one used the most, how the usage went by day or week, or to compare two ranges of dates, also older than the 30 days Claude Code keeps its transcripts; and when they ask which sessions use the CPU or the disk hard, whether a session is usually relaxed or intense, its peaks, how much RAM or swap it takes, or which project used the most of this laptop. Not for what is left of the limits right now, and it does not know the network.
 ---
 
 # What was used, by whom and when
 
-`claude-meter report --json` first reads the transcripts that changed (a few seconds at most, except the first time) and
-then answers. Run it as it is, one command per call and nothing around it: Claude Code finds the commands of its plugins,
-and a command with `||`, `;` or `$(...)` can be refused. Only after a `command not found`, call it by its path,
-`${CLAUDE_SKILL_DIR}/../../bin/claude-meter`.
+Two commands answer: `claude-meter report --json` for tokens, money and percent of the limit, and `claude-meter
+resources --json` for CPU, RAM, swap and disk. The first one reads the transcripts that changed (a few seconds at most,
+except the first time) and then answers; the second one only answers. Run it as it is, one command per call and nothing
+around it: Claude Code finds the commands of its plugins, and a command with `||`, `;` or `$(...)` can be refused. Only
+after a `command not found`, call it by its path, `${CLAUDE_SKILL_DIR}/../../bin/claude-meter`.
 Do not parse the transcripts yourself: they repeat each response several times, and the old ones are gone.
+
+## Tokens, money and limits
 
 | The user asks | Run `claude-meter report --json` with |
 |---|---|
@@ -23,13 +26,29 @@ Do not parse the transcripts yourself: they repeat each response several times, 
 | which percent of the subscription each account or project used | `--since 7d --by account`, `--since 7d --by project,account` |
 | one week against another | `--by week --since 2026-12-14`, or one command per range |
 
-`--by` takes `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`, one or several with commas.
+Here `--by` takes `project`, `folder`, `session`, `chain`, `account`, `model`, `day` and `week`, one or several with commas.
 `--since` and `--until` take `90m`, `2h`, `2d`, `1w`, `today`, `yesterday`, `monday`, a date, `"2026-12-20 18:00"`, and
 `--since all`. A day in `--until` counts whole: "until the 15th" is `--until 2026-12-15`, not the 16th. Without them it is
 the last 7 days. `claude-meter report --help` has the rest. An error of a filter (exit
 status 2) says on standard error what is wrong with it.
 
-## How to tell it
+## CPU, RAM and disk
+
+| The user asks | Run `claude-meter resources --json` with |
+|---|---|
+| which sessions use the CPU or the disk hard in the last 2 days, and in the last 2 hours | `--since 2d`, and then `--since 2h` (two commands); `--sort disk` for the disk |
+| which of the sessions that are open now can get in the way of something | `--live --since 2h` |
+| is this session usually relaxed or intense, and its peaks | `--session ${CLAUDE_SESSION_ID} --since all` |
+| when it was intense | `--session ${CLAUDE_SESSION_ID} --by hour --sort intense` |
+| which project used the most of the laptop | `--since 7d --by project` |
+| the last minutes in detail | `--since 10m --by session,sample --top 0` |
+
+Here `--by` takes `session`, `project`, `chain`, `hour`, `day`, `week`, `minute` and `sample` (each 10 seconds), never
+an account, a model or a folder. The times are written as above, and without them it is the last 2 days. `--sort` is
+`cpu`, `peak`, `intense`, `ram`, `disk` or `time`. A session that opened less than a minute ago is not there yet.
+`claude-meter resources --help` has the rest.
+
+## How to tell the tokens and the money
 
 - Always say the range, and what `coverage` says that limits the answer: since when there is data
   (`starts_before_data`), responses with no price, usage outside the ledger, `lines_lost`, a `note`. `more` is how many
@@ -45,3 +64,26 @@ status 2) says on standard error what is wrong with it.
   claude.ai): tell it apart, with how many `days` it was worked out over, and never share it out. Null is that nobody knows.
 - The numbers count every request of a session, its subagents too, and most of the tokens are cache reads, which cost far
   less than the rest: compare by `usd` or by `output`, not by the sum of the tokens.
+
+## How to tell the CPU, the RAM and the disk
+
+- Say the range and how much of it was observed (`coverage.observed_seconds` of `range_seconds`): the data starts the
+  day that the sampler was turned on (`first_sample`), and nothing tells what came before. When there is none,
+  `coverage.note` says how to turn it on: tell the user, and do not turn it on yourself unless they ask.
+- `class` is the short answer to "relaxed or intense": it is of the minutes when the session worked (`p50_cores`,
+  `p95_cores`), and `active_percent` says how much of the time that was. Under 1 core is relaxed, over 4 intense
+  (`thresholds`).
+- `peak_cores` is of 10 seconds: a high one alone does not make a session intense. For what bothers others look at
+  `intense_seconds`, `longest_intense_seconds` and `disk_hard_seconds`. When `peak_is_lower_bound` is true, say "at
+  least".
+- `share_of_used_percent` is of what the whole machine used. `machine.other_programs_percent` is of no session: a
+  browser, for example.
+- Give the RAM (`ram_max_bytes`) with the swap beside it: a quiet session has almost all of its memory there.
+- A row with `shared` is of several sessions that nobody can tell apart: never split it, nor give it to one of them. For
+  a session in `wide_sessions`, its figures can include other programs of its terminal. Null is that nobody knows, not
+  0.
+- With `--session`, `counted_inside` says in which session it was counted: what a session launches counts for that one.
+- `live` says whether it is open now, and `last_observed` when it was last seen: what is closed gets in nobody's way.
+- These figures are to tell the user. Never write to another session, stop it, or change a priority or a limit because
+  of them, unless the user tells you to do exactly that.
+- What a session uses of the network, or of a GPU, is not known here.

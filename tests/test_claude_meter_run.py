@@ -109,7 +109,8 @@ class Run(Case):
         scope = bus.pop(8)
         self.assertRegex(scope, rf"\Aclaudeheavy-run-{self.pid}-[0-9a-f]{{8}}\.scope\Z")
         self.assertEqual(bus, ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
-                               "ssa(sv)a(sa(sv))", "fail", "3", "PIDs", "au", "1", str(self.pid), "Slice", "s", inner, "CollectMode", "s", "inactive-or-failed", "0"])
+                               "ssa(sv)a(sa(sv))", "fail", "4", "PIDs", "au", "1", str(self.pid), "Slice", "s", inner, "CollectMode", "s", "inactive-or-failed",
+                               "IOAccounting", "b", "true", "0"])
 
     def test_what_is_ready_is_not_asked_again(self):
         self.seen()

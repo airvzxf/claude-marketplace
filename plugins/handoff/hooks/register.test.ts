@@ -1,6 +1,7 @@
 import type { On, SessionRateLimit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { CHANGED_NOTE, FORCED_RULE } from './quota'
+import { bind, bookText, gather } from './book'
 import { register, resume } from './register'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
@@ -229,6 +230,135 @@ test('the tool call that writes the handoff gets the facts of the one it claimed
   expect(files[`${FOLDER}/20261221-120000-bbbbbbbb.md`]).toContain(
     '## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] Una vieja.\n- F2 [2026-12-21 bbbbbbbb] Una nueva.\n\n## Pitfalls')
   expect(await write()).toEqual([])
+})
+
+const books = { options: { factBook: true } }
+const OLD = '20261220-120000-aaaaaaaa'
+const MINE = '20261221-120000-bbbbbbbb'
+const BOOK = `${FOLDER}/facts/${MINE}.md`
+/** Two facts, one of a topic, of a session that had books. */
+const FIRST = '# Before\n\n## Lasting facts\n- {red} La caja no tiene red.\n- Israel firma los commits.\n- topic red: red, internet\n'
+
+/** The folder of the session `bbbbbbbb`, with files that change; `kept` says what a write leaves in one: undefined, it fails. */
+function bookWorld (on: On, files: Record<string, string>, kept: (path: string, text: string) => string | undefined = (_, text) => text) {
+  const logs: string[] = []
+  const writes: string[] = []
+  const put = async (path: string, text: string) => {
+    const left = kept(path, text)
+    if (left === undefined) throw new Error('EROFS')
+    await Promise.resolve() // a write takes a while: another call may go on meanwhile
+    writes.push(path)
+    files[path] = left
+  }
+  on('fs.write', async (_, e) => {
+    await put(e.path, String(e.text))
+    return { value: undefined } as never
+  })
+  on('fs.rename', async (_, e) => {
+    await put(e.to, files[e.from]!)
+    delete files[e.from]
+    return { value: undefined }
+  })
+  on('session.id', () => ({ value: 'bbbbbbbb-0000' }))
+  world(on, {}, logs, '/work/app', files)
+  return { logs, writes }
+}
+/** A handoff that leaves two of its four facts in its book, the book, and the handoff as it would be without it. */
+async function shortHandoff () {
+  const name = `${OLD}.md`
+  const before = `# Goal\n\n## Lasting facts\n${[1, 2, 3].map(i => `- F${i} [2026-12-18 77777777] Dato ${i}.\n`).join('')}- F4 [2026-12-18 77777777] Israel firma.\n`
+  const source = await gather('20261219-100000-99999999.md', before, FOLDER, async () => undefined)
+  const first = bind({ name: 'x-99999999.md', text: '# Goal\n\n## Lasting facts\n- topic a: palabra\n- tag F1-F2: a\n', folder: FOLDER, sources: [source], own: undefined, stamp: '2026-12-19 99999999' })
+  const again = await gather('x-99999999.md', first.text, FOLDER, async () => bookText(first.book!, FOLDER))
+  const bound = bind({ name, text: '# Goal\n', folder: FOLDER, sources: [again], own: undefined, stamp: '2026-12-20 aaaaaaaa' })
+  return { handoff: bound.text, book: await bookText(bound.book!, FOLDER), whole: before }
+}
+/** The notes after a tool call of a session that may have written its handoff. */
+const wrote = async ($: any, session = 'bbbbbbbb') => (await $.classic.PostToolUse({
+  tool_name: 'Bash', tool_input: {}, tool_response: '', tool_use_id: 't', session_id: `${session}-0000`
+})).additionalContext ?? [] as string[]
+/** The first session writes its handoff with its book, and the second one claims it and writes its own. */
+async function secondSession ($: any, files: Record<string, string>, mine: string) {
+  files[`${FOLDER}/${OLD}.md`] = FIRST
+  await wrote($, 'aaaaaaaa')
+  files[`${FOLDER}/archive/${OLD}.claimed-bbbbbbbb.md`] = files[`${FOLDER}/${OLD}.md`]!
+  delete files[`${FOLDER}/${OLD}.md`]
+  files[`${FOLDER}/${MINE}.md`] = mine
+}
+
+test('with `factBook`, the handoff holds the facts of its next step, and its book all of them; doing it again changes nothing', books, async ($, on) => {
+  const files: Record<string, string> = {}
+  const { writes } = bookWorld(on, files)
+  await secondSession($, files, '# Go on\n\n## Lasting facts\n- Una nueva.\n')
+  const [note] = await wrote($)
+  expect(note).toContain(`2 carried, 1 new (F3), 0 retired. All of them are word for word in its book, ${BOOK}; the handoff holds the 2 that its next step needs.`)
+  expect(files[`${FOLDER}/${MINE}.md`]).toContain('## Lasting facts\n- F2 [2026-12-20 aaaaaaaa] Israel firma los commits.\n- F3 [2026-12-21 bbbbbbbb] Una nueva.\n\n### Facts in the book\n')
+  expect(files[BOOK]).toContain('## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] La caja no tiene red.\n- F2 [2026-12-20 aaaaaaaa] Israel firma los commits.\n- F3 [2026-12-21 bbbbbbbb] Una nueva.\n')
+  expect(Object.keys(files).filter(path => path.endsWith('.tmp'))).toEqual([])
+  const before = { ...files }
+  writes.length = 0
+  expect(await wrote($)).toEqual([])
+  expect([files, writes]).toEqual([before, []])
+})
+
+test('with `factBook`, two calls that end at once do the work once, one after the other', books, async ($, on) => {
+  const files: Record<string, string> = {}
+  bookWorld(on, files)
+  await secondSession($, files, '# Go on\n\n## Lasting facts\n- Una nueva.\n')
+  const notes = await Promise.all([wrote($), wrote($)])
+  expect(notes.map(list => list.length)).toEqual([1, 0])
+})
+
+test('with `factBook`, a book that cannot be written leaves the whole list in the handoff, and the model hears why', books, async ($, on) => {
+  const files: Record<string, string> = {}
+  let isBroken = false
+  bookWorld(on, files, (path, text) => isBroken && path.includes('/facts/') ? undefined : text)
+  await secondSession($, files, '# Go on\n\n## Lasting facts\n- {red} Una nueva.\n')
+  isBroken = true
+  const [note] = await wrote($)
+  expect(note).toContain('The whole list is in the handoff, without a book: it could not be written (')
+  expect(files[`${FOLDER}/${MINE}.md`]).toBe('# Go on\n\n## Lasting facts\n- F1 [2026-12-20 aaaaaaaa] La caja no tiene red.\n- F2 [2026-12-20 aaaaaaaa] Israel firma los commits.\n- F3 [2026-12-21 bbbbbbbb] {red} Una nueva.\n')
+  expect(BOOK in files).toBe(false)
+  expect(await wrote($)).toEqual([])
+  // Once it can be written, the topics that the model gave are still there.
+  isBroken = false
+  expect((await wrote($))[0]).toContain(`word for word in its book, ${BOOK}`)
+  expect(files[BOOK]).toContain('- F3: red (given by this session)\n')
+})
+
+test('with `factBook`, a book that is not read back as it was written is not trusted', books, async ($, on) => {
+  const files: Record<string, string> = {}
+  bookWorld(on, files, (path, text) => path === BOOK ? text.slice(0, -30) : text)
+  await secondSession($, files, '# Go on\n\n## Lasting facts\n- Una nueva.\n')
+  expect((await wrote($))[0]).toContain('what was read back is not what was written')
+  expect(files[`${FOLDER}/${MINE}.md`]).toContain('] La caja no tiene red.\n')
+})
+
+test('without `factBook`, the facts that a claimed handoff left in its book are put back in it as soon as it is claimed', async ($, on) => {
+  const files: Record<string, string> = {}
+  const { writes } = bookWorld(on, files)
+  const claimed = `${FOLDER}/archive/${OLD}.claimed-bbbbbbbb.md`
+  const short = (await shortHandoff())
+  files[`${FOLDER}/facts/${OLD}.md`] = short.book
+  files[`${FOLDER}/archive/20261220-110000-cccccccc.claimed-dddddddd.md`] = short.handoff
+  // The command that claims it runs, and it may end in an error.
+  on('tool.call', (_, e) => {
+    if ((e as { command?: string }).command === 'mv') files[claimed] = short.handoff
+    return { result: '', text: '', isError: true } as never
+  })
+  const run = (command: string, agentId?: string) => $.tool.call({ tool: 'Bash', command, agentId } as never) as Promise<{ context?: string[] }>
+  expect((await run('ls')).context).toBe(undefined)
+  expect((await run('mv', 'a1')).context).toBe(undefined)
+  expect(files[claimed]).toBe(short.handoff)
+  expect((await run('mv')).context?.[0]).toContain(`[handoff] The plugin put back in ${claimed} the lasting facts that were only in its book: read it now`)
+  expect(files[claimed]).toBe(short.whole)
+  expect(writes).toEqual([claimed])
+  expect((await run('ls')).context).toBe(undefined)
+  // And the next handoff has the whole list, without a book.
+  files[`${FOLDER}/${MINE}.md`] = '# Go on\n'
+  expect((await wrote($))[0]).toContain('4 carried, 0 new, 0 retired. Do not copy them yourself.')
+  expect(files[`${FOLDER}/${MINE}.md`]).toContain('- F3 [2026-12-18 77777777] Dato 3.\n- F4 [2026-12-18 77777777] Israel firma.\n')
+  expect(BOOK in files).toBe(false)
 })
 
 const alone = { options: { autoContinue: true, autoDelaySeconds: 3 } }

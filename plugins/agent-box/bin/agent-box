@@ -45,9 +45,9 @@ need() { local c; for c; do command -v "$c" >/dev/null || die "needs $c, which i
 # A command that does not inherit our locks, which stay ours. What it leaves running, such as the daemon that git starts
 # for `credential.helper=cache`, would hold them for as long as it lives.
 turn='' lock=''
-# Of `run`: the file with the task, the session, what makes the box yield the CPU, what ends it in time, its process and how
-# that ended.
-TASK='' SID='' YIELD=() LIMIT=() CHILD='' ENDED=0
+# Of `run`: the file with the task, the session, what ends the box in time, what makes it yield the CPU, its process and how
+# that ended. The limit goes first: behind the other it would yield too, and be late to end a box on a full machine.
+TASK='' SID='' LIMIT=() YIELD=() CHILD='' ENDED=0
 unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
 # before git returns: left in the background, it would still write there after this command ends.
@@ -427,9 +427,9 @@ srt_box() {
   if [ ${#YIELD[@]} -gt 0 ]; then
     # With these of the host it finds systemd and its session. `env` takes them back, and the PWD of the shell it starts in.
     for x in "${host[@]}"; do export "${x?}"; done
-    YIELD+=(env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS -u CLAUDE_CODE_SESSION_ID -u PWD "HOME=$HOME_IN")
+    YIELD+=(/usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS -u CLAUDE_CODE_SESSION_ID -u PWD "HOME=$HOME_IN")
   fi
-  exec "${YIELD[@]}" "${LIMIT[@]}" "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")"
+  exec "${LIMIT[@]}" "${YIELD[@]}" "$srt" -s "$W/srt.json" -c "$(printf '%q ' "${COMMAND[@]}")"
 }
 
 run_podman() {
@@ -447,7 +447,7 @@ run_podman() {
 
 # shellcheck disable=SC2317,SC2329  # launch calls it
 podman_box() {
-  exec "${YIELD[@]}" "${LIMIT[@]}" podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL \
+  exec "${LIMIT[@]}" "${YIELD[@]}" podman run --rm --init --tz=local --userns=keep-id --cap-drop=ALL \
     --security-opt=no-new-privileges --name "agent-box-$BOX" -w "$REPO" "${args[@]}" "$IMAGE" "${COMMAND[@]}"
 }
 

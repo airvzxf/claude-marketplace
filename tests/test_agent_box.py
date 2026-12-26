@@ -740,11 +740,13 @@ class Command(CommandCase):
         self.fake("timeout", 'shift 3; exec /usr/bin/timeout -k 1 50 "$@"')
         podman = self.bin / "podman"
         podman.write_text(podman.read_text().replace("\n", '\necho "$*" >> "$FLAGS.all"\n', 1))
+        calls = self.tmp / "flags.all"
         for yields, kind in product((False, True), ("srt", "podman")):
             with self.subTest(kind, yields=yields):
                 self.meter(yields)
                 started = self.box.parent.parent / kind / "home/open"
                 started.unlink(missing_ok=True)
+                calls.write_text("")
                 p = subprocess.Popen([str(COMMAND), "run", kind, str(self.task)], cwd=self.clone, env=self.env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertTrue(self.wait_for(started.exists), "it did not start")
@@ -760,7 +762,8 @@ class Command(CommandCase):
                 self.assertTrue(self.wait_for(lambda: not self.running("/lib/bridge.py")), "the bridge goes on")
                 self.assertEqual(self.running("/bin/inside"), [])
                 self.assertEqual(len(self.meter_calls()), 2 * yields)
-        self.assertRegex((self.tmp / "flags.all").read_text(), r"(?m)^rm --force --time 0 --ignore agent-box-podman-\d+$")
+                removed = re.findall(r"(?m)^rm --force --time 0 --ignore agent-box-podman-\d+$", calls.read_text())
+                self.assertEqual(len(removed), kind == "podman")
 
     def meter(self, there=True, old=False):
         """A `claude-meter` that writes down its calls and becomes the command. It starts in a shell, as the real one,
@@ -790,11 +793,11 @@ os.execvp(sys.argv[3], sys.argv[3:])
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def yielding_boxes(self):
-        """Boxes with a task, whose program writes down its arguments, its variables as the kernel has them, and the pid
-        of its `timeout`; and what a session has in its environment, with two keys."""
+        """Boxes with a task, whose program writes down its arguments, its variables as the kernel has them, its pid and
+        the name of its parent; and what a session has in its environment, with two keys."""
         self.task_boxes("""echo '{"result": "ok", "is_error": false}'""")
         note = (f'printf "%s\\0" "$@" > "{self.tmp}/got.args"; cat "/proc/$$/environ" > "{self.tmp}/got.env"; '
-                f'echo "$PPID" > "{self.tmp}/got.parent"\n')
+                f'echo "$$ $(cat "/proc/$PPID/comm")" > "{self.tmp}/got.process"\n')
         for name, first in (("srt", ""), ("podman", '[ "$1" = run ] || exit 0\n')):
             path = (self.bin / name).resolve()
             path.write_text(path.read_text().replace("\n", f"\n{first}{note}", 1))
@@ -827,7 +830,8 @@ os.execvp(sys.argv[3], sys.argv[3:])
                 _, (words, given, pid) = self.meter_calls()
                 self.assertEqual(words[:2], ["run", "--"])
                 self.assertEqual({x: given.get(x) for x in ("HOME", *self.host)}, {"HOME": str(self.home), **self.host})
-                self.assertEqual(int((self.tmp / "got.parent").read_text()), pid, "the pid of timeout is another")
+                # It became the box, below a `timeout` that does not yield.
+                self.assertEqual((self.tmp / "got.process").read_text(), f"{pid} timeout\n")
                 self.assertEqual([x for x in words if "key-1" in x or "token-1" in x], [])
                 if kind == "srt":
                     self.assertEqual(env["HOME"], str(self.box.parent / "home"))

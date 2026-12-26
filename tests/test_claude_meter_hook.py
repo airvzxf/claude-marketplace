@@ -235,8 +235,15 @@ class Reserved(unittest.TestCase):
         self.reserve(disk=40_000_000)
         self.window("1\n", "8:0 rbps=40000000 wbps=40000000 riops=max wiops=max\n")
         self.assertEqual(self.said(), f"{start}Meanwhile this window gets only the CPU that nobody else wants and has its disk capped at 40 MB/s. {rest}")
-        self.window("0\n", "8:0 rbps=max wbps=max riops=max wiops=max\n")
-        self.assertEqual(self.said(), start + rest)
+        for own in ("wbps=max", "wbps=4000000", "wbps=400000000", "wbps=140000000", "wbps=10000000", "riops=40000000", "wiops=40000000"):    # one that it had, and keeps
+            self.window("0\n", f"8:0 rbps=max {own} x=max\n")
+            self.assertEqual(self.said(), start + rest, own)
+        self.window("0\n", "8:0 rbps=max wbps=10000000 riops=max wiops=max\n259:0 rbps=40000000 wbps=max riops=max wiops=max\n")
+        self.assertIn("this window has its disk capped at 40 MB/s", self.said())
+        for odd in (None, "40000000", "(", [40000000], True, 4.0):
+            self.reserve(disk=odd)
+            self.assertEqual(self.said(), start + rest, odd)
+        self.reserve(disk=40_000_000)
         self.assertEqual(json.loads(self.raw())["hookSpecificOutput"]["additionalContext"].partition(" from now. ")[0], start.partition(" from now. ")[0])    # the whole, in this machine
 
     def test_its_window_is_told_by_the_kernel(self):

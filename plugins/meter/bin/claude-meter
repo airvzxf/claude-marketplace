@@ -3586,10 +3586,15 @@ ALONE = {"same_window": "in the window that opens it", "same_terminal": "in the 
          "not_named": "--only does not name it"}
 
 
+def app_slice() -> str:
+    """The cgroup that the windows of this user are in, and a game too."""
+    return f"{outer_slice().rpartition('/')[0]}/app.slice"
+
+
 def window_of(path: str | None) -> str | None:
     """The cgroup of the window that a cgroup is in: the child of app.slice. An idle weight only counts against what is beside
     it, and a game is another child of app.slice. None when it is in none that systemd can lower."""
-    top = f"{outer_slice().rpartition('/')[0]}/app.slice/"
+    top = f"{app_slice()}/"
     name = path[len(top):].partition("/")[0] if path and path.startswith(top) else ""
     return top + name if re.fullmatch(r"[^-].*\.(?:scope|service|slice)", name) and name.isprintable() else None
 
@@ -3625,22 +3630,37 @@ def sharing(places: Places, sessions: list[Session], order: dict) -> tuple[dict[
 # ---------------------------------------------------------------- reserve: the units
 
 CPU, DISK = "CPUWeight", ("IOReadBandwidthMax", "IOWriteBandwidthMax")
+# systemd keeps these four together for each name of a disk, and /dev/sda is not the name that a reservation uses. When it is
+# over, that other name stays, without a cap, and the kernel gets it last: so a unit that has any of them keeps its own.
+CAPS = (*DISK, "IOReadIOPSMax", "IOWriteIOPSMax")
+KEEPS = "it keeps the cap that it had"
 
 
-def had(name: str, wanted: dict) -> dict | None:
-    """What a unit has now of the properties that it is going to get, in the words of systemd. None when there is no such unit."""
-    said, why = told(ASKING, "systemctl", "--user", "show", *(x for p in ("LoadState", *wanted) for x in ("-p", p)), name)
+def had(name: str, asked) -> dict | None:
+    """What a unit has now of some properties, in the words of systemd: one for its weight, and a list of each kind of cap. None
+    when there is no such unit."""
+    said, why = told(ASKING, "systemctl", "--user", "show", *(x for p in ("LoadState", *asked) for x in ("-p", p)), name)
     if why:
         raise Unable(why)
     found = [line.partition("=")[::2] for line in said.splitlines()]
     if ("LoadState", "not-found") in found:
         return None
-    values = {p: sorted(value for key, value in found if key == p) for p in wanted}
-    for p, texts in values.items():
-        good = r"\[not set\]|idle|\d{1,5}" if p == CPU else r"/\S+ (?:\d{1,20}|infinity)"
-        if p == CPU and len(texts) != 1 or not all(re.fullmatch(good, x, re.A) for x in texts):
-            raise Unable(f"nobody could give back what systemd says that it has: {', '.join(texts) or 'nothing'} as its {p}")
-    return {p: texts[0] if p == CPU else texts for p, texts in values.items()}
+    values = {p: [value for key, value in found if key == p and value] for p in asked}
+    if CPU in values:
+        weight = ", ".join(values[CPU])
+        if not re.fullmatch(r"\[not set\]|idle|\d{1,5}", weight, re.A):
+            raise Unable(f"nobody could give back what systemd says that it has: {weight or 'nothing'} as its {CPU}")
+        values[CPU] = weight
+    return values
+
+
+def keeps_own(name: str) -> bool | None:
+    """Whether a unit has a cap of a disk already, which a reservation leaves to it. None when systemd does not say."""
+    try:
+        found = had(name, CAPS)
+    except Unable:
+        return None
+    return None if found is None else any(found.values())
 
 
 def setting(values: dict) -> list[str]:
@@ -3655,6 +3675,17 @@ def real_disks(places: Places) -> list[str]:
     return [e.name for e in entries(places.blocks) if DEVICE.fullmatch(e.name) and device_kind(places, e.name) == "disk"]
 
 
+def is_idle(folder: str) -> bool:
+    """Whether the kernel gives a cgroup only the CPU that nobody else wants."""
+    return (small(f"{folder}/cpu.idle") or "").strip() == "1"
+
+
+def caps_in(folder: str) -> dict[str, dict[str, str]]:
+    """The caps that the kernel has in a cgroup, by device."""
+    rows = [line.split() for line in (small(f"{folder}/io.max") or "").splitlines()]
+    return {row[0]: dict(word.split("=", 1) for word in row[1:] if "=" in word) for row in rows if row}
+
+
 class Held:
     """A unit that a reservation changes."""
 
@@ -3663,15 +3694,35 @@ class Held:
         self.before: dict | None = None    # asked once, before it is changed: later, it would be what the reservation gave it
         self.sessions: list[Session] = []
         self.tries, self.took, self.why = 0, None, None    # took: None until it is known
+        self.own = False    # whether its disk keeps a cap that it had
+
+    def ask(self) -> str | None:
+        """Ask what it had, before it is changed. Why nobody can tell."""
+        disk = DISK[0] in self.wanted
+        try:
+            found = had(self.name, [*([CPU] if CPU in self.wanted else []), *(CAPS if disk else ())])
+        except Unable as e:
+            return str(e)
+        if found is None:
+            return "systemd knows no such unit"
+        self.own = disk and any(found[p] for p in CAPS)
+        if self.own:
+            self.wanted = {p: value for p, value in self.wanted.items() if p not in DISK}
+        self.before = {p: found[p] for p in self.wanted}
+        return None
+
+    def capped(self) -> bool | None:
+        """Whether its disk has the cap of the reservation. None when that is not known, or when there is none."""
+        return False if self.own else True if self.took and DISK[0] in self.wanted else None
 
     def lacks(self, places: Places) -> str | None:
         """What the kernel does not have of what the unit was given. None when it has all, or when nothing is in it."""
         folder = f"{places.cgroups}{self.path}"
         if not os.path.isdir(folder):
             return None
-        if CPU in self.wanted and (small(f"{folder}/cpu.idle") or "").strip() != "1":
+        if CPU in self.wanted and not is_idle(folder):
             return "systemd said yes, and its CPU does not yield"
-        caps = {words[0]: dict(w.split("=", 1) for w in words[1:] if "=" in w) for words in map(str.split, (small(f"{folder}/io.max") or "").splitlines()) if words}
+        caps = caps_in(folder)
         for cap in self.wanted.get(DISK[0], ()):
             device, rate = cap.removeprefix("/dev/block/").split(" ")
             got = [whole(caps.get(device, {}).get(name)) for name in ("rbps", "wbps")]
@@ -3684,7 +3735,8 @@ class Held:
 
 STATE = 1                     # version of the file of a reservation
 A_SESSION = {"session": (str,), "project": (str, type(None)), "pid": (int,)}
-A_UNIT = {"unit": (str,), "sessions": (list,), "lowered": (bool, type(None)), "why_not": (str, type(None)), "before": (dict, type(None))}
+A_UNIT = {"unit": (str,), "sessions": (list,), "lowered": (bool, type(None)), "why_not": (str, type(None)),
+          "disk_capped": (bool, type(None)), "before": (dict, type(None))}
 A_RESERVATION = {"why": (str,), "start": (int, float), "end": (int, float), "holder": (dict,), "session": (str, type(None)), "project": (str, type(None)),
                  "disk": (int, type(None)), "disks": (list,), "only": (list,), "windows": (list,), "run": (dict, type(None)), "left_alone": (list,)}
 
@@ -3787,7 +3839,7 @@ class Keeper:
 
     def write_state(self) -> None:
         def about(u: Held) -> dict:
-            return {"unit": u.name, "sessions": [person(self.places, s) for s in u.sessions], "lowered": u.took, "why_not": u.why, "before": u.before}
+            return {"unit": u.name, "sessions": [person(self.places, s) for s in u.sessions], "lowered": u.took, "why_not": u.why, "disk_capped": u.capped(), "before": u.before}
 
         units = {path: about(u) for path, u in self.units.items()}
         run = units.pop(outer_slice(), None)
@@ -3801,12 +3853,9 @@ class Keeper:
 
     def lower(self, unit: Held) -> str | None:
         """Change a unit, once the script knows how to undo it. Why it could not be."""
-        try:
-            unit.before = unit.before or had(unit.name, unit.wanted)
-        except Unable as e:
-            return str(e)
-        if unit.before is None:
-            return "systemd knows no such unit"
+        why = unit.ask() if unit.before is None else None
+        if why or not unit.wanted:
+            return why or KEEPS
         self.write_undo()
         return ask(ASKING, "systemctl", "--user", "set-property", "--runtime", unit.name, *setting(unit.wanted))
 
@@ -3828,7 +3877,7 @@ class Keeper:
             unit.why = self.lower(unit)
             if unit.why is None:
                 given.append(unit)
-            elif unit.tries >= TRIES:
+            elif unit.tries >= TRIES or not unit.wanted:
                 unit.took = False
         until = time.monotonic() + TAKING
         while any(unit.lacks(self.places) for unit in given) and time.monotonic() < until:    # systemd answers before it does it
@@ -3989,8 +4038,11 @@ def open_reservation(a: argparse.Namespace, places: Places) -> dict:
     if a.disk and not disks:
         raise Problem("nothing was reserved: there is no real disk here for --disk to cap")
     if a.dry_run:
-        return {**order, "windows": [{"unit": path.rpartition("/")[2], "sessions": [person(places, s) for s in group], "lowered": None, "why_not": None}
-                                     for path, group in windows.items()], "run": None, "left_alone": [{**person(places, s), "why": why} for s, why in alone]}
+        own = {name: keeps_own(name) for name in [OUTER, *(path.rpartition("/")[2] for path in windows)]} if a.disk else {}
+        gets = {name: None if keeps is None else not keeps for name, keeps in own.items()}
+        return {**order, "windows": [{"unit": name, "sessions": [person(places, s) for s in group], "lowered": None, "why_not": None, "disk_capped": gets.get(name)}
+                                     for name, group in ((path.rpartition("/")[2], group) for path, group in windows.items())],
+                "run": {"lowered": gets[OUTER], "why_not": KEEPS if own[OUTER] else None} if own else None, "left_alone": [{**person(places, s), "why": why} for s, why in alone]}
     try:
         with turn(places):
             if os.path.lexists(files_of(places)[1]) and service_ended(places):    # in this order: a service writes it once it runs
@@ -4007,7 +4059,8 @@ def open_reservation(a: argparse.Namespace, places: Places) -> dict:
         state = first_look(places, now if ours else None)
         ours = ours or bool(state) and state["start"] == now    # systemd did it, and was late to say so
     except KeyboardInterrupt:
-        if ours:
+        state = read_state(places) if ours else None
+        if ours and (state is None or state["start"] == now):    # systemd may not have answered yet, and the one that is there can be of another
             stop(places)
         raise
     if not ours:    # another command was faster, or systemd could not
@@ -4022,6 +4075,17 @@ def open_reservation(a: argparse.Namespace, places: Places) -> dict:
     raise Problem(f"nothing was reserved, since {failed}. " + (f"What it changed could not be undone ({left}): `claude-meter reserve --end` tries again." if left else "All is as it was."))
 
 
+def remains(places: Places, unit: dict, rate: int | None) -> str | None:
+    """What the kernel still has in a unit of a reservation that is over. None when it is nothing, or when the unit is gone."""
+    path, before = outer_slice() if unit["unit"] == OUTER else f"{app_slice()}/{unit['unit']}", unit["before"]
+    folder = f"{places.cgroups}{path}"
+    if before.get(CPU, "idle") != "idle" and is_idle(folder):
+        return "systemd gave it back, and its CPU still yields"
+    if DISK[0] in before and any(str(rate) in (cap.get("rbps"), cap.get("wbps")) for cap in caps_in(folder).values()):
+        return "systemd gave it back, and its disk still has the cap"
+    return None
+
+
 def end_reservation(places: Places) -> dict:
     """End the reservation, or undo what an earlier one left. What `reserve --end --json` prints."""
     with turn(places):
@@ -4031,16 +4095,24 @@ def end_reservation(places: Places) -> dict:
         if nothing:
             with contextlib.suppress(FileNotFoundError):    # without the script it is of nobody
                 os.unlink(files_of(places)[0])
-    units, wrong = [u for u in (*state["windows"], state["run"]) if u and u["before"]] if state and not nothing else [], []
-    for unit in units:
+    units, wrong = {u["unit"]: u for u in (*state["windows"], state["run"]) if u and u["before"]} if state and not nothing else {}, {}
+    for name, unit in units.items():
         try:
-            now = had(unit["unit"], unit["before"])
+            now = had(name, unit["before"])
         except Unable as e:
-            wrong.append({"unit": unit["unit"], "why": str(e)})
+            wrong[name] = str(e)
         else:
             if now not in (None, unit["before"]):
-                wrong.append({"unit": unit["unit"], "why": f"it has {', '.join(setting(now))}, and it had {', '.join(setting(unit['before']))}"})
-    return {"schema": 1, "version": VERSION, "ended": not nothing, "undone": not (why or wrong), "why_not": why, "units": [u["unit"] for u in units], "not_as_before": wrong}
+                wrong[name] = f"it has {', '.join(setting(now))}, and it had {', '.join(setting(unit['before']))}"
+    until = time.monotonic() + TAKING
+    while True:    # what systemd says is not enough: it can be wrong, and it answers before it does it
+        still = {name: why for name, why in ((name, remains(places, unit, state["disk"])) for name, unit in units.items() if name not in wrong) if why}
+        if not still or time.monotonic() >= until:
+            break
+        time.sleep(0.01)
+    wrong.update(still)
+    return {"schema": 1, "version": VERSION, "ended": not nothing, "undone": not (why or wrong), "why_not": why, "units": list(units),
+            "not_as_before": [{"unit": name, "why": wrong[name]} for name in units if name in wrong]}
 
 
 def render_end(data: dict) -> str:
@@ -4060,7 +4132,7 @@ def told_reservation(state: dict | None, reserved: bool, dry_run: bool, not_undo
             "start": stamp(s["start"] * 1000) if state else None, "end": stamp(s["end"] * 1000) if state else None, "left_seconds": max(0, round(s["end"] - time.time())) if state else None,
             "holder_pid": s["holder"]["pid"] if state else None, "session": s.get("session"), "project": s.get("project"),
             "disk_bytes_per_second": s.get("disk"), "disks": s["disks"], "only": s["only"],
-            "windows": [{key: w[key] for key in ("unit", "sessions", "lowered", "why_not")} for w in s["windows"]],
+            "windows": [{key: w[key] for key in ("unit", "sessions", "lowered", "why_not", "disk_capped")} for w in s["windows"]],
             "run_capped": run.get("lowered"), "run_why_not": run.get("why_not"), "left_alone": s["left_alone"]}
 
 
@@ -4074,7 +4146,8 @@ def render_reservation(data: dict, places: Places, width: int, this: bool) -> st
         return f"{tilde(places, x['project'] or UNKNOWN)} {x['session'][:8]} (pid {x['pid']})"
 
     def group(w: dict) -> str:
-        return " + ".join(map(who, w["sessions"])) + ", in one window" * (len(w["sessions"]) > 1) or f"{w['unit']}, without a session now"
+        names = " + ".join(map(who, w["sessions"])) + ", in one window" * (len(w["sessions"]) > 1) or f"{w['unit']}, without a session now"
+        return names + " (its disk keeps the cap that it had)" * (w["disk_capped"] is False)
 
     dry, disk, windows = data["dry_run"], data["disk_bytes_per_second"], data["windows"]
     rate = disk and f"{size(disk)}/s"
@@ -4088,7 +4161,9 @@ def render_reservation(data: dict, places: Places, width: int, this: bool) -> st
         out += [("33", f"  {group(w)}: {w['why_not'] or 'not yet'}") for w in windows if w not in lowered]
     if data["left_alone"]:
         out += [("", "Left alone:"), *(("", f"  {who(x)}: {ALONE.get(x['why'], x['why'])}") for x in data["left_alone"])]
-    if data["run_why_not"]:
+    if data["run_why_not"] == KEEPS:
+        out.append(("", "The disk of what goes through `claude-meter run` keeps the cap that it had."))
+    elif data["run_why_not"]:
         out.append(("33", f"What goes through `claude-meter run` has no cap of the disk: {data['run_why_not']}."))
     elif rate:
         out.append(("", f"What goes through `claude-meter run` {'gets' if dry else 'has'} the same cap, all of it together."))

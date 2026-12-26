@@ -73,7 +73,8 @@ Only when the user asks for it, in this conversation: never on your own, nor bec
 
 1. `claude-meter resources --json --live --since 2d`, and then the same with `--since 2h`. Tell which neighbours tend to be intense or
    hard on the disk, which have much of their memory in swap, and what other programs use (`machine.other_programs_percent`).
-2. `claude-meter reserve --for 2h --dry-run`, with the time that the user says, and tell what it would lower. Then the same without
+2. When they did not say how long, ask it before you open anything: it cannot be made longer.
+   `claude-meter reserve --for 2h --dry-run`, with the time that the user says, and tell what it would lower. Then the same without
    `--dry-run`, and with `--disk 40M` when one of them uses the disk hard. The windows of the others get only the CPU that nobody
    else wants, and a line tells them about it with each message.
 3. Say when it ends, since no notice comes, and that it also ends with this session. It cannot be made longer.

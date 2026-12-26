@@ -408,8 +408,8 @@ To end it: claude-meter reserve --end
 ```
 
 - **Only for you to ask for.** You open it in a terminal, or tell Claude that you are going to record. The other sessions see a line about it with each message: until when, that heavy work can wait, and that ending it is not up to them. It is an agreement between sessions that cooperate, not a lock.
-- **What it changes**, and nothing else of `meter` does: the CPU weight (`idle`) of the unit of systemd of each window with a session and, with `--disk`, a cap on what it reads and on what it writes of each disk; and that same cap on `claudeheavy.slice`, where the work of `claude-meter run` is. An idle weight only counts against what is beside it, so the unit is the one right inside `app.slice`: a whole window of Konsole with its tabs, and **all** the windows of GNOME Terminal, which are in one slice. Never the window that opens it: from GNOME Terminal, none of the others of that terminal yields, and the answer says so.
-- **How it ends**: when its time is over (from 1 minute to 12 hours, and the time that the laptop sleeps counts), with `--end`, or when what opened it closes, that terminal or that session of Claude. A service of systemd holds it, and whatever ends that service, a crash too, a small script gives back to each unit exactly what it had. If something could not be given back, `claude-meter reserve` says it, `--end` tries again, and no other reservation opens until it is done. To see it by yourself: `systemctl --user show -p CPUWeight -p IOReadBandwidthMax -p IOWriteBandwidthMax <unit>`, with a unit of `--json`, says `CPUWeight=[not set]` and nothing more for one that had nothing.
+- **What it changes**, and nothing else of `meter` does: the CPU weight (`idle`) of the unit of systemd of each window with a session and, with `--disk`, a cap on what it reads and on what it writes of each disk; and that same cap on `claudeheavy.slice`, where the work of `claude-meter run` is. One of them whose disk has a cap already, of bytes or of operations, keeps its own, and only its CPU yields: systemd would not give it back right. An idle weight only counts against what is beside it, so the unit is the one right inside `app.slice`: a whole window of Konsole with its tabs, and **all** the windows of GNOME Terminal, which are in one slice. Never the window that opens it: from GNOME Terminal, none of the others of that terminal yields, and the answer says so.
+- **How it ends**: when its time is over (from 1 minute to 12 hours, and the time that the laptop sleeps counts), with `--end`, or when what opened it closes, that terminal or that session of Claude; until then a lowered window stays so, also when its own session closes. A service of systemd holds it, and whatever ends that service, a crash too, a small script gives back to each unit exactly what it had. If something could not be given back, `claude-meter reserve` says it, `--end` tries again, and no other reservation opens until it is done. To see it by yourself: `systemctl --user show -p CPUWeight -p IOReadBandwidthMax -p IOWriteBandwidthMax <unit>`, with a unit of `--json`, says `CPUWeight=[not set]` and nothing more for one that had nothing.
 - **What it does not do**: the GPU, the memory, the network, a browser or any other program that is no session. A session in a text login or through `ssh` has no `app.slice`, and is left alone. The cap does not hold for a file that something else had already changed and that was not on the disk yet: Linux counts that writing for the first one. And a lowered window answers slowly if you type in it while the CPU is full.
 - **The options**: `--why` (what for, which the others see: `recording`), `--only` (just the window of a session, by its id, its pid or the name of its project folder; it can be repeated), `--dry-run`, and `--json`. There is one reservation at a time, and none can be made longer: end it and open another. No notice comes when it ends, since it would be in the recording.
 
@@ -660,7 +660,7 @@ Also with `--for`, when it opens one, and with `--dry-run`.
 | `disks` | list | the disks with that cap, as `8:0` |
 | `only` | list | what `--only` said |
 | `windows` | list | the windows that it lowers |
-| `run_capped` | true or false | whether the slice of `claude-meter run` has the cap; null without one, and with `--dry-run` |
+| `run_capped` | true or false | whether the slice of `claude-meter run` has the cap, or would have it with `--dry-run`; false also when it keeps one that it had, and null without `--disk` or while it is not known |
 | `run_why_not` | text | why it has not; null when it has |
 | `left_alone` | list | the sessions that it does not lower |
 
@@ -672,6 +672,7 @@ Also with `--for`, when it opens one, and with `--dry-run`.
 | `sessions` | list | the ones that are in it now |
 | `lowered` | true or false | whether it has all that it was given; null while that is tried, and with `--dry-run` |
 | `why_not` | text | why it has not; null when it has |
+| `disk_capped` | true or false | whether its disk has the cap, or would have it with `--dry-run`; false when it keeps one that it had, and null without `--disk` or while it is not known |
 
 **`sessions`**
 

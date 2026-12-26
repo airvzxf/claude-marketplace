@@ -39,11 +39,11 @@ def opened_by_this(state):
     return False
 
 
-def this_window():
+def this_window(disk):
     """What the kernel says of the unit that this process is in, a window or the slice of `claude-meter run`: whether it only
-    gets the CPU that nobody else wants, and whether its disk has a cap."""
+    gets the CPU that nobody else wants, and whether its disk has that cap: a unit can have one of its own."""
     found = []
-    for name, sign in (("cpu.idle", r"1\s*"), ("io.max", r"(?s).*\bwbps=\d.*")):
+    for name, sign in (("cpu.idle", r"1\s*"), ("io.max", rf"(?s).*\b[rw]bps={disk}\b.*")):
         try:
             m = re.search(r"^0::(/user\.slice/user-\d+\.slice/user@\d+\.service/(?:app\.slice/[^/\n]+|claudeheavy\.slice))", read(f"{PROC}/self/cgroup"), re.M)
             found.append(bool(m and re.fullmatch(sign, read(f"{CGROUPS}{m.group(1)}/{name}"))))
@@ -68,9 +68,9 @@ def line(state, now):
     if mine:
         return (f"This session has the machine reserved{until}: the windows of the other sessions yield to all the rest meanwhile. When the user says that they finished, "
                 "and only then, end it with `claude-meter reserve --end`.")
-    idle, capped = this_window()
+    idle, capped = this_window(disk if type(disk) is int else 0)
     got = ["gets only the CPU that nobody else wants"] if idle else []
-    if capped and type(disk) is int:
+    if capped:
         got.append(f"has its disk capped at {disk / 1e6:g} MB/s")
     return (f"The owner of this machine has it reserved{until}. " + (f"Meanwhile this window {' and '.join(got)}. " if got else "")
             + "Put heavy work off, or run it through `claude-meter run` with few jobs, and do not trust a time that is measured now. "

@@ -7,6 +7,7 @@ Run from the repository root:  python3 -m unittest discover -s tests -v
 """
 import contextlib
 import fcntl
+import inspect
 import json
 import os
 import re
@@ -23,14 +24,16 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_claude_meter import ROOT, SCRIPT, Case, cm, sid  # noqa: E402
+from test_claude_meter import ROOT, SCRIPT, Case, Output, cm, sid  # noqa: E402
 from test_claude_meter_resources import SDA, SDB, Machine  # noqa: E402
 
 OUTER = cm.outer_slice()
 APP = f"{OUTER.rpartition('/')[0]}/app.slice"
 SERVICE = "claude-meter-reserve.service"
 SHELL = os.getsid(0)
-NONE = {"CPUWeight": "[not set]", "IOReadBandwidthMax": [], "IOWriteBandwidthMax": []}
+LIMITS = {"IOReadBandwidthMax": "rbps", "IOWriteBandwidthMax": "wbps", "IOReadIOPSMax": "riops", "IOWriteIOPSMax": "wiops"}
+NAMES = {"/dev/sda": SDA, "/home": SDA, "/dev/sdb": SDB}    # of the disks, apart from /dev/block/<device>
+NONE = {"CPUWeight": "[not set]", **{key: [] for key in LIMITS}}
 IDLE = {**NONE, "CPUWeight": "idle"}
 
 
@@ -49,8 +52,24 @@ def capped(rate, *devices):
     return {"IOReadBandwidthMax": lines, "IOWriteBandwidthMax": lines}
 
 
+def limit(disks, key, value):
+    """What systemd does with a cap: it has an entry for each name of a disk, with four limits, and an empty value takes that
+    limit from all of them and leaves the entries."""
+    name, _, most = value.rpartition(" ")
+    for entry in [disks.setdefault(name, {})] if value else disks.values():
+        entry.pop(key, None)
+        if value and most != "infinity":
+            entry[key] = most
+
+
+def io_max(disks):
+    """What the kernel has then: each entry gives the four limits of its disk, and the newest name of a disk goes last."""
+    kernel = {NAMES.get(name, name.rpartition("/")[2]): [f"{word}={entry.get(key, 'max')}" for key, word in LIMITS.items()] for name, entry in disks.items()}
+    return "".join(f"{device} {' '.join(words)}\n" for device, words in kernel.items() if not all(word.endswith("=max") for word in words))
+
+
 # What systemctl and systemd-run do here. `fail`: what goes wrong, each one as [a word of the call, how, how many times].
-SYSTEMD = r"""
+SYSTEMD = f"LIMITS, NAMES = {LIMITS!r}, {NAMES!r}\n{inspect.getsource(limit)}\n{inspect.getsource(io_max)}" + r"""
 import fcntl, json, os, re, shlex, signal, subprocess, sys, time
 home, runtime, name, argv = os.environ["FAKE"], os.environ["XDG_RUNTIME_DIR"], os.path.basename(sys.argv[0]), sys.argv[1:]
 at = lambda x: f"{home}/{x}"
@@ -88,30 +107,32 @@ with open(at("lock"), "w") as lock:
         log.write(json.dumps({"call": [name, *argv], "guarded": guarded, "how": how}) + "\n")
     if how == "no":
         end(1, "something before\nFailed to do it: no")
-    if name == "systemctl" and how is None and argv[:3] == ["--user", "set-property", "--runtime"]:
+    if name == "systemctl" and how in (None, "late", "deaf") and argv[:3] == ["--user", "set-property", "--runtime"]:
         name_, values = argv[3], argv[4:]
         x = units.setdefault(name_, {"path": None}) if name_.endswith(".slice") else units.get(name_)
         if x is None:
             end(1, f"Failed to set unit properties on {name_}: Unit {name_} not found.")
         for value in values:
             key, _, value = value.partition("=")
-            if not re.fullmatch(r"|idle|\d{1,5}" if key == "CPUWeight" else r"|yes|/dev/\S+ (\d+|infinity)", value):
+            if not re.fullmatch(r"|idle|\d{1,5}" if key == "CPUWeight" else r"|yes|/\S+ (\d+|infinity)", value):
                 end(1, f"Failed to parse {key}= parameter: {value}")
             if key == "CPUWeight":
                 x[key] = value or "[not set]"
-            elif key in ("IOReadBandwidthMax", "IOWriteBandwidthMax"):
-                x[key] = [y for y in x.get(key, []) if y.split()[0] != value.split()[0]] + [value] if value else []
+            elif key in LIMITS:
+                limit(x.setdefault("disks", {}), key, value)
             elif key != "IOAccounting":
                 end(1, "Unknown assignment: " + key)
         json.dump(units, open(at("units"), "w"))
         folder = at("cgroup") + str(x["path"])
-        if x["path"] and os.path.isdir(folder):
+        if x["path"] and os.path.isdir(folder) and how != "deaf":    # the kernel does not get it
+            if how == "late" and os.fork():    # it gets it after the answer
+                os._exit(0)
+            if how == "late":
+                fcntl.flock(lock, fcntl.LOCK_UN), os.close(1), os.close(2), time.sleep(0.3)
             open(folder + "/cpu.idle", "w").write("1\n" if x.get("CPUWeight") == "idle" else "0\n")
-            caps = {}
-            for key, word in (("IOReadBandwidthMax", "rbps"), ("IOWriteBandwidthMax", "wbps")):
-                for y in x.get(key, []):
-                    caps.setdefault(y.split()[0].rpartition("/")[2], {"rbps": "max", "wbps": "max"})[word] = y.split()[1]
-            open(folder + "/io.max", "w").write("".join(f"{d} rbps={c['rbps']} wbps={c['wbps']} riops=max wiops=max\n" for d, c in caps.items()))
+            open(folder + "/io.max", "w").write(io_max(x.get("disks", {})))
+            if how == "late":
+                os._exit(0)
 if how in ("hang", "slow"):
     time.sleep(30 if how == "hang" else 1)
 if how == "yes":    # and it does nothing
@@ -122,10 +143,14 @@ if name == "systemctl" and argv[:2] == ["--user", "show"]:
         print("ActiveState=" + service().get("state", "inactive"))
         end(0)
     known = unit in units or unit.endswith(".slice")
-    x = {"CPUWeight": "[not set]", "IOReadBandwidthMax": [], "IOWriteBandwidthMax": [], **units.get(unit, {}), "LoadState": "loaded" if known else "not-found"}
-    for key in ("CPUWeight", "IOReadBandwidthMax", "IOWriteBandwidthMax", "LoadState"):    # in its own order
-        for value in (x[key] if isinstance(x[key], list) else [x[key]]) if key in wanted else []:
-            print(f"{key}={value}")
+    x = units.get(unit, {})
+    for key in [x for x in ("CPUWeight", *LIMITS, "LoadState") if x in wanted]:    # in its own order
+        if key in LIMITS:
+            for disk, entry in x.get("disks", {}).items():
+                if key in entry:
+                    print(f"{key}={disk} {entry[key]}")
+        else:
+            print(f"{key}={x.get(key, '[not set]') if key == 'CPUWeight' else 'loaded' if known else 'not-found'}")
 elif name == "systemctl" and argv == ["--user", "stop", SERVICE]:
     if not service():
         end(5, f"Failed to stop {SERVICE}: Unit {SERVICE} not loaded.")
@@ -287,7 +312,12 @@ class Base(Case):
     def unit(self, name):
         """What systemd has of a unit."""
         x = self.known().get(name, {})
-        return {key: sorted(x[key]) if isinstance(x.get(key), list) else x.get(key, NONE[key]) for key in NONE}
+        return {"CPUWeight": x.get("CPUWeight", "[not set]"), **{key: sorted(f"{disk} {entry[key]}" for disk, entry in x.get("disks", {}).items() if key in entry) for key in LIMITS}}
+
+    def kernel(self, name):
+        """What the kernel has of a unit: its cpu.idle and its io.max."""
+        folder = self.m.cgroups / self.known()[name]["path"][1:]
+        return (folder / "cpu.idle").read_text().strip(), (folder / "io.max").read_text()
 
     def window(self, path, **has):
         """The unit of a window, with its cgroup, which systemd made."""
@@ -296,10 +326,14 @@ class Base(Case):
         if top not in self.m.groups:
             self.m.cgroup(top)
         units = self.known()
-        units[name] = {"path": top, **NONE, **has}
+        disks = {}
+        for key in LIMITS:
+            for line in has.get(key, []):
+                limit(disks, key, line)
+        units[name] = {"path": top, "CPUWeight": has.get("CPUWeight", "[not set]"), "disks": disks}
         self.units(units)
         (self.m.cgroups / top[1:] / "cpu.idle").write_text("1\n" if has.get("CPUWeight") == "idle" else "0\n")
-        (self.m.cgroups / top[1:] / "io.max").write_text("")
+        (self.m.cgroups / top[1:] / "io.max").write_text(io_max(disks))
         return name
 
     def session(self, n, pid, path=None, project="api", has=None, **more):
@@ -320,7 +354,8 @@ class Base(Case):
         self.units(units)
 
     def breaks(self, *rules):
-        """What goes wrong from now on: [a word of the call, how: no, hang, slow or yes (and nothing is done), how many times]."""
+        """What goes wrong from now on: [a word of the call, how, how many times]. How: `no`, `hang`, `slow`, `yes` (and nothing is
+        done), `late` (the kernel gets it after the answer) or `deaf` (the kernel never does)."""
         with self.quiet():
             (self.fake / "fail").write_text(json.dumps([[*rule, 10 ** 6][:3] for rule in rules]))
 
@@ -489,32 +524,72 @@ class Undo(Base):
     BEFORE = {"CPUWeight": "300", "IOReadBandwidthMax": [f"/dev/block/{SDB} 5000000"], "IOWriteBandwidthMax": [f"/dev/block/{SDA} 9000000", "/dev/block/259:0 7000000"]}
 
     def test_it_gives_back_what_each_one_had(self):
-        has = [{}, {"CPUWeight": "300"}, {"CPUWeight": "idle"}, self.BEFORE, {"IOWriteBandwidthMax": [f"/dev/block/{SDA} infinity"]}]
+        """Also the second time, when systemd has already an entry for each disk."""
+        has = [{}, {"CPUWeight": "300"}, {"CPUWeight": "idle"}]
         names = [self.session(n, 200 + n, has=x) for n, x in enumerate(has)]
-        before = [self.unit(name) for name in names]
-        self.looked(disk=40_000_000)
-        self.assertEqual([self.unit(name) for name in names], [{"CPUWeight": "idle", **capped(40_000_000, SDA, SDB)}] * 5)
+        before = [(self.unit(name), self.kernel(name)) for name in names]
+        for _ in range(2):
+            state = self.looked(disk=40_000_000)
+            self.assertEqual([self.unit(name) for name in names], [{**IDLE, **capped(40_000_000, SDA, SDB)}] * 3)
+            self.assertEqual([self.kernel(name) for name in names], [("1", "".join(f"{disk} rbps=40000000 wbps=40000000 riops=max wiops=max\n" for disk in (SDA, SDB)))] * 3)
+            self.assertEqual([w["disk_capped"] for w in state["windows"]], [True] * 3)
+            self.after()
+            self.assertEqual([(self.unit(name), self.kernel(name)) for name in names], before)
+
+    OWN = ({"IOWriteBandwidthMax": ["/dev/sda 90000000"]}, {"IOReadBandwidthMax": ["/home 10000000"], "CPUWeight": "300"}, {"IOWriteBandwidthMax": [f"/dev/block/{SDA} 9000000"]}, {"IOWriteIOPSMax": ["/dev/sda 500"]},
+           {"IOReadIOPSMax": ["/dev/sdb 70"], "CPUWeight": "idle"}, BEFORE)
+
+    def test_a_window_with_a_cap_of_its_own_keeps_it(self):
+        """systemd would say that it gave it back, and the kernel would have none: so only its CPU yields."""
+        names = [self.session(n, 200 + n, has=has) for n, has in enumerate(self.OWN)]
+        before = [(self.unit(name), self.kernel(name)) for name in names]
+        state = self.looked(2, disk=40_000_000)
+        during, script, calls = [self.kernel(name) for name in names], self.undo.read_text(), self.calls("set-property")
         self.after()
-        self.assertEqual([self.unit(name) for name in names], before)
+        self.assertEqual([(self.unit(name), self.kernel(name)) for name in names], before)
+        self.assertEqual(during, [("1", io) for _, (_, io) in before])
+        self.assertEqual([(w["unit"], w["lowered"], w["disk_capped"], w["before"]) for w in state["windows"]],
+                         [(name, True, False, {"CPUWeight": has.get("CPUWeight", "[not set]")}) for name, has in zip(names, self.OWN)])
+        self.assertEqual([call[3:] for call in calls[1:]], [[name, "CPUWeight=idle"] for name in names])
+        self.assertEqual([line for line in script.splitlines() if line.startswith("back app")], [f"back {name} CPUWeight={has.get('CPUWeight', '')}" for name, has in zip(names, self.OWN)])
+
+    def test_the_slice_of_run_with_a_cap_of_its_own_is_not_touched(self):
+        for has in self.OWN:
+            self.window(OUTER, **{**has, "CPUWeight": "idle"})
+            before = self.unit("claudeheavy.slice"), self.kernel("claudeheavy.slice")
+            name = self.session(1, 200)
+            state = self.looked(disk=40_000_000)    # at the first look it is known
+            for _ in range(2):
+                self.kept.look()
+            script = self.undo.read_text()
+            during = self.unit("claudeheavy.slice"), self.kernel("claudeheavy.slice")
+            self.after()
+            self.assertEqual((self.unit("claudeheavy.slice"), self.kernel("claudeheavy.slice")), before)
+            self.assertEqual(during, before)
+            self.assertEqual((state["run"]["lowered"], state["run"]["disk_capped"], state["run"]["why_not"]), (False, False, "it keeps the cap that it had"))
+            self.assertNotIn("claudeheavy.slice", script)
+            calls = self.calls()
+            self.assertEqual([call[1] for call in calls if "claudeheavy.slice" in call], ["show"])    # once
+            self.assertEqual({call[3] for call in calls if call[1] == "set-property"}, {name})
+            self.close(name)
 
     def test_the_exact_calls(self):
         """The ones that were tried on a real machine: what empties a list goes before what fills it."""
-        name = self.session(1, 200, has=self.BEFORE)
+        name = self.session(1, 200, has={"CPUWeight": "300"})
         self.looked(disk=40_000_000)
-        ask = ["systemctl", "show", "-p", "LoadState"]
+        ask, four = ["systemctl", "show", "-p", "LoadState"], [x for key in ("IOReadBandwidthMax", "IOWriteBandwidthMax", "IOReadIOPSMax", "IOWriteIOPSMax") for x in ("-p", key)]
         caps = [f"{key}=/dev/block/{device} 40000000" for key in ("IOReadBandwidthMax", "IOWriteBandwidthMax") for device in (SDA, SDB)]
         both = ["IOReadBandwidthMax=", "IOWriteBandwidthMax="]
-        self.assertEqual(self.calls(), [[*ask, "-p", both[0][:-1], "-p", both[1][:-1], "claudeheavy.slice"], ["systemctl", "set-property", "--runtime", "claudeheavy.slice", *both, *caps],
-                                        [*ask, "-p", "CPUWeight", "-p", both[0][:-1], "-p", both[1][:-1], name], ["systemctl", "set-property", "--runtime", name, "CPUWeight=idle", *both, *caps]])
+        self.assertEqual(self.calls(), [[*ask, *four, "claudeheavy.slice"], ["systemctl", "set-property", "--runtime", "claudeheavy.slice", *both, *caps],
+                                        [*ask, "-p", "CPUWeight", *four, name], ["systemctl", "set-property", "--runtime", name, "CPUWeight=idle", *both, *caps]])
         self.after()
-        self.assertEqual(self.calls(), [["systemctl", "set-property", "--runtime", "claudeheavy.slice", *both],
-                                        ["systemctl", "set-property", "--runtime", name, "CPUWeight=300", *both, f"IOReadBandwidthMax=/dev/block/{SDB} 5000000",
-                                         "IOWriteBandwidthMax=/dev/block/259:0 7000000", f"IOWriteBandwidthMax=/dev/block/{SDA} 9000000"]])
+        self.assertEqual(self.calls(), [["systemctl", "set-property", "--runtime", "claudeheavy.slice", *both], ["systemctl", "set-property", "--runtime", name, "CPUWeight=300", *both]])
 
     def test_without_a_cap_the_disk_is_not_touched(self):
         name = self.session(1, 200, has=self.BEFORE)
-        self.looked()
-        self.assertEqual(self.unit(name), {**self.BEFORE, "CPUWeight": "idle", "IOWriteBandwidthMax": sorted(self.BEFORE["IOWriteBandwidthMax"])})
+        before = self.unit(name)
+        state = self.looked()
+        self.assertEqual((self.unit(name), state["windows"][0]["disk_capped"], state["run"]), ({**before, "CPUWeight": "idle"}, None, None))
         self.after()
         self.assertEqual([call[3:] for call in self.calls("set-property")], [[name, "CPUWeight=idle"], [name, "CPUWeight=300"]])
 
@@ -579,10 +654,10 @@ class Undo(Base):
             self.assertEqual([self.unit(name) for name in names], [NONE] * 3, how)
 
     def test_what_nobody_could_give_back_is_not_changed(self):
-        for has in ({"CPUWeight": "x"}, {"CPUWeight": ""}, {"CPUWeight": "100\nCPUWeight=200"}, {"CPUWeight": "18446744073709551615"}, {"IOReadBandwidthMax": ["odd"]}, {"IOWriteBandwidthMax": ["/dev/x 5 6"]}):
+        for has in ({"CPUWeight": "x"}, {"CPUWeight": ""}, {"CPUWeight": "100\nCPUWeight=200"}, {"CPUWeight": "18446744073709551615"}):
             name = self.session(1, 200, has=has)
             state = self.looked(4, disk=1_000_000)
-            self.assertEqual([(w["unit"], w["lowered"]) for w in state["windows"]], [(name, False)], has)
+            self.assertEqual([(w["unit"], w["lowered"], w["disk_capped"]) for w in state["windows"]], [(name, False, None)], has)
             self.assertIn("nobody could give back what systemd says that it has: ", state["windows"][0]["why_not"])
             self.assertEqual(self.changed(), {"claudeheavy.slice"}, has)
             self.after()
@@ -719,11 +794,11 @@ class Keeping(Base):
         """Its cap is there from the start, also with --only and when nothing runs in it. Its weight and its accounting are of `run`."""
         for there in (False, True):
             if there:
-                self.window(OUTER, CPUWeight="idle", IOWriteBandwidthMax=[f"/dev/block/{SDA} 9000000"])
+                self.window(OUTER, CPUWeight="idle")
             before = self.unit("claudeheavy.slice")
             state = self.looked(2, disk=2_000_000, only=["nothing"])
             self.assertEqual((state["run"]["lowered"], state["run"]["unit"], state["windows"]), (True, "claudeheavy.slice", []))
-            self.assertEqual(self.unit("claudeheavy.slice"), {"CPUWeight": before["CPUWeight"], **capped(2_000_000, SDA, SDB)})
+            self.assertEqual(self.unit("claudeheavy.slice"), {**before, **capped(2_000_000, SDA, SDB)})
             self.after()
             self.assertEqual(self.unit("claudeheavy.slice"), before)
             self.assertEqual({word.partition("=")[0] for call in self.calls("set-property") for word in call[4:]}, {"IOReadBandwidthMax", "IOWriteBandwidthMax"})
@@ -771,7 +846,7 @@ class Command(Base):
         self.assertAlmostEqual(data["end"]["epoch"] - data["start"]["epoch"], 7200, 2)
         self.assertAlmostEqual(data["left_seconds"], 7200, delta=5)
         self.assertEqual([(w["unit"], w["lowered"], w["why_not"]) for w in data["windows"]], [(name, True, None) for name in names])
-        self.assertEqual([self.unit(name) for name in names], [{"CPUWeight": "idle", **capped(40_000_000, SDA, SDB)}] * 2)
+        self.assertEqual([self.unit(name) for name in names], [{**IDLE, **capped(40_000_000, SDA, SDB)}] * 2)
         now = self.reserve()
         self.assertEqual({**now, "left_seconds": 0}, {**data, "left_seconds": 0})
         self.assertRegex(self.run_it("reserve"), r'\AReserved until [\d :-]+ \(2h left\), "a \$HOME game of \$5, 100%d", by a terminal \(pid 70\)\. It also ends if that terminal closes\.\n')
@@ -818,7 +893,7 @@ class Command(Base):
         self.assertRegex(dry[0], r'\ANothing is changed\. It would be reserved until [\d :-]+ \(2h\), "recording"\. It also ends if this terminal closes\.\Z')
         self.assertEqual(dry[1:5], ["To lower, to the CPU that nobody else wants and 1.0 GB/s of each disk, to read and to write:", "  ~/projects/api 00000001 (pid 200) + ~/projects/web 00000002 (pid 201), in one window",
                                     "  ~/projects/bad 00000006 (pid 205)", "Left alone:"])
-        self.assertEqual(self.calls(), [["systemctl", "show", "-p", "ActiveState", SERVICE]])
+        self.assertEqual({call[1] for call in self.calls()}, {"show"})
         self.assertEqual(sorted(self.runtime.iterdir()), [])
         lines = self.run_it("reserve", "--for", "2h", "--disk", "1G").splitlines()
         self.assertRegex(lines[0], r'\AReserved until [\d :-]+ \(2h\), "recording"\. It also ends if this terminal closes\.\Z')
@@ -830,6 +905,42 @@ class Command(Base):
         for width in (40, 80):
             with mock.patch.dict(os.environ, {"COLUMNS": str(width)}):
                 self.assertLessEqual(max(map(len, self.run_it("reserve").splitlines())), width)
+
+    def test_a_disk_that_keeps_its_cap_is_told(self):
+        """Before it opens, once it is open and to a program: and it is no failure."""
+        self.window(OUTER, CPUWeight="idle", IOWriteIOPSMax=["/dev/sda 500"])
+        names = [self.session(1, 200), self.session(2, 201, project="web", has={"IOWriteBandwidthMax": ["/dev/sda 90000000"]})]
+        kept = "The disk of what goes through `claude-meter run` keeps the cap that it had."
+        before = self.kernel(names[1])[1], self.kernel("claudeheavy.slice")
+        for argv in (("--for", "1h", "--disk", "40M", "--dry-run"), ("--for", "1h", "--disk", "40M"), ()):
+            with mock.patch.object(Output, "tty", True):
+                text = self.run_it("reserve", *argv)
+            self.assertNotIn("\033[33m", text)
+            text = re.sub(r"\033\[\d*m", "", text)
+            self.assertIn("  ~/projects/api 00000001 (pid 200)\n  ~/projects/web 00000002 (pid 201) (its disk keeps the cap that it had)\n", text, argv)
+            self.assertIn(f"\n{kept}\n", text)
+            data = self.reserve(*argv) if argv[-1:] != ("40M",) else self.reserve()
+            self.assertEqual([w["disk_capped"] for w in data["windows"]], [True, False])
+            self.assertEqual((data["run_capped"], data["run_why_not"]), (False, "it keeps the cap that it had"))
+        self.assertEqual((self.kernel(names[1])[1], self.kernel("claudeheavy.slice")), before)
+        data = self.reserve("--end")
+        self.assertEqual((data["undone"], data["units"], self.kernel(names[1])[1], self.kernel("claudeheavy.slice")), (True, names, *before))
+
+    def test_a_dry_run_asks_only_what_it_says(self):
+        names = [self.session(n, 200 + n) for n in range(3)]
+        self.breaks([names[1], "no"])
+        data = self.reserve("--for", "1h", "--disk", "40M", "--dry-run")
+        self.assertEqual(([w["disk_capped"] for w in data["windows"]], data["run_capped"], data["run_why_not"]), ([True, None, True], True, None))
+        self.assertEqual([call[1] for call in self.calls()], ["show"] * 5)
+        self.breaks(["claudeheavy.slice", "no"])
+        self.close(names[0])
+        data = self.reserve("--for", "1h", "--disk", "40M", "--dry-run")    # its record is still there, and its unit is not
+        self.assertEqual(([w["disk_capped"] for w in data["windows"]], data["run_capped"]), ([None, True, True], None))
+        self.assertIn("What goes through `claude-meter run` gets the same cap", self.run_it("reserve", "--for", "1h", "--disk", "40M", "--dry-run"))
+        self.calls()
+        data = self.reserve("--for", "1h", "--dry-run")
+        self.assertEqual(([w["disk_capped"] for w in data["windows"]], data["run_capped"]), ([None] * 3, None))
+        self.assertEqual(self.calls(), [["systemctl", "show", "-p", "ActiveState", SERVICE]])
 
     def test_with_no_window_to_lower(self):
         out = self.run_it("reserve", "--for", "1h")
@@ -1007,12 +1118,28 @@ class Command(Base):
         self.assertEqual((data["windows"], [(x["pid"], x["why"]) for x in data["left_alone"]]), ([], [(200, "same_window")]))
 
     def test_a_ctrl_c_while_it_opens_undoes_it(self):
+        """With its file there, and before the service writes it."""
         name = self.session(1, 200)
-        with mock.patch.object(cm, "first_look", side_effect=lambda *_: (self.wait_for(lambda: self.unit(name) == IDLE), signal.raise_signal(signal.SIGINT))), self.assertRaises(KeyboardInterrupt), \
-                mock.patch.object(signal, "getsignal", signal.getsignal):
-            self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
-            self.reserve("--for", "1h")
-        self.assertEqual((self.unit(name), (self.fake / "service").exists()), (NONE, False))
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        for ready in (lambda: self.unit(name) == IDLE and self.state.exists(), lambda: True):
+            with mock.patch.object(cm, "first_look", lambda *_: (self.wait_for(ready), signal.raise_signal(signal.SIGINT))), self.assertRaises(KeyboardInterrupt):
+                self.reserve("--for", "1h")
+            self.assertEqual((self.unit(name), (self.fake / "service").exists()), (NONE, False))
+
+    def test_a_ctrl_c_does_not_end_the_one_of_another(self):
+        """It opened just before, and systemd had not said it yet."""
+        name = self.session(1, 200)
+        self.reserve("--for", "1h", "--why", "first")
+        ask = cm.ask
+
+        def interrupted(wait, *command):
+            if command[0] == "systemd-run":
+                raise KeyboardInterrupt
+            return ask(wait, *command)
+
+        with mock.patch.object(cm, "service_ended", side_effect=[True, False, False, False]), mock.patch.object(cm, "ask", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.reserve("--for", "2h", "--why", "second")
+        self.assertEqual((self.unit(name), self.reserve()["why"], self.calls("stop")), (IDLE, "first", []))
 
     # ---- its end
 
@@ -1078,6 +1205,31 @@ class Command(Base):
         self.close(names[2])
         data = self.reserve("--end", code=1)
         self.assertEqual((data["undone"], data["units"], data["not_as_before"]), (False, names, [{"unit": names[1], "why": "it has CPUWeight=idle, and it had CPUWeight=300"}]))
+
+    def test_the_end_looks_at_the_kernel_too(self):
+        """systemd can say that it gave back what the kernel still has."""
+        self.window(OUTER, CPUWeight="idle")
+        names = [self.session(1, 200, has={"CPUWeight": "300"}), self.session(2, 201, has={"CPUWeight": "idle"}), self.session(3, 202, has={"IOReadBandwidthMax": ["/dev/sda 40000000"]})]
+        cpu, disk = "systemd gave it back, and its CPU still yields", "systemd gave it back, and its disk still has the cap"
+        for deaf, wrong in ((names[0], cpu), (names[1], disk), ("claudeheavy.slice", disk), (names[2], cpu), (None, None)):    # names[2] has a cap of its own, by chance the same
+            self.reserve("--for", "1h", "--disk", "40M")
+            self.breaks(*([[deaf, "deaf", 1]] if deaf else []))
+            data = self.reserve("--end", code=1 if deaf else 0)
+            self.assertEqual((data["undone"], data["not_as_before"]), (not deaf, [{"unit": deaf, "why": wrong}] if deaf else []))
+            self.assertEqual([self.unit(name)["CPUWeight"] for name in names], ["300", "idle", "[not set]"])
+            for path, name in ((konsole(200), names[0]), (konsole(201), names[1]), (konsole(202), names[2]), (OUTER, "claudeheavy.slice")):    # as it was, for the next one
+                self.window(path, **self.unit(name))
+
+    def test_the_end_gives_the_kernel_a_moment(self):
+        """systemd answers before it does it."""
+        name = self.session(1, 200)
+        self.reserve("--for", "1h", "--disk", "40M")
+        self.patch(cm, "TAKING", 10)
+        self.breaks([name, "late", 1])
+        start = time.monotonic()
+        self.assertTrue(self.reserve("--end")["undone"])
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(self.kernel(name), ("0", ""))
 
     def test_an_end_that_does_not_come(self):
         self.patch(cm, "STOPPING", 0.2)

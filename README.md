@@ -275,7 +275,7 @@ Transcripts read 2026-12-26 02:42 (just now).
 
 It reads Claude Code's transcripts (those of the boxes too), the name and id of the accounts in `claude-account`, which session went on with which in the names of the handoffs, and the history of `claude-usage`. It never writes there. The first are undocumented: a field that is not as expected counts as missing, a line is skipped only without an id, a session, a time or a usage, and the report says how many of each there were.
 
-The ledger is an SQLite file, `~/.local/share/claude-meter/meter.db` (`CLAUDE_METER_DIR` changes the folder), that only you can read. It holds numbers, ids, model names, times and paths: no text of a prompt, an answer or a title, and no e-mail address. Nothing leaves the machine, and nothing in the program deletes a response. A month of heavy use, 3 GB of transcripts, takes it some 20 seconds the first time; after that it reads only the files that changed.
+The ledger is an SQLite file, `~/.local/share/claude-meter/meter.db` (`CLAUDE_METER_DIR` changes the folder), that only you can read. It holds numbers, ids, times, paths and names (of models, accounts, and the types of agent, skills and plugins that asked): no text of a prompt, an answer or a title, and no e-mail address. Nothing leaves the machine, and nothing in the program deletes a response. A month of heavy use, 3 GB of transcripts, takes it under half a minute the first time; after that it reads only the files that changed.
 
 Claude gets the command and the skill from the plugin. To use it from your terminal, link it into your `PATH`:
 

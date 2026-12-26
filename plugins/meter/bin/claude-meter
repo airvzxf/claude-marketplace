@@ -24,8 +24,9 @@ of the points of the weekly limit, from the history that claude-usage keeps;
 without that history there is none.
 
 The ledger is ~/.local/share/claude-meter/meter.db (CLAUDE_METER_DIR changes the
-folder). It holds numbers, ids, model names, times and paths, never a text of a
-conversation, and nothing leaves the machine. Its sources, which are only read:
+folder). It holds numbers, ids, times, paths and names (of models, accounts, types
+of agent, skills and plugins), never a text of a conversation, and nothing leaves
+the machine. Its sources, which are only read:
 Claude Code's transcripts (also those of the agent-box plugin's boxes), the
 accounts of claude-account, the names of the handoff plugin's briefs, and the
 history of claude-usage. The first are undocumented internals, so every field is
@@ -1552,7 +1553,8 @@ def coverage_lines(data: dict, now: float) -> list[tuple[str, bool]]:
         if blind:
             out.append((f"{blind} day{' has' if blind == 1 else 's have'} no rate: a row with more than 5% of its USD there has no percent.", True))
         if borrowed:
-            out.append((f"With under {Weekly.OWN} days of its own around, the rate is that of all the accounts: {', '.join(map(plain, borrowed))}.", False))
+            who = ", ".join(map(plain, borrowed))
+            out.append((f"With under {Weekly.OWN} days of its own around, the rate is that of all the accounts: {who}.", False))
     for x in facts["outside_the_ledger"] or []:
         days = f"in the {x['days']} day{'' if x['days'] == 1 else 's'} with readings and a rate"
         if x["outside"]:

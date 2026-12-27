@@ -38,6 +38,7 @@ test('the rules of the fact book are in the skill only when it is on', async () 
   const on = fillSkill(text, '/x', true, false, '', true)
   expect(on).toContain('did not run. Read them all, then repeat it, or\n   change it if one of them says so.\n   A usage')
   expect(on).toContain('\n    - tag F12, F20-F25: agent-box, tests\n')
+  expect(on.replace(/\s+/g, ' ')).toContain('Write the handoff with the Write tool, not with a command, which would bring the facts of every topic that it names.')
   expect(on).not.toContain('@HANDOFF')
 })
 

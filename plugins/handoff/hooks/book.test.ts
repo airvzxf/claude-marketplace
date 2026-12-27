@@ -269,6 +269,28 @@ test('a fact that its own session takes out or rewords stays readable in the boo
   expect((await folder.book(THREE)).retired).toEqual([...lines, '- retired F1: ya no (was: La caja no tiene red.)'])
 })
 
+test('a fact that its own session leaves out is told once, and one that it rewords or retires is not', async () => {
+  const told = (id: number, text: string) => `F${id}, which this session added, is no longer in the handoff: "${text}" It stays readable in ${FOLDER}/${bookRef(TWO)}, under "Retired facts"; if it still holds, write it again`
+  const folder = await started()
+  folder.files.set(TWO, doc(['Mío.', 'Tuyo.', 'Suyo.', 'Nuestro.']))
+  await folder.run(TWO)
+  const change = (from: string, to: string) => folder.files.set(TWO, folder.files.get(TWO)!.replace(from, to))
+  change(`- F5 [${B}] Mío.\n`, '')
+  change('Tuyo.', 'Vuestro.')
+  change('## Lasting facts\n', '## Lasting facts\n- retire F7: ya no\n')
+  await folder.run(TWO)
+  expect(folder.problems).toEqual([told(5, 'Mío.')])
+  await folder.run(TWO)
+  expect(folder.problems).toEqual([])
+  // Written again from nothing, the facts have no numbers, and one may get that of another that was left out.
+  folder.files.set(TWO, doc(['nuestro', 'Otro.']))
+  await folder.run(TWO)
+  expect(folder.problems).toEqual([told(6, 'Vuestro.')])
+  folder.files.set(TWO, folder.files.get(TWO)!.replace('## Lasting facts\n', '## Lasting facts\n- Vuestro.\n'))
+  await folder.run(TWO)
+  expect([folder.problems, (await folder.book(TWO)).facts.map(({ text }) => text).slice(4)]).toEqual([[], ['nuestro', 'Otro.', 'Vuestro.']])
+})
+
 test('with a source gone, the facts that only the book has go back to the handoff, and the book is left as it was', async () => {
   const folder = await started()
   folder.files.set(TWO, doc([]))
@@ -410,6 +432,25 @@ test('a book that the text of a handoff names is one more source, without what w
   folder.files.set(last, doc([]))
   await folder.run(last)
   expect((await folder.book(last)).facts.map(({ id }) => id)).toEqual([1, 3, 4, 5, 6, 7])
+})
+
+test('with the option off, the books that the text of a handoff names are read only when it has one, or a catalog, of its own', async () => {
+  const folder = await third()
+  const other = '20261219-100000-99999999.md'
+  folder.files.set(other, doc(['De otro trabajo.']))
+  await folder.run(other)
+  const [book, naming] = [bookRef(TWO), `- ver ${FOLDER}/${bookRef(other)} y ${FOLDER}/facts/no-esta.md`]
+  const short = folder.files.get(CLAIMED)!.replace('- none', naming)
+  const plain = doc(['Israel firma.']).replace('- none', naming)
+  const look = async (text: string, isOn = false) => {
+    const { texts, problems } = await gather(TWO, text, FOLDER, folder.read, isOn ? folder.claimedBy : undefined)
+    return [texts.some(text => text.includes('De otro trabajo.')), problems.some(problem => problem.includes('no-esta.md, which the text'))]
+  }
+  expect([await look(short), await look(plain)]).toEqual([[true, true], [true, true]]) // its book is there
+  folder.files.set(book, folder.files.get(book)!.slice(0, -40))
+  expect([await look(short), await look(plain)]).toEqual([[true, true], [true, true]])
+  folder.files.delete(book)
+  expect([await look(short), await look(plain), await look(plain, true)]).toEqual([[true, true], [false, false], [true, true]])
 })
 
 test('a claimed handoff is filled again as if there had been no book, and the topics come back after a while without them', async () => {

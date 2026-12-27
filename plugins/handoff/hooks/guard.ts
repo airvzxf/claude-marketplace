@@ -84,7 +84,10 @@ without a topic only what holds for any task: how the user works, what they
 allow or forbid. A secret that got in is in the books too: delete its line in
 each file of \`"$d"/facts/\` that has it, and tell the user that the plugin
 does not trust a book edited by hand, and takes what it can from it and from
-the ones before.`
+the ones before.
+
+Write the handoff with the Write tool, not with a command, which would bring
+the facts of every topic that it names.`
 
 /**
  * The skill's text with the session's folder, quoted for single quotes in a shell, its mode, the rule of the boxes

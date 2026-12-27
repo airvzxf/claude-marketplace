@@ -9,7 +9,8 @@ const FOLDER = '/state/claude-handoffs/-work-app'
 
 function world (
   on: On, context: { tokens?: number; rateLimits?: SessionRateLimit[] }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
-  env: Record<string, string> = {}, ages: Record<string, number> = {}, reads: string[] = []
+  env: Record<string, string> = {}, ages: Record<string, number> = {}, reads: string[] = [],
+  listed?: (path: string) => Promise<void> // waited for once the names are read
 ) {
   mock.env(on, { HOME: '/home/me', XDG_STATE_HOME: '/state', ...env })
   // The project root, where the session started; `/link/app` is a symbolic link to `/work/app`.
@@ -31,9 +32,10 @@ function world (
     logs.push(e.text)
     return { value: undefined }
   })
-  on('fs.list', (_, e) => {
+  on('fs.list', async (_, e) => {
     if (files) {
       const names = Object.keys(files).filter(path => path.slice(0, path.lastIndexOf('/')) === e.path).map(path => path.slice(path.lastIndexOf('/') + 1))
+      await listed?.(e.path)
       return { value: names.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: NOW - (ages[name] ?? 0), isLink: false })) }
     }
     if (e.path !== FOLDER) throw new Error('ENOENT')
@@ -240,7 +242,7 @@ const BOOK = `${FOLDER}/facts/${MINE}.md`
 const FIRST = '# Before\n\n## Lasting facts\n- {red} La caja no tiene red.\n- Israel firma los commits.\n- topic red: red, internet\n'
 
 /** The folder of the session `bbbbbbbb`, with files that change; `kept` says what a write leaves in one: undefined, it fails. */
-function bookWorld (on: On, files: Record<string, string>, kept: (path: string, text: string) => string | undefined = (_, text) => text) {
+function bookWorld (on: On, files: Record<string, string>, kept: (path: string, text: string) => string | undefined = (_, text) => text, listed?: (path: string) => Promise<void>) {
   const logs: string[] = []
   const writes: string[] = []
   const put = async (path: string, text: string) => {
@@ -260,7 +262,7 @@ function bookWorld (on: On, files: Record<string, string>, kept: (path: string, 
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'bbbbbbbb-0000' }))
-  world(on, {}, logs, '/work/app', files)
+  world(on, {}, logs, '/work/app', files, true, {}, {}, [], listed)
   return { logs, writes }
 }
 /** A handoff that leaves two of its four facts in its book, the book, and the handoff as it would be without it. */
@@ -364,6 +366,19 @@ test('without `factBook`, the facts that a claimed handoff left in its book are 
   expect(BOOK in files).toBe(false)
 })
 
+test('without `factBook`, a book that the text of a handoff without one names is only text', async ($, on) => {
+  const files: Record<string, string> = { [`${FOLDER}/facts/${OLD}.md`]: (await shortHandoff()).book }
+  bookWorld(on, files)
+  const before = '- F1 [2026-12-20 cccccccc] Israel firma.\n'
+  files[`${FOLDER}/archive/20261220-110000-cccccccc.claimed-bbbbbbbb.md`] =
+    `# Before\n\n## Status\nVer ${FOLDER}/facts/${OLD}.md y ${FOLDER}/facts/no-esta.md\n\n## Lasting facts\n${before}`
+  files[`${FOLDER}/${MINE}.md`] = '# Go on\n'
+  const [note] = await wrote($)
+  expect(note).toContain('1 carried, 0 new, 0 retired.')
+  expect(note).not.toContain('Check:')
+  expect(files[`${FOLDER}/${MINE}.md`]).toBe(`# Go on\n\n## Lasting facts\n${before}`)
+})
+
 type Call = { tool: string; [input: string]: unknown }
 type Answer = { deny?: string; text?: string }
 const FACT = {
@@ -376,7 +391,7 @@ const FACT = {
  * book. `request` is a response of the model with its calls, one after the other; each result joins the conversation at once,
  * a refusal too, as in the engine.
  */
-async function talk ($: any, on: On, over: { isClaimed?: boolean; book?: (text: string) => string; deaf?: () => boolean } = {}) {
+async function talk ($: any, on: On, over: { isClaimed?: boolean; book?: (text: string) => string; deaf?: () => boolean; listed?: (path: string) => Promise<void> } = {}) {
   const name = `${OLD}.md`
   const facts = [FACT.caja, FACT.red, FACT.cited, FACT.always].join('\n')
   const source = await gather('20261219-100000-99999999.md', `# G\n\n## Lasting facts\n${facts}\n`, FOLDER, async () => undefined)
@@ -388,7 +403,7 @@ async function talk ($: any, on: On, over: { isClaimed?: boolean; book?: (text: 
   const files: Record<string, string> = { [`${FOLDER}/facts/${name}`]: (over.book ?? (text => text))(await bookText(bound.book!, FOLDER)) }
   const open = `${FOLDER}/${name}`
   files[over.isClaimed === false ? open : claimed] = bound.text
-  const { logs } = bookWorld(on, files)
+  const { logs } = bookWorld(on, files, undefined, over.listed)
   const messages: { role: string; content: unknown[] }[] = [{ role: 'user', content: [{ type: 'text', text: 'go' }] }]
   let reads = 0
   on('session.messages', () => {
@@ -561,6 +576,81 @@ test('facts: another session in the terminal starts from nothing', books, async 
   await $.classic.SessionStart({ source: 'clear', session_id: 'eeeeeeee-0000', cwd: '/work/app' } as never)
   w.messages.length = 1
   expect(await w.request(bash('la caja'))).toEqual([undefined])
+})
+
+test('facts: a fork in this terminal goes on with the conversation, and still gets them', books, async ($, on) => {
+  const w = await talk($, on)
+  await $.classic.SessionStart({ source: 'startup', session_id: 'bbbbbbbb-0000', cwd: '/work/app' } as never)
+  await w.request(bash('ls'))
+  delete w.files[w.claimed] // the new id claimed nothing
+  await $.classic.SessionStart({ source: 'fork', session_id: 'eeeeeeee-0000', cwd: '/work/app' } as never)
+  expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+})
+
+/** Makes a look at the claimed handoffs wait once it has read their names: `reached` tells that it did, and `free` lets it go on. */
+function slowLook () {
+  let hold: { reach: () => void; freed: Promise<void> } | undefined
+  return {
+    listed: async (path: string) => {
+      if (!hold || !path.endsWith('/archive')) return
+      const { reach, freed } = hold
+      hold = undefined
+      reach()
+      await freed
+    },
+    next: () => {
+      let free = () => {}
+      const reached = new Promise<void>(reach => { hold = { reach, freed: new Promise(resolve => { free = resolve }) } })
+      return { reached, free }
+    }
+  }
+}
+
+test('facts: a slower call, which looked before the claim, does not undo what the one that claims found', books, async ($, on) => {
+  const { listed, next } = slowLook()
+  const w = await talk($, on, { isClaimed: false, listed })
+  expect(await w.request(bash('ls'))).toEqual([undefined])
+  const { reached, free } = next()
+  const slow = $.tool.call(bash('ls') as never)
+  await reached
+  await $.tool.call(bash('mv') as never)
+  free()
+  await slow
+  expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+})
+
+test('facts: nor does it hide that the other one failed: the next call looks again', books, async ($, on) => {
+  const { listed, next } = slowLook()
+  const w = await talk($, on, { listed })
+  await w.request(bash('ls'))
+  await w.step() // the facts of any task are there: the commands run
+  const { reached, free } = next()
+  const slow = $.tool.call(bash('ls') as never)
+  await reached
+  const late = `${FOLDER}/archive/20261220-130000-dddddddd.claimed-bbbbbbbb.md`
+  Object.defineProperty(w.files, late, { configurable: true, enumerable: true, get: () => { throw new Error('EIO') } })
+  await $.tool.call(bash('ls') as never)
+  delete w.files[late]
+  free()
+  await slow
+  expect((await w.request(bash('la caja')))[0]).toContain(FACT.caja)
+})
+
+test('facts: a command that writes the handoff hears once to use `Write`, and then gets them as any other', books, async ($, on) => {
+  const w = await talk($, on)
+  const writes = bash(`cat > ${FOLDER}/${MINE}.md <<'EOF'\nla caja\nEOF`)
+  // Without one of the two it may write anything else.
+  for (const command of [`ls ${FOLDER} # caja`, "cat > /work/app/x <<'EOF'\nla caja\nEOF"]) {
+    expect((await w.request(bash(command)))[0]).toContain(FACT.caja)
+    await w.request(read(w.claimed)) // it does not ask for them, but they did arrive
+    w.messages.length = 1 // compacted
+  }
+  expect(await w.request(writes)).toEqual(['[handoff] This call did NOT run. If it writes the handoff, use the Write tool, which waits for nothing. ' +
+    'If it does something else, repeat it, and it gets the lasting facts that it needs.'])
+  expect((await w.request(writes))[0]).toContain(FACT.caja)
+  expect(await w.request(writes)).toEqual([undefined])
+  w.messages.length = 1 // compacted
+  expect((await w.request(writes))[0]).toContain(FACT.caja)
 })
 
 test('without `factBook` no call is stopped, and no request looked at', async ($, on) => {

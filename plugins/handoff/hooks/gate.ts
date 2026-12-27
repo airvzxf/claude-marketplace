@@ -39,7 +39,7 @@ export type Gate = {
   given: ReadonlySet<string> | undefined
   /** The facts handed over that no look has found yet: how many times, and in which request the last one. */
   handed: Map<string, { times: number; step: number }>
-  /** What was told once: the books that cannot be read, an error of ours, the facts that never arrive. */
+  /** What was told once: the books that cannot be read, an error of ours, the facts that never arrive, the tool for the handoff. */
   told: Set<string>
   /** Whether a person wrote the last prompt. */
   isPerson: boolean
@@ -157,6 +157,14 @@ function hand (gate: Gate, needed: readonly Needed[]): string {
 const topicsOf = (needed: readonly Needed[]) => [...new Set(needed.flatMap(({ topics }) => topics))]
 const REPEAT = 'then repeat the call as it is, or change it if a fact says so.'
 
+const folderOf = ({ path }: Shelf) => path.slice(0, path.lastIndexOf('/archive/'))
+/**
+ * Whether a command may write the handoff: its whole text is then in the call and touches nearly every topic, just when the
+ * context is fullest, while the tools that write files wait for nothing there.
+ */
+const mayWriteHandoff = ({ tool, command }: Input, shelves: readonly Shelf[]) =>
+  tool === 'Bash' && String(command).includes('<<') && shelves.some(shelf => String(command).includes(folderOf(shelf)))
+
 /**
  * Whether a call that acts has to wait: `deny` is what the model reads instead, and `tell` a line for the person. `read` gives
  * the messages as they are now.
@@ -175,6 +183,10 @@ export async function judgeCall (gate: Gate, input: Input, read: () => Promise<r
     : {}
   if (stuck.length) gate.told.add('stuck')
   if (!missing.length) return tell
+  if (!gate.told.has('write') && mayWriteHandoff(input, shelves)) {
+    gate.told.add('write')
+    return { ...tell, deny: '[handoff] This call did NOT run. If it writes the handoff, use the Write tool, which waits for nothing. If it does something else, repeat it, and it gets the lasting facts that it needs.' }
+  }
   // What came with the refusal of another call of this response, or with a `Read` in it, was not there when it was written.
   const now = linesIn(await read())
   const late = missing.filter(({ fact }) => !isIn(now, fact.line) && gate.handed.get(fact.line)?.step !== gate.step)
@@ -205,7 +217,7 @@ export function noteForPrompt (gate: Gate, prompt: string, messages: readonly Me
 
 /** What to do about the books that cannot be read, told once; undefined when there are none. */
 function lostNote (gate: Gate, shelves: readonly Shelf[]): string | undefined {
-  const lost = shelves.flatMap(({ path, lost }) => lost.map(book => ({ ...book, path, folder: path.slice(0, path.lastIndexOf('/archive/')) })))
+  const lost = shelves.flatMap(shelf => shelf.lost.map(book => ({ ...book, path: shelf.path, folder: folderOf(shelf) })))
     .filter(({ ref }) => !gate.told.has(ref))
   if (!lost.length) return undefined
   for (const { ref } of lost) gate.told.add(ref)

@@ -292,10 +292,11 @@ const itemLines = (items: readonly string[]) => items.map(item => `- ${item}`)
  * Reads the books of a handoff: its own, by its name; those its catalog names, when a version without books wrote it after
  * resuming one of ours; and any other of this folder that its text names. For one that is missing or fails its check, the
  * books before it. `claimedBy` names the handoffs that a session claimed: a handoff that has no book, as the option was off,
- * still gets the topics that the books before it had.
+ * still gets the topics that the books before it had. Without it the option is off now: the text of a handoff that has
+ * neither a book nor a catalog is then only text, whatever books it names, as before there were any.
  */
 export async function gather (
-  name: string, text: string, folder: string, read: Reader, claimedBy: (sid: string) => readonly string[] = () => []
+  name: string, text: string, folder: string, read: Reader, claimedBy?: (sid: string) => readonly string[]
 ): Promise<Source> {
   const all = itemsOf(text)
   const items = all.filter(item => !isHeading(item))
@@ -328,7 +329,8 @@ export async function gather (
   for (const ref of pointers.keys()) await open(ref, own, true)
   const said = items.filter(pointerOf).reduce((rest, item) => rest.replace(item, ''), text)
   const slug = folder.slice(folder.lastIndexOf('/') + 1)
-  for (const [, dir, ref] of said.matchAll(/\/claude-handoffs\/([^/\s]+)\/(facts\/[^/\s]+?\.md)(?![\p{L}\p{N}])/gu)) {
+  const areRead = claimedBy !== undefined || own.length > 0 || lost.length > 0
+  for (const [, dir, ref] of areRead ? said.matchAll(/\/claude-handoffs\/([^/\s]+)\/(facts\/[^/\s]+?\.md)(?![\p{L}\p{N}])/gu) : []) {
     if (dir === slug) await open(ref!, named, true)
   }
 
@@ -371,7 +373,7 @@ export async function gather (
   if (!own.length && !before.length) {
     const visit = async (handoff: string, been: Set<string>): Promise<void> => {
       const [, sid] = /-(\w{8})$/.exec(stemOf(handoff)) ?? []
-      for (const earlier of sid ? claimedBy(sid) : []) {
+      for (const earlier of sid && claimedBy ? claimedBy(sid) : []) {
         const ref = bookRef(earlier)
         if (been.has(ref)) continue
         been.add(ref)
@@ -606,13 +608,23 @@ export function bind (b: Binding): Bound {
   ])
   // The book never shrinks by itself: what it had is still there, or is retired in it.
   const exact = new Set(facts.map(({ text }) => text))
+  // The numbers that the model wrote: a fact that it writes without one may get that of another, which it left out.
+  const written = new Set(items.map(item => Number(STAMPED.exec(item)?.[1] ?? 0)))
   const missing: Entry[] = []
   for (const fact of own?.book.facts ?? []) {
     const isOurs = fact.stamp.endsWith(` ${sid}`)
     const isThere = isOurs ? exact.has(fact.text) : byKey.has(keyOf(fact.text))
     if (isThere || read.has(pointerOf(fact.line.slice(2))?.ref ?? '') || retiredHere.some(line => line.endsWith(` (was: ${fact.text})`))) continue
-    if (isOurs) retired.add(`- retired F${fact.id}: ${byId.has(fact.id) ? 'reworded' : 'taken out'} by the session that added it (was: ${fact.text})`)
-    else missing.push(fact)
+    if (!isOurs) {
+      missing.push(fact)
+      continue
+    }
+    const isReworded = written.has(fact.id) || byKey.has(keyOf(fact.text))
+    retired.add(`- retired F${fact.id}: ${isReworded ? 'reworded' : 'taken out'} by the session that added it (was: ${fact.text})`)
+    // A model that writes its handoff again after a compaction may have only forgotten it; one that wrote `retire` did not.
+    if (!isReworded && !carried.retired.includes(fact.id)) {
+      problems.push(`F${fact.id}, which this session added, is no longer in the handoff: "${fact.text}" It stays readable in ${path}, under "Retired facts"; if it still holds, write it again`)
+    }
   }
   if (missing.length) return unbound(b, `the handoffs before it no longer give ${rangesOf(missing.map(({ id }) => id))}, which ${path} has. That book is left as it was, and those facts are back in the handoff`, missing)
 

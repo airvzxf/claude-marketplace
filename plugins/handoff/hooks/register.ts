@@ -3,7 +3,7 @@ import {
   bind, type Binding, type Book, bookRef, bookText, boundNote, fillBack, gather, hasCatalog, readBook, type Reader, unbound
 } from './book'
 import { carriedNote } from './facts'
-import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, shelfOf, startRequest } from './gate'
+import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, type Shelf, shelfOf, startRequest } from './gate'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
   isForcedResume, type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
@@ -216,7 +216,8 @@ export const register: Register = (on, options) => {
     lastSession = e.session_id
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
-      Object.assign(gate, newGate())
+      // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
+      if (e.source !== 'fork') Object.assign(gate, newGate())
     }
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [boundaryRule(alone.enabled)]
@@ -590,12 +591,13 @@ async function readerOf ($: EngineInterface, folder: string): Promise<{ read: Re
 
 /** Reads the books of the handoffs that this session claimed and nobody read yet. */
 async function findShelves ($: EngineInterface, gate: Gate): Promise<void> {
-  const found = new Map(gate.shelves)
+  const known = gate.shelves
+  const found = new Map<string, Shelf>()
   const folder = await sessionFolder($)
   if (folder) {
     const id = (await $.session.id()).slice(0, 8)
     const { read, claimedBy } = await readerOf($, folder)
-    for (const name of claimedBy(id).filter(name => !found.has(name))) {
+    for (const name of claimedBy(id).filter(name => !known?.has(name))) {
       const path = `${folder}/archive/${name}`
       found.set(name, shelfOf(path, await gather(name, await $.fs.read(path), folder, read)))
     }
@@ -603,7 +605,8 @@ async function findShelves ($: EngineInterface, gate: Gate): Promise<void> {
     const real = (await $.fs.stat(root, { resolve: true }).catch(() => undefined))?.realPath ?? root
     gate.places = [folder, folder.slice(folder.lastIndexOf('/') + 1), real, root].filter(place => place.length > 1).sort((a, b) => b.length - a.length)
   }
-  gate.shelves = found
+  // Two calls can end at once: what the other one found meanwhile stays, and when it failed, the next call looks again.
+  if (!known || gate.shelves) gate.shelves = new Map([...gate.shelves ?? [], ...found])
 }
 
 /** Keeps the conversation as a request starts with it. The response waits for this, so the calls are the ones to read it. */

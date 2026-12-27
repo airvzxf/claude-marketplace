@@ -63,6 +63,14 @@ test('start: the first response is the smallest one seen until a handoff is read
   expect(after([[20_000]], read)).toBe(read)
 })
 
+test('start: the lines that a handoff had when it was read are kept with its furthest line', async () => {
+  const other = '20261219-120000-cccccccc.claimed-bbbbbbbb.md'
+  const read = after([[30_000], [31_000, { ...page(500), total: 900 }], [31_000, { ...page(9, other), total: 9 }], [81_000, { ...page(900), total: 900 }], [120_000]])
+  expect(read).toEqual({ first: 30_000, added: 89_000, read: { [NAME]: 900, [other]: 9 }, lines: { [NAME]: 900, [other]: 9 } })
+  expect(after([[121_000, { ...page(100), total: 902 }], [122_000]], read)).toBe(read) // it grew, and nothing new of it was read
+  expect(after([[121_000, { ...page(902), total: 902 }]], read).lines).toEqual({ [NAME]: 902, [other]: 9 })
+})
+
 test('start: a context that shrinks during a reading takes nothing away', async () => {
   expect(sizeOf(after([[30_000], [100_000, page(900)], [60_000], [90_000]]))).toBe(30_000)
 })
@@ -71,9 +79,10 @@ test('start: a call reads a page only with `Read`, of a handoff that this sessio
   const call = (over = {}) => pageOf({
     session_id: ID, tool_name: 'Read', tool_input: { file_path: PATH }, tool_response: { type: 'text', file: { startLine: 301, numLines: 300, totalLines: 900 } }, ...over
   })
-  expect(call()).toEqual({ name: NAME, end: 600 })
-  expect(call({ tool_input: { file_path: `C:\\state\\claude-handoffs\\x\\archive\\${NAME}` } })).toEqual({ name: NAME, end: 600 })
-  expect(call({ tool_response: { file: { startLine: 5000, numLines: 0, totalLines: 900 } } })).toEqual({ name: NAME, end: 0 })
+  expect(call()).toEqual({ name: NAME, end: 600, total: 900 })
+  expect(call({ tool_response: { file: { startLine: 301, numLines: 300, totalLines: 'x' } } })).toEqual({ name: NAME, end: 600 })
+  expect(call({ tool_input: { file_path: `C:\\state\\claude-handoffs\\x\\archive\\${NAME}` } })).toEqual({ name: NAME, end: 600, total: 900 })
+  expect(call({ tool_response: { file: { startLine: 5000, numLines: 0, totalLines: 900 } } })).toEqual({ name: NAME, end: 0, total: 900 })
   for (const tool_response of [undefined, null, 'text', {}, { type: 'file_unchanged', file: { filePath: PATH } }, { file: { startLine: '1', numLines: 9 } }]) {
     expect(call({ tool_response })).toEqual({ name: NAME, end: undefined })
   }
@@ -88,9 +97,12 @@ test('start: a call reads a page only with `Read`, of a handoff that this sessio
 
 test('start: what was kept counts only with the shape of a start', async () => {
   const kept = { first: 30_000, added: 0, open: 31_000, read: { [NAME]: 900 } }
-  expect(startIn(kept)).toBe(kept)
+  expect(startIn(kept)).toBe(kept) // as 0.11.0 kept it
+  const now = { ...kept, lines: { [NAME]: 900 } }
+  expect(startIn(now)).toBe(now)
   for (const other of [undefined, null, true, 7, 'x', [], {}, NO_START, { ...kept, first: '30' }, { ...kept, first: undefined }, { ...kept, added: NaN },
-    { ...kept, added: -1 }, { ...kept, open: null }, { ...kept, read: null }, { ...kept, read: { [NAME]: 'all' } }, { first: 1, added: 0 }]) {
+    { ...kept, added: -1 }, { ...kept, open: null }, { ...kept, read: null }, { ...kept, read: { [NAME]: 'all' } }, { first: 1, added: 0 },
+    { ...kept, lines: null }, { ...kept, lines: 9 }, { ...kept, lines: { [NAME]: '900' } }]) {
     expect(startIn(other)).toBe(NO_START)
   }
 })

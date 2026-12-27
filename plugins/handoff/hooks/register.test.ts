@@ -1,14 +1,17 @@
-import type { On, SessionRateLimit } from 'claude-code'
+import type { On, SessionContextBreakdown, SessionCost, SessionRateLimit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { CHANGED_NOTE, FORCED_RULE } from './quota'
 import { bind, bookText, gather } from './book'
-import { register, resume } from './register'
+import { register, report, resume } from './register'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
 
+/** What `session.usage` answers; `breakdown` is a getter in a world that counts how many times it is asked for. */
+type Context = { tokens?: number; rateLimits?: SessionRateLimit[]; startedAt?: number; cost?: SessionCost; breakdown?: SessionContextBreakdown; debug?: string[]; broken?: string }
+
 function world (
-  on: On, context: { tokens?: number; rateLimits?: SessionRateLimit[] }, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
+  on: On, context: Context, logs: string[] = [], root = '/work/app', files?: Record<string, string>, isFrozen = true,
   env: Record<string, string> = {}, ages: Record<string, number> = {}, reads: string[] = [],
   listed?: (path: string) => Promise<void> // waited for once the names are read
 ) {
@@ -24,12 +27,15 @@ function world (
   })
   on('fs.exists', (_, e) => ({ value: files !== undefined && e.path in files }))
   if (isFrozen) on('clock.now', () => ({ value: NOW })) // else the test brings its own clock
-  on('session.usage', () => {
-    const { rateLimits = [], ...size } = context
-    return { value: { startedAt: NOW, context: { window: 1_000_000, ...size }, rateLimits } }
+  on('session.usage', (_, e) => {
+    if (e.breakdown && context.broken === 'breakdown') return { deny: 'EIO' } as never
+    const { rateLimits = [], startedAt = NOW, cost, tokens } = context
+    const size = { ...tokens === undefined ? {} : { tokens }, ...e.breakdown ? { breakdown: context.breakdown } : {} }
+    return { value: { startedAt, context: { window: 1_000_000, ...size }, rateLimits, ...cost ? { cost } : {} } }
   })
   on('ui.log', (_, e) => {
-    logs.push(e.text)
+    if (context.broken === 'log') return { deny: 'EIO' } as never
+    (e.to === 'debug' ? context.debug : logs)?.push(e.text)
     return { value: undefined }
   })
   on('fs.list', async (_, e) => {
@@ -52,7 +58,7 @@ function world (
     return { value: files?.[e.path] ?? '# Ship the guard\n\n- Date: today\n' }
   })
   // No settings hook beneath: each classic event answers nothing of its own.
-  for (const event of ['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
+  for (const event of ['PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
   on('skill.prompt', (_, e) => ({ text: e.text }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
   return logs
@@ -1593,8 +1599,8 @@ test('hold: `sessionPoints` 0 goes on whatever the usage', { options: { ...alone
 const STARTS = { options: { ...LARGE, startTokens: 136_000, maxStartTokens: 300_000 } }
 const CLAIMED = `${FOLDER}/archive/${OLD}.claimed-bbbbbbbb.md`
 /** A `Read` of these lines of the handoff that the session claimed. */
-const paged = (startLine: number, numLines: number, file_path = CLAIMED) => ({
-  tool_name: 'Read', tool_input: { file_path }, tool_response: { type: 'text', file: { filePath: file_path, content: '', startLine, numLines, totalLines: 900 } }
+const paged = (startLine: number, numLines: number, file_path = CLAIMED, totalLines: number | undefined = 900) => ({
+  tool_name: 'Read', tool_input: { file_path }, tool_response: { type: 'text', file: { filePath: file_path, content: '', startLine, numLines, totalLines } }
 })
 
 /**
@@ -1627,7 +1633,7 @@ function startWorld (on: On, $: any) {
   return { respond, ask, end, begin, resumeAt }
 }
 /** What is kept of a session that started with 200k. */
-const KEPT = { first: 30_000, added: 170_000, read: { [`${OLD}.claimed-bbbbbbbb.md`]: 900 } }
+const KEPT = { first: 30_000, added: 170_000, read: { [`${OLD}.claimed-bbbbbbbb.md`]: 900 }, lines: { [`${OLD}.claimed-bbbbbbbb.md`]: 900 } }
 
 test('start: in a session that started at 200k, each notice comes 64k later, with those figures', STARTS, async ($, on) => {
   const w = startWorld(on, $)
@@ -1719,6 +1725,7 @@ test('start: of two calls that read the state before either writes it, none undo
   let isHeld = false
   on('state.get', async (_, e, next) => {
     const read = await next(e)
+    if (e.key !== 'start') return read
     if (isHeld && ++waiting === 2) free()
     if (isHeld) await both
     return read
@@ -1737,13 +1744,13 @@ test('start: of two calls that read the state before either writes it, none undo
 test('start: what is kept goes with the conversation, and is written only when it changes', STARTS, async ($, on) => {
   const kept: unknown[] = []
   on('state.set', (_, e, next) => {
-    kept.push([e.plugin, e.key, e.value, e.lasts])
+    if (e.key === 'start') kept.push([e.plugin, e.key, e.value, e.lasts])
     return next(e)
   })
   const w = startWorld(on, $)
   await w.resumeAt(200_000)
-  const { first, read } = KEPT
-  expect(kept).toEqual([{ first, added: 0, read: {} }, { first, added: 0, open: 31_000, read }, KEPT].map(value => ['handoff', 'start', value, 'transcript']))
+  const { first, read, lines } = KEPT
+  expect(kept).toEqual([{ first, added: 0, read: {} }, { first, added: 0, open: 31_000, read, lines }, KEPT].map(value => ['handoff', 'start', value, 'transcript']))
   await w.respond(210_000, paged(1, 900), {})
   await w.ask(220_000)
   await w.end(230_000)
@@ -1835,8 +1842,8 @@ test('start: without a largest one the limits go up as far as the start, and not
   expect((await w.respond(384_000))[0]).toContain('(warning at 384k)')
 })
 
-for (const options of [LARGE, { ...LARGE, startTokens: 0, maxStartTokens: 300_000 }]) {
-  test(`start: without a usual one nothing is read or written, and the limits are fixed${'startTokens' in options ? ', also with a largest one' : ''}`, { options }, async ($, on) => {
+for (const options of [{ ...LARGE, showReport: false }, { ...LARGE, showReport: false, startTokens: 0, maxStartTokens: 300_000 }]) {
+  test(`start: without a usual one, or reports, nothing is read or written, and the limits are fixed${'startTokens' in options ? ', also with a largest one' : ''}`, { options }, async ($, on) => {
     let calls = 0
     on('state.get', (_, e, next) => { calls++; return next(e) })
     on('state.set', (_, e, next) => { calls++; return next(e) })
@@ -1886,3 +1893,748 @@ for (const value of [null, 7, 'x', [], {}, { ...KEPT, first: 'x' }, { ...KEPT, r
     expect((await w.respond(264_000))[0]).toContain('(warning at 264k)')
   })
 }
+
+// The session reports.
+
+const MIN_MS = 60_000
+/** A handoff of 3 lines and its facts, of 28 KB each one: a real one is as long, and its size tells how many tokens it has. */
+const written = (facts: number) =>
+  `# Go on\n\n## Lasting facts\n${Array.from({ length: facts }, (_, i) => `${`- F${i + 1} [2026-12-05 aaaaaaaa] Dato ${i + 1}: `.padEnd(27_998, 'abcde ')}.\n`).join('')}`
+/** A `Read` of these lines of the claimed handoff, which has 11 unless told otherwise. */
+const part = (startLine: number, numLines: number, path = CLAIMED, total = 11) => paged(startLine, numLines, path, total)
+const WINDOW = { five: '2026-12-05T14:00:00.000Z', week: '2026-12-09T00:00:00.000Z' }
+const limitsAt = (five: number, week: number, resets = WINDOW): SessionRateLimit[] =>
+  [{ kind: 'five_hour', percentUsed: five, resetsAt: resets.five }, { kind: 'seven_day', percentUsed: week, resetsAt: resets.week }]
+const breakdownOf = (totalTokens: number, over: object = {}) => ({
+  totalTokens,
+  categories: [
+    ['system_prompt', 3700], ['system_tools', 9200], ['mcp_tools', 200], ['mcp_instructions', 100], ['custom_agents', 0], ['memory_files', 6600],
+    ['skills', 2700], ['messages', totalTokens - 22_500], ['free_space', 900_000, 'free'], ['mcp_tools_deferred', 5000, 'deferred']
+  ].map(([id, tokens, kind = 'used']) => ({ id, tokens, kind, name: String(id), color: '', isDeferred: kind === 'deferred' })),
+  mcpTools: [
+    { name: 'a', serverName: 'plugin:meter:x', tokens: 200, isLoaded: true }, { name: 'b', serverName: 'plugin:meter:x', tokens: 999, isLoaded: false },
+    { name: 'c', serverName: 'other', tokens: 50, isLoaded: true }
+  ],
+  skills: { skillFrontmatter: [
+    { name: 'h', pluginName: 'handoff', tokens: 300 }, { name: 'm', pluginName: 'meter', tokens: 400 }, { name: 'own', tokens: 2000 }
+  ] },
+  ...over
+}) as unknown as SessionContextBreakdown
+
+/**
+ * The session `bbbbbbbb` with its files, its clock and what it keeps, which a /clear empties. `respond`, `ask` and `end` are as in
+ * `startWorld`; `fail` is a call that failed, and `skill` a run of the skill with these arguments.
+ */
+function reportWorld (on: On, $: any, over: { files?: Record<string, string>; env?: Record<string, string>; kept?: Record<string, unknown>; broken?: string } = {}) {
+  let now = NOW
+  let session_id = 'bbbbbbbb-0000'
+  let total = 25_000
+  let newest = 0
+  const asked = { breakdowns: 0, reads: 0, writes: [] as unknown[] }
+  const read: string[] = [] // the files
+  const told: string[] = [] // to the model, but for what a session starts with
+  const ages: Record<string, number> = {}
+  const state: Record<string, unknown> = { ...over.kept }
+  const versions: Record<string, number> = {}
+  const files: Record<string, string> = {
+    [CLAIMED]: written(8), '/home/me/.claude.json': JSON.stringify({ oauthAccount: { accountUuid: 'one' } }), ...over.files
+  }
+  const context: Context = {
+    rateLimits: limitsAt(16, 80), startedAt: NOW, cost: { usd: 100 }, debug: [], broken: over.broken,
+    get breakdown () { asked.breakdowns++; return breakdownOf(total) }
+  }
+  on('clock.now', () => ({ value: now }))
+  on('session.id', () => ({ value: session_id }))
+  on('fs.write', (_, e) => {
+    files[e.path] = String(e.text)
+    ages[e.path.slice(e.path.lastIndexOf('/') + 1)] = newest -= 1000
+    return { value: undefined } as never
+  })
+  on('state.get', (_, e) => {
+    asked.reads++
+    return (over.broken === 'state.get' ? { deny: 'EIO' } : { value: { value: state[e.key], version: versions[e.key] ?? 0 } }) as never
+  })
+  on('state.set', (_, e) => {
+    const version = versions[e.key] ?? 0
+    if (over.broken === 'state.set') return { deny: 'EIO' } as never
+    if (over.broken === 'every write' || (e.ifVersion ?? version) !== version) return { value: { isSet: false, version } }
+    state[e.key] = JSON.parse(JSON.stringify(e.value))
+    asked.writes.push([e.plugin, e.key, e.lasts])
+    return { value: { isSet: true, version: versions[e.key] = version + 1 } }
+  })
+  const logs = world(on, context, [], '/work/app', files, false, over.env, ages, read)
+  const respond = async (tokens: number, ...calls: object[]): Promise<string[]> => {
+    context.tokens = tokens
+    const results = await Promise.all((calls.length ? calls : [{}]).map(call => $.classic.PostToolUse({
+      tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: '', tool_use_id: 't', session_id, ...call
+    })))
+    told.push(...results.flatMap(result => result.additionalContext ?? []))
+    return logs.splice(0)
+  }
+  const fail = async (tokens: number, call: object) => {
+    context.tokens = tokens
+    await $.classic.PostToolUseFailure({ tool_use_id: 't', error: 'exit 1', session_id, ...call })
+  }
+  const ask = async () => {
+    told.push(...(await $.classic.UserPromptSubmit({ prompt: 'go', session_id })).additionalContext ?? [])
+    return logs.splice(0)
+  }
+  const end = async (tokens: number) => {
+    context.tokens = tokens
+    await $.classic.Stop({ stop_hook_active: false, session_id })
+    return logs.splice(0)
+  }
+  const begin = async (source: string, id = session_id) => {
+    session_id = id
+    if (source === 'clear') { delete state.start; delete state.report }
+    if (source !== 'resume' && source !== 'fork') delete context.tokens
+    if (source === 'startup' || source === 'clear') context.startedAt = now
+    await $.classic.SessionStart({ source, session_id, cwd: '/work/app' })
+  }
+  const skill = async (args: string, size = 25_000) => {
+    total = size
+    await $.skill.prompt({ skill: 'handoff', text: `d='@HANDOFF_FOLDER@'\nArguments: \`${args}\`\n`, pluginName: 'handoff' })
+  }
+  /** Writes the handoff of the session; each time it is newer. */
+  const write = (text: string, name = `20261205-130000-${session_id.slice(0, 8)}.md`) => {
+    files[`${FOLDER}/${name}`] = text
+    ages[name] = newest -= 1000
+  }
+  /** A session that opens and resumes the handoff, until right before it reads it. */
+  const open = async () => {
+    await begin('startup')
+    await ask()
+    await skill('resume')
+    now += 40_000
+    return respond(33_200, { tool_input: { command: 'mv a b', description: 'Claim the handoff' } })
+  }
+  return { respond, fail, ask, end, begin, skill, write, open, context, files, state, asked, read, told, pass: (ms: number) => { now += ms } }
+}
+
+const REPORTS = { options: { ...LARGE, startTokens: 136_000 } }
+const isReport = (line: string) => /^(Session (start|so far|end)| )/.test(line)
+/** The row of a report that begins like this, without its margin. */
+const row = (lines: string[], start: string) => lines.find(line => line.startsWith(`  ${start}`))?.trim()
+const STARTED = [
+  'Session start: 136.2k tokens, 14% of the 1M window; 63.8k left before the first context notice (200k)',
+  '  Loaded before the first prompt: 25.0k (system 3.7k, tools 9.2k, MCP 0.3k, CLAUDE.md and memory 6.6k, skills 2.7k, hooks and other notes 2.5k)',
+  '  Of that, plugins: 0.9k in 2 skills and 1 MCP tool (handoff 0.3k, meter 0.6k)',
+  '  The handoff skill and the prompt: 8.2k',
+  '  Reading the handoff: 102.2k = 20261220-120000-aaaaaaaa.md, 224 KB, 11 lines, 8 lasting facts (100% of the file)',
+  '  Other steps until here: 0.8k',
+  '  In 40s; 5-hour limit 16%, weekly 80%'
+]
+const described = (description: string) => ({ tool_input: { command: 'x', description } })
+
+test('report: when the handoff has been read, the next call shows what the context is made of, once', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  expect(await w.open()).toEqual([])
+  expect(await w.respond(34_000, part(1, 11))).toEqual([])
+  expect(await w.respond(136_200)).toEqual(STARTED)
+  expect([await w.respond(137_000, {}, {}), await w.respond(138_000, part(1, 11)), await w.respond(140_000), await w.end(150_000), await w.ask()].flat()).toEqual([])
+  expect([w.asked.breakdowns, w.told]).toEqual([2, []])
+})
+
+test('report: two calls that end at once show one start report', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  expect(await w.respond(136_200, {}, {}, {})).toEqual(STARTED)
+})
+
+test('report: without a call after the reading, it comes when the turn ends, after the other lines', { options: { ...LARGE, warnTokens: 100_000 } }, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  const [first, ...others] = await w.end(136_200)
+  expect(first).toBe('Context ~136k tokens (warning at 100k). Plan a /handoff at the end of the current task.')
+  expect(others).toEqual([STARTED[0]!.replace(/;.*/, '; past the first context notice (100k)'), ...STARTED.slice(1)])
+})
+
+test('report: a handoff read in pages is told only after the last one, in one response or in several', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 4))
+  expect(await w.respond(60_000)).toEqual([])
+  await w.respond(60_500, part(8, 4), part(5, 3))
+  const lines = await w.respond(136_200)
+  expect(row(lines, 'Reading')).toContain('101.7k = 20261220') // 26k, and then 75.7k
+  expect(row(lines, 'Other')).toBe('Other steps until here: 1.3k')
+})
+
+test('report: a turn that ends with only a part read tells that part', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 4))
+  expect(await w.respond(60_000)).toEqual([])
+  const files = w.read.length
+  await w.respond(60_500)
+  expect(w.read.length).toBe(files) // no more was read of it: it is not looked at again
+  expect(row(await w.end(61_000), 'Reading')).toContain('26.0k, only the part read with the Read tool; 20261220-120000-aaaaaaaa.md, 224 KB')
+})
+
+test('report: lines that the engine did not say count as all of them', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, { tool_name: 'Read', tool_input: { file_path: CLAIMED } })
+  expect(await w.respond(136_200)).toEqual(STARTED)
+})
+
+/** The answer of the user that the skill puts in the claimed handoff, often right after its last page was read. */
+const answered = (w: ReturnType<typeof reportWorld>) => { w.files[CLAIMED] += '  → Answer: A\n' }
+
+test('report: an answer written in the handoff right after it was read does not make it one read in part', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 6))
+  await w.respond(80_000, part(7, 5))
+  answered(w)
+  const lines = await w.respond(136_200, { tool_name: 'Edit', tool_input: { file_path: CLAIMED } })
+  expect(lines[0]).toBe(STARTED[0])
+  expect(row(lines, 'Reading')).toContain('102.2k = 20261220-120000-aaaaaaaa.md, 224 KB, 12 lines')
+})
+
+test('report: that the last page was read is kept, for a second look and for after a reload', REPORTS, async ($, on) => {
+  const name = `${OLD}.claimed-bbbbbbbb.md`
+  const w = reportWorld(on, $, { kept: { start: { first: 33_200, added: 0, open: 34_000, read: { [name]: 11 }, lines: { [name]: 11 } }, report: { isResume: true } } })
+  answered(w)
+  w.context.tokens = 34_000
+  expect(await w.ask()).toEqual([])
+  expect((await w.respond(136_200))[0]).toBe(STARTED[0])
+})
+
+test('report: a page that the engine says is not the last one waits, whatever the file has now', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11, CLAIMED, 14))
+  expect(await w.respond(136_200)).toEqual([])
+  await w.respond(136_300, part(12, 3, CLAIMED, 14))
+  expect((await w.respond(137_000))[0]).toContain('Session start: 137.0k')
+})
+
+test('report: without its lines from the engine, a handoff is compared with the ones it has now', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  const page = (startLine: number, numLines: number) => ({ ...part(1, 1), tool_response: { file: { startLine, numLines } } })
+  await w.respond(34_000, page(1, 10))
+  expect(await w.respond(136_000)).toEqual([])
+  await w.respond(136_000, page(11, 1))
+  expect((await w.respond(136_200))[0]).toBe(STARTED[0])
+})
+
+test('report: the other calls of the responses that read the handoff are told with its size', REPORTS, async ($, on) => {
+  const other = { tool_name: 'Read', tool_input: { file_path: '/work/app/a.ts' } }
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, {}, part(1, 4), other)
+  await w.respond(60_000, part(5, 3), part(8, 4))
+  await w.fail(130_000, { tool_name: 'Bash', tool_input: { command: 'no' } }) // nobody looks at the start then, so it is in the size too
+  const lines = await w.respond(136_200, {}, {})
+  expect(row(lines, 'Reading')).toContain('Reading the handoff: 102.2k with 3 other calls = 20261220-120000-aaaaaaaa.md')
+})
+
+test('report: the calls that come before a page, or after it was measured, are not told with it', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 4), {})
+  await w.respond(60_000, {}, {})
+  await w.respond(61_000, part(1, 4), {}) // the same page again adds nothing to the start
+  await w.respond(62_000, part(5, 7))
+  expect(row(await w.respond(136_200), 'Reading')).toContain('Reading the handoff: 100.2k with 1 other call = ')
+})
+
+test('report: after a reload in the middle of the reading nothing is said of other calls', REPORTS, async ($, on) => {
+  const name = `${OLD}.claimed-bbbbbbbb.md`
+  const w = reportWorld(on, $, { kept: { start: { first: 33_200, added: 0, open: 34_000, read: { [name]: 4 }, lines: { [name]: 11 } }, report: { isResume: true } } })
+  await w.respond(60_000, part(5, 7), {}, {})
+  expect(row(await w.respond(136_200), 'Reading')).toContain('Reading the handoff: 102.2k = ')
+})
+
+test('report: what was kept before a reload shows no start report again, and the steps say that they are not all', REPORTS, async ($, on) => {
+  const kept = {
+    start: { first: 33_200, added: 102_200, read: { [`${OLD}.claimed-bbbbbbbb.md`]: 11 } },
+    report: { skillTokens: 8200, isResume: true, started: { tokens: 136_200, handoffs: 1, bytes: 224_026, facts: 8, read: 102_200 } }
+  }
+  const w = reportWorld(on, $, { kept })
+  expect([await w.respond(150_000, described('One')), await w.respond(160_000)].flat()).toEqual([])
+  w.write(written(8))
+  const lines = await w.end(161_000)
+  expect(lines[0]).toContain('Session end: 161.0k tokens')
+  expect(row(lines, 'Start')).toBe('Start 136.2k + work and closing 24.8k')
+  expect(row(lines, 'Heaviest')).toBe('Heaviest steps of the work (since the plugin was reloaded): 10.0k Bash "One" · 1.0k Bash ls')
+})
+
+test('report: in a session that worked before it resumed, that work is in the other steps', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.begin('startup')
+  await w.ask()
+  await w.respond(26_000)
+  await w.end(90_000)
+  await w.ask()
+  await w.skill('resume', 91_000)
+  await w.respond(99_200)
+  await w.respond(100_000, part(1, 11))
+  const lines = await w.respond(202_200)
+  expect(row(lines, 'Loaded')).toContain('25.0k (')
+  expect(row(lines, 'The handoff skill')).toBe('The handoff skill and the prompt: 8.2k')
+  expect(row(lines, 'Reading')).toContain('102.2k = ')
+  expect(row(lines, 'Other')).toBe('Other steps until here: 66.8k')
+})
+
+test('report: when the model runs the skill, its own call does not count as the response that has the text', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.begin('startup')
+  await w.ask()
+  await w.skill('resume', 25_500) // while its response is still arriving
+  await w.respond(25_300, { tool_name: 'Skill', tool_input: { skill: 'handoff:handoff' } })
+  await w.respond(33_700, part(1, 11))
+  expect(row(await w.respond(136_200), 'The handoff skill')).toBe('The handoff skill and the prompt: 8.2k')
+})
+
+test('report: a handoff read with a command is told when the turn ends, without its size', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  expect([await w.respond(34_000, { tool_input: { command: `cat ${CLAIMED}` } }), await w.respond(136_200)].flat()).toEqual([])
+  const lines = await w.end(136_500)
+  expect(row(lines, 'Reading')).toBe('Reading the handoff: not measured, as no Read of the claimed file was seen: it is in the other steps; ' +
+    '20261220-120000-aaaaaaaa.md, 224 KB, 11 lines, 8 lasting facts (100% of the file)')
+  expect(row(lines, 'Other')).toBe('Other steps until here: 103.3k')
+  expect(lines[0]).toBe('Session so far: 136.5k tokens, 14% of the 1M window; 63.5k left before the first context notice (200k)')
+  expect(await w.end(137_000)).toEqual([])
+})
+
+for (const [what, call, start] of [
+  ['read with a command', { tool_input: { command: 'cat' } }, '33.2k + work 166.8k'], ['read only in part', part(1, 4), '59.2k + work 140.8k']
+] as const) {
+  test(`report: with a handoff ${what}, a session of one turn has at its end the start that is known`, REPORTS, async ($, on) => {
+    const w = reportWorld(on, $)
+    await w.open()
+    await w.respond(34_000, call)
+    await w.respond(60_000, described('Work'))
+    await w.respond(190_000)
+    w.write(written(8))
+    await w.respond(200_000)
+    const lines = (await w.end(205_000)).filter(isReport)
+    expect(lines.filter(line => line.startsWith('Session')).map(line => line.split(' tokens')[0])).toEqual(['Session so far: 205.0k', 'Session end: 205.0k'])
+    expect(row(lines, 'Start')).toBe(`Start ${start} + closing 5.0k`)
+    expect(row(lines, 'Heaviest')).toContain('Heaviest steps of the work: 130.0k Bash "Work"')
+  })
+}
+
+test('report: a turn that ends before anything was claimed, or in a session that resumed nothing, shows nothing', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  delete w.files[CLAIMED]
+  await w.open()
+  expect(await w.end(35_000)).toEqual([])
+  w.files[CLAIMED] = written(8)
+  await w.begin('clear', 'cccccccc-0000')
+  await w.ask()
+  await w.respond(26_000)
+  expect(await w.end(30_000)).toEqual([])
+})
+
+test('report: with two handoffs claimed it waits for both, and tells their sums', REPORTS, async ($, on) => {
+  const other = CLAIMED.replace('aaaaaaaa', 'cccccccc')
+  const w = reportWorld(on, $, { files: { [other]: written(2) } })
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  expect(await w.respond(86_000)).toEqual([])
+  await w.respond(86_100, part(1, 5, other, 5))
+  const lines = await w.respond(136_200)
+  expect(row(lines, 'Reading')).toBe('Reading the handoff: 102.1k = 2 handoffs, 280 KB, 16 lines, 10 lasting facts (100% of the files)')
+  w.write(written(12))
+  const { report } = w.state as { report: { started: object } }
+  expect(report.started).toEqual({ tokens: 136_200, handoffs: 2, bytes: 280_052, facts: 10, read: 102_100 })
+  expect(row(await w.end(140_000), 'Handoff')).toBe('Handoff written: 20261205-130000-bbbbbbbb.md, 336 KB, about 123k tokens, 12 lasting facts')
+})
+
+for (const [what, begin] of [
+  ['the plugin was loaded later', async () => {}],
+  ['the conversation began elsewhere', async w => { await w.begin('resume') }],
+  ['the first prompt still has the size of the session before', async w => {
+    w.context.tokens = 270_000
+    await w.begin('startup')
+    w.context.tokens = 270_000
+  }]
+] as [string, (w: ReturnType<typeof reportWorld>) => Promise<void>][]) {
+  test(`report: when ${what}, nothing is said of what was loaded`, REPORTS, async ($, on) => {
+    const w = reportWorld(on, $)
+    await begin(w)
+    await w.ask()
+    await w.skill('resume')
+    await w.respond(33_200)
+    await w.respond(34_000, part(1, 11))
+    const lines = await w.respond(136_200)
+    expect(lines.slice(1)).toEqual([STARTED[3], STARTED[4], '  What was loaded, and other steps until here: 25.8k', '  In 0s; 5-hour limit 16%, weekly 80%'])
+    w.write(written(8))
+    const last = await w.end(140_000)
+    expect(row(last, 'The next session')).toBe(undefined)
+    expect(row(last, '5-hour')).toBe('5-hour limit 16%, weekly 80%, all sessions included')
+  })
+}
+
+test('report: the session before is told when it showed its end report in this terminal', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  const next = 'cccccccc-0000'
+  const claim = CLAIMED.replace('claimed-bbbbbbbb', 'claimed-cccccccc')
+  w.files[claim] = written(8)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200)
+  w.pass(43 * MIN_MS)
+  w.write(written(8))
+  await w.end(274_400)
+  await w.begin('clear', next)
+  await w.open()
+  await w.respond(34_000, part(1, 11, claim))
+  const lines = await w.respond(136_200)
+  expect(lines).toEqual([...STARTED, '  The session before it: 136.2k to 274.4k tokens in 43m 40s'])
+  // The one after a session without an end report says nothing of the one before that.
+  const last = CLAIMED.replace('claimed-bbbbbbbb', 'claimed-dddddddd')
+  w.files[last] = written(8)
+  await w.begin('clear', 'dddddddd-0000')
+  await w.open()
+  await w.respond(34_000, part(1, 11, last))
+  expect(await w.respond(136_200)).toEqual(STARTED)
+})
+
+test('report: a fork goes on with the start and the steps of its conversation', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200, described('One'))
+  await w.respond(150_000)
+  await w.begin('fork', 'cccccccc-0000')
+  await w.ask()
+  await w.respond(151_000)
+  w.write(written(8))
+  const lines = await w.end(152_000)
+  expect(lines[1]).toBe('  Start 136.2k + work and closing 15.8k')
+  expect(lines[2]).toContain('  Heaviest steps of the work: 13.8k Bash "One"')
+})
+
+/** A session that read its handoff, worked until 264.6k and ran the skill to write its own; what its end shows once `edit` ran. */
+async function toTheEnd (w: ReturnType<typeof reportWorld>, edit: () => unknown = () => {}) {
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200, { tool_name: 'Read', tool_input: { file_path: '/work/app/register.ts' } })
+  await w.respond(174_400, described('Search the mod API types'))
+  await w.respond(195_400, described('Run the tests'), {}, {})
+  await w.respond(207_800, {})
+  await w.respond(264_600)
+  await w.skill('')
+  await w.respond(269_000)
+  w.pass(42 * MIN_MS)
+  w.write(written(10))
+  w.context.rateLimits = limitsAt(41.6, 83)
+  w.context.cost = { usd: 112.4 }
+  await edit()
+  return (await w.end(274_400)).filter(isReport)
+}
+const ENDED = [
+  'Session end: 274.4k tokens, 27% of the 1M window, in 42m 40s',
+  '  Start 136.2k + work 128.4k + closing 9.8k',
+  '  Heaviest steps of the work: 56.8k Bash ls · 38.2k Read register.ts · 21.0k Bash "Search the mod API types" · 12.4k Bash "Run the tests" and 2 more',
+  '  Handoff written: 20261205-130000-bbbbbbbb.md, 280 KB (+56 KB), about 128k tokens, 10 lasting facts (+2)',
+  '  The next session will start at about 161k tokens, 64.0k before its first context notice (224k)',
+  '  5-hour limit 16% to 41%, weekly 80% to 83%, all sessions included; about 12.40 USD at API prices'
+]
+
+test('report: when the session wrote its handoff, the end of the turn shows what it was spent on', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  expect(await toTheEnd(w)).toEqual(ENDED)
+  expect(w.asked.breakdowns).toBe(2)
+  expect(w.told.every(note => note.startsWith('[context-guard]'))).toBe(true)
+  expect([await w.end(275_000), await w.ask(), await w.respond(276_000), await w.end(277_000)].flat().filter(isReport)).toEqual([])
+})
+
+test('report: a handoff written again gets another report, whose closing begins when the skill ran again', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await toTheEnd(w)
+  w.write(written(11))
+  expect(row(await w.end(280_000), 'Start')).toBe('Start 136.2k + work and closing 143.8k')
+  await w.respond(290_000)
+  await w.skill('another note')
+  w.write(written(12), '20261205-140000-bbbbbbbb.md')
+  const lines = await w.end(296_000)
+  expect(row(lines, 'Start')).toBe('Start 136.2k + work 153.8k + closing 6.0k')
+  expect(row(lines, 'Handoff')).toContain('20261205-140000-bbbbbbbb.md, 336 KB (+112 KB), about 153k tokens, 12 lasting facts (+4)')
+  expect(w.asked.breakdowns).toBe(2)
+})
+
+test('report: a session that resumed nothing starts with its first response, and the skill that writes tells the size of the next one', { options: LARGE }, async ($, on) => {
+  const w = reportWorld(on, $)
+  delete w.files[CLAIMED]
+  await w.begin('startup')
+  await w.ask()
+  await w.respond(26_000, described('One'))
+  await w.respond(50_000)
+  await w.skill('', 51_000)
+  await w.respond(59_200)
+  w.write(written(8))
+  const lines = await w.end(60_000)
+  expect(lines[1]).toBe('  Start 26.0k + work 24.0k + closing 10.0k')
+  expect(lines[2]).toBe('  Heaviest steps of the work: 24.0k Bash "One"')
+  expect(row(lines, 'Handoff')).toBe('Handoff written: 20261205-130000-bbbbbbbb.md, 224 KB, about 90k tokens, 8 lasting facts')
+  expect(row(lines, 'The next')).toBe('The next session will start at about 123k tokens, 77.2k before its first context notice (200k)')
+})
+
+for (const [what, call] of [
+  ['a Write', { tool_name: 'Write', tool_input: { file_path: `${FOLDER}/20261205-130000-bbbbbbbb.md` } }],
+  ['an Edit', { tool_name: 'Edit', tool_input: { file_path: `${FOLDER}/20261205-130000-bbbbbbbb.md` } }],
+  ['a command', { tool_input: { command: 'cat > handoff', description: 'Write it' } }]
+] as const) {
+  test(`report: without another run of the skill, the closing begins at ${what} that leaves the handoff new or changed`, REPORTS, async ($, on) => {
+    const path = `${FOLDER}/20261205-130000-bbbbbbbb.md`
+    const w = reportWorld(on, $)
+    await w.open()
+    await w.respond(34_000, part(1, 11))
+    await w.respond(136_200, described('Work'))
+    await w.respond(200_000, described('Look at the folder'))
+    w.write('# Go on\n\n## Lasting facts\n- Uno nuevo.\n')
+    const before = w.files[path]
+    await w.respond(210_000, call)
+    expect(w.files[path] === before).toBe(false) // the plugin wrote in it too
+    await w.respond(220_000)
+    await w.respond(225_000)
+    const lines = (await w.end(230_000)).filter(isReport)
+    expect(lines[1]).toBe('  Start 136.2k + work 73.8k + closing 20.0k')
+    expect(lines[2]).toBe('  Heaviest steps of the work: 63.8k Bash "Work" · 10.0k Bash "Look at the folder"')
+    // The next turns: what the plugin wrote after that call is no news, and a change of the handoff is.
+    await w.ask()
+    await w.respond(240_000)
+    await w.respond(250_000)
+    expect((await w.end(251_000)).filter(isReport)).toEqual([])
+    await w.respond(260_000)
+    w.write(`${w.files[path]}\n## Next step\nOther.\n`)
+    await w.respond(270_000, call)
+    expect((await w.end(271_500)).filter(isReport)[1]).toBe('  Start 136.2k + work 133.8k + closing 1.5k')
+  })
+}
+
+test('report: a run of the skill to write is the beginning of the closing, also when a call writes the handoff later', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200)
+  await w.respond(200_000)
+  await w.skill('')
+  await w.respond(210_000)
+  w.write(written(8))
+  await w.respond(220_000, { tool_name: 'Write', tool_input: { file_path: `${FOLDER}/20261205-130000-bbbbbbbb.md` } })
+  expect(row(await w.end(230_000), 'Start')).toBe('Start 136.2k + work 63.8k + closing 30.0k')
+})
+
+test('report: a handoff that no call was seen to write has its closing in the work, and says nothing of the next session', { options: LARGE }, async ($, on) => {
+  const w = reportWorld(on, $)
+  delete w.files[CLAIMED]
+  await w.begin('startup')
+  await w.ask()
+  await w.respond(26_000)
+  w.write('# Go on\n')
+  await w.respond(30_000, { tool_name: 'Write', tool_input: {}, agent_id: 'a1' })
+  const lines = await w.end(60_000)
+  expect(lines[1]).toBe('  Start 26.0k + work and closing 34.0k')
+  expect(row(lines, 'Handoff')).toBe('Handoff written: 20261205-130000-bbbbbbbb.md, 0.0 KB, about 0k tokens')
+  expect(row(lines, 'The next')).toBe(undefined)
+})
+
+test('report: a run of the skill is a closing only when it is to write', { options: LARGE }, async ($, on) => {
+  const w = reportWorld(on, $)
+  // It says nothing of what it is for, and a handoff is read after it.
+  await w.begin('startup')
+  await w.ask()
+  await w.respond(26_000)
+  await w.skill('')
+  await w.respond(33_200)
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200)
+  w.write(written(8))
+  await w.respond(139_000)
+  expect((await w.end(140_000))[1]).toBe('  Start 136.2k + work 2.8k + closing 1.0k')
+  // It is to resume one, and there is none.
+  await w.begin('clear', 'cccccccc-0000')
+  await w.ask()
+  await w.respond(26_000)
+  await w.skill('resume')
+  await w.respond(34_000)
+  w.write(written(8))
+  expect((await w.end(40_000))[1]).toBe('  Start 26.0k + work and closing 14.0k')
+})
+
+test('report: a compaction before the start report leaves none', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.begin('compact')
+  await w.respond(30_000, part(1, 11))
+  expect([await w.respond(132_000), await w.end(133_000)].flat()).toEqual([])
+})
+
+test('report: a session that was compacted is told to the next one without its start', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  const claim = CLAIMED.replace('claimed-bbbbbbbb', 'claimed-cccccccc')
+  w.files[claim] = written(8)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200)
+  await w.begin('compact')
+  w.write(written(8))
+  await w.end(50_000)
+  await w.begin('clear', 'cccccccc-0000')
+  await w.open()
+  await w.respond(34_000, part(1, 11, claim))
+  expect((await w.respond(136_200)).at(-1)).toBe('  The session before it: 50.0k tokens in 40s')
+})
+
+test('report: after a compaction the start is not shown again, and the end has no split', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(136_200, described('Before'))
+  await w.respond(200_000)
+  await w.begin('compact')
+  const writes = w.asked.writes.length
+  await w.begin('compact')
+  expect(w.asked.writes.length).toBe(writes)
+  await w.respond(40_000, part(1, 11))
+  expect([await w.respond(100_000, described('After')), await w.respond(108_000)].flat()).toEqual([])
+  await w.skill('')
+  w.write(written(8))
+  const lines = await w.end(110_000)
+  expect(lines.slice(0, 3)).toEqual([
+    'Session end: 110.0k tokens, 11% of the 1M window, in 40s', '  No start, work and closing: this is the size after a compaction',
+    '  Heaviest steps of the work: 60.0k Read 20261220-120000-aaaaaaaa.claimed-b… · 8.0k Bash "After"'
+  ])
+})
+
+for (const [what, edit, expected] of [
+  ['another account', w => { w.files['/home/me/.claude.json'] = '{"oauthAccount":{"accountUuid":"two"}}' }, '5-hour limit 41%, weekly 83%, all sessions included; about 12.40 USD at API prices'],
+  ['another reset', w => { w.context.rateLimits = limitsAt(5, 83, { ...WINDOW, five: '2026-12-05T19:00:00.000Z' }) }, '5-hour limit 5%, weekly 80% to 83%, all sessions included; about 12.40 USD at API prices'],
+  ['a window that is over', w => { w.pass(3 * 60 * MIN_MS) }, 'weekly 80% to 83%, all sessions included; about 12.40 USD at API prices'],
+  ['no usage', w => { w.context.rateLimits = [] }, 'about 12.40 USD at API prices'],
+  ['a model without a price', w => { w.context.cost = { usd: 112.4, hasUnknownPrice: true } }, '5-hour limit 16% to 41%, weekly 80% to 83%, all sessions included'],
+  ['a cost below a cent', w => { w.context.cost = { usd: 100.009 } }, '5-hour limit 16% to 41%, weekly 80% to 83%, all sessions included'],
+  ['a cost that began anew', w => { w.context.cost = { usd: 3 } }, '5-hour limit 16% to 41%, weekly 80% to 83%, all sessions included']
+] as [string, (w: ReturnType<typeof reportWorld>) => void, string][]) {
+  test(`report: the usage at the end, with ${what}`, REPORTS, async ($, on) => {
+    const w = reportWorld(on, $)
+    expect((await toTheEnd(w, () => edit(w))).at(-1)).toBe(`  ${expected}`)
+  })
+}
+
+test('report: a usage that is not known at the first prompt counts from the first response that tells it', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  w.context.rateLimits = []
+  await w.begin('startup')
+  await w.ask()
+  w.context.rateLimits = limitsAt(20, 80)
+  await w.respond(26_000)
+  w.context.rateLimits = limitsAt(30, 81)
+  w.write(written(8))
+  expect(row(await w.end(27_000), '5-hour')).toContain('5-hour limit 20% to 30%, weekly 80% to 81%')
+})
+
+test('report: a failed call, one with a long description, and a message name their steps, and no control character gets out', { options: LARGE }, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.begin('startup')
+  await w.ask()
+  await w.respond(26_000, described('\u001b[31mRed\u0007\n\u202etext\u001b[0m'))
+  await w.fail(30_000, { tool_name: 'Bash', tool_input: { command: 'npm\ttest\n--all' } })
+  await w.respond(36_000, described('A description that is much longer than what fits in a row'))
+  await w.end(43_000)
+  await w.ask()
+  await w.fail(48_000, { tool_name: 'Bash', tool_input: {}, agent_id: 'a1' }) // a size that only the subagent brings is not looked at
+  await w.end(51_000)
+  await w.end(56_000) // another plugin made the model go on
+  w.write(written(8), '20261205-\u001b[2J-bbbbbbbb.md')
+  const lines = await w.end(56_500)
+  expect(row(lines, 'Heaviest')).toBe(
+    'Heaviest steps of the work: 8.0k last reply and your message · 7.0k Bash "A description that is much longe…" · 6.0k Bash npm test --all · 5.0k no tool call · 4.0k Bash "[31mRed text [0m"')
+  expect(row(lines, 'Handoff')).toContain('Handoff written: 20261205- [2J-bbbbbbbb.md, ')
+  for (const line of lines) expect(/\p{C}/u.test(line)).toBe(false)
+})
+
+test('report: nothing is of a subagent', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  const { reads } = w.asked
+  const agent_id = 'a1'
+  await w.respond(34_000, { ...part(1, 11), agent_id })
+  await w.fail(35_000, { tool_name: 'Bash', tool_input: {}, agent_id })
+  expect(w.asked.reads).toBe(reads)
+  expect(await w.respond(136_200)).toEqual([])
+})
+
+test('report: it is the same inside a box', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $, { env: { AGENT_BOX: 'srt-1' } })
+  expect(await toTheEnd(w)).toEqual(ENDED)
+})
+
+test('report: with `showReport` off, nothing is shown, kept or broken down', { options: { ...LARGE, showReport: false } }, async ($, on) => {
+  const w = reportWorld(on, $)
+  let failures = 0
+  expect(await toTheEnd(w, () => { failures++ })).toEqual([])
+  await w.begin('compact')
+  await w.fail(20_000, {})
+  expect([failures, w.asked]).toEqual([1, { breakdowns: 0, reads: 0, writes: [] }])
+})
+
+test('report: it moves no limit, keeps its state with the conversation, and writes only what changed', { options: LARGE }, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  await w.respond(180_000)
+  const { writes } = w.asked
+  const count = writes.length
+  expect(new Set(writes.map(write => JSON.stringify(write)))).toEqual(new Set(['["handoff","report","transcript"]', '["handoff","start","transcript"]']))
+  for (const tokens of [181_000, 190_000, 199_999]) expect(await w.end(tokens)).toEqual([])
+  expect(await w.end(200_000)).toEqual(['Context ~200k tokens (warning at 200k). Plan a /handoff at the end of the current task.'])
+  expect(writes.length).toBe(count)
+})
+
+test('report: the context is broken down three times in a session at most', REPORTS, async ($, on) => {
+  const w = reportWorld(on, $)
+  await w.open()
+  for (let i = 0; i < 4; i++) await w.skill('resume')
+  expect(w.asked.breakdowns).toBe(3)
+})
+
+for (const [what, broken] of [
+  ['cannot break the context down', 'breakdown'], ['cannot show a line', 'log'], ['cannot read what is kept', 'state.get'],
+  ['cannot keep anything', 'state.set'], ['takes no write', 'every write']
+] as const) {
+  test(`report: an engine that ${what} costs no note to the model and no text to the skill, and is told only in the debug log`, { options: LARGE }, async ($, on) => {
+    const w = reportWorld(on, $, { broken })
+    await w.open()
+    expect((await $.skill.prompt(resuming(''))).text).toContain(`d='${FOLDER}'`)
+    await w.respond(34_000, part(1, 11))
+    w.context.tokens = 200_000
+    const call = { tool_name: 'Bash', tool_input: {}, tool_response: '', tool_use_id: 't', session_id: 'bbbbbbbb-0000' }
+    expect((await $.classic.PostToolUse(call as never)).additionalContext?.[0]).toContain('~200k tokens (warning at 200k)')
+    w.write(written(8))
+    const lines = await w.end(201_000)
+    // Without a breakdown there are reports still, with what is known. Without what is kept there is none, or each look would show it.
+    expect(lines.filter(isReport).length).toBe(broken === 'breakdown' ? 9 : 0)
+    expect(lines.length).toBe(broken === 'breakdown' ? 10 : broken === 'log' ? 0 : 1)
+    if (broken !== 'log') expect(w.context.debug!.length > 0 && w.context.debug!.every(line => line.startsWith('Session report: '))).toBe(true)
+  })
+}
+
+test('report: its work is done one at a time, and an error in it goes to the debug log or, when that fails too, nowhere', async () => {
+  const guard = { reports: { isNew: false, steps: { calls: [], pages: 0, others: 0, list: [] }, breakdowns: 0, last: Promise.resolve() } }
+  const done: string[] = []
+  const log = (text: string, options?: object) => { done.push(`${text} ${JSON.stringify(options)}`) }
+  const work = (name: string) => async () => {
+    done.push(`${name} begins`)
+    for (let i = 0; i < 9; i++) await Promise.resolve()
+    done.push(`${name} ends`)
+    if (name === 'a') throw new Error('EIO')
+  }
+  await Promise.all(['a', 'b'].map(name => report({ ui: { log } } as never, guard, work(name))))
+  expect(done.filter(line => !line.startsWith('Session'))).toEqual(['a begins', 'a ends', 'b begins', 'b ends'])
+  expect(done.filter(line => line.startsWith('Session'))).toEqual(['Session report: Error: EIO {"to":"debug"}'])
+  await report({ ui: { log () { throw new Error('closed') } } } as never, guard, work('a'))
+  await report({} as never, {}, work('c')) // with the reports off
+  expect(done.at(-1)).toBe('a ends')
+})

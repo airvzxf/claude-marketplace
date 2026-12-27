@@ -1,4 +1,4 @@
-import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit, SessionUsage } from 'claude-code'
 import {
   bind, type Binding, type Book, bookRef, bookText, boundNote, fillBack, gather, hasCatalog, readBook, type Reader, unbound
 } from './book'
@@ -14,9 +14,13 @@ import {
   type Account, CHANGED_NOTE, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS,
   paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
 } from './quota'
+import {
+  closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, reportIn, seenAt, type Shown, startOf, startRows, statsOf,
+  stepAt, stepName, type Steps
+} from './report'
 import { type Decision, decide, isPerson } from './rotate'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
-import type { Start } from '../types'
+import type { Report, Start } from '../types'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
 // tells the model once per level (warning, hard limit, and with `largeHardTokens` those of a large task) to plan
@@ -39,6 +43,11 @@ import type { Start } from '../types'
 // account's; `quota.ts` holds the rules. A reading says neither whose it is nor when it was taken, so `take` notes each one as
 // it arrives, with the login then on disk: also the one that Claude Code asks for at its start, before any response. When the
 // login changes, the model is told that what it heard of the account before no longer holds.
+//
+// The session reports, on unless `showReport` is off: once the session has read the handoff that it resumed, and once it has
+// written its own, the person sees what its context is made of, and the model never does; `report.ts` holds the rules. They use
+// the same looks, and the context broken down at the first prompt and when the skill runs. An error in them goes to the debug
+// log and no further. What a reload must not forget is in `$.state`; the list of steps is not, and the report says so.
 
 type Levels = {
   model: Level
@@ -61,6 +70,24 @@ type Guard = {
   filled: Set<string>
   /** The end of the last work on the handoffs: see `inTurn`. */
   last: Promise<unknown>
+  /** Undefined with the session reports off. */
+  reports?: Reports
+}
+/** What the module keeps of a session for its reports; the rest is in `$.state`. */
+type Reports = {
+  session?: string
+  /** Whether it began here and has no response yet: only then what is in the context is what was loaded. */
+  isNew: boolean
+  steps: Steps
+  /** How many times the context was broken down. */
+  breakdowns: number
+  /** The pages read when the claimed handoffs were last looked at. */
+  checked?: string
+  /** The last end report shown, and the one of the session right before this one, when it had any. */
+  shown?: Shown
+  before?: Shown
+  /** As the one of `Guard`: two calls that end at once would show a report twice. */
+  last: Promise<unknown>
 }
 type Measure = {
   level: Level
@@ -73,6 +100,8 @@ type Measure = {
   rise: number
   /** Whether the start is past the largest one, enough to tell it, once its last page is counted. */
   isPast: boolean
+  /** What is kept of the start; undefined when nothing is. */
+  kept: Start | undefined
 }
 type QuotaGuard = {
   /** Points of the 5-hour limit that closing a session takes; 0 or less turns the guard off. */
@@ -144,7 +173,8 @@ export const register: Register = (on, options) => {
     told: new Map(),
     dropped: new Set(),
     filled: new Set(),
-    last: Promise.resolve()
+    last: Promise.resolve(),
+    ...options?.showReport === false ? {} : { reports: { isNew: false, steps: NO_STEPS, breakdowns: 0, last: Promise.resolve() } }
   }
   const alone: Alone = {
     enabled: options?.autoContinue === true,
@@ -174,14 +204,24 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // A subagent's edit too: it leaves a handoff already written just as stale.
     if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
+    let written: string | undefined
     const carried = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
-      ? await inTurn(guard, () => carryOver($, guard, e.session_id, useBook)).catch(err => [
+      ? await inTurn(guard, () => carryOver($, guard, e.session_id, useBook, version => { written = version })).catch(err => [
         `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed` +
         `${useBook ? ', and from its book, in the folder `facts` beside `archive`' : ''}.`])
       : []
-    const notes = [...carried, ...await notesForModel($, guard, quota, alone, e, true)]
+    const notes = [...carried, ...await notesForModel($, guard, quota, alone, e, true, written)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
+
+  if (guard.reports) {
+    on('classic.PostToolUseFailure', async ($, e, next) => {
+      const result = await next(e)
+      // Only the reports hear of it, so that the limits of the session are the same without them.
+      if (!e.agent_id) await report($, guard, async reports => noteLook($, reports, e, await $.session.usage()))
+      return result
+    })
+  }
 
   // A handoff is claimed with a command: it is looked for here and not after the tool's own event, which a command that claims
   // it and then fails does not raise.
@@ -240,6 +280,11 @@ export const register: Register = (on, options) => {
       seen.mark.person = true
       await $.ui.log(quotaPersonNote(seen, Boolean(await $.env.get('AGENT_BOX'))), { to: 'transcript' })
     }
+    await report($, guard, async reports => {
+      await noteLook($, reports, e, usage, m)
+      await showStart($, reports, e, usage, m, true)
+      await showEnd($, guard, reports, quota, e, usage, m)
+    })
     return result
   })
 
@@ -252,8 +297,15 @@ export const register: Register = (on, options) => {
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
       if (e.source !== 'fork') Object.assign(gate, newGate())
     }
+    if (!e.agent_id) {
+      await report($, guard, async reports => {
+        if (e.source === 'fork') reports.session = e.session_id // the same conversation, with its steps
+        beginReports(reports, e.session_id, e.source === 'startup' || e.source === 'clear')
+        if (e.source === 'compact') await keepReport($, compacted)
+      })
+    }
     // The handoff is no longer in the context: if it is read again, it counts again.
-    if (guard.usual > 0 && !e.agent_id && e.source === 'compact') await keepStart($, start => start.first === undefined ? start : NO_START)
+    if (keepsStart(guard) && !e.agent_id && e.source === 'compact') await keepStart($, start => start.first === undefined ? start : NO_START)
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [boundaryRule(alone.enabled)]
     if (e.source === 'startup' || e.source === 'clear') {
@@ -311,6 +363,7 @@ export const register: Register = (on, options) => {
     // Inside a box the step is done there: a box opens no other.
     const boxes = useBoxes && !(await $.env.get('AGENT_BOX'))
     const usage = await usageRule($, quota, resumeWords(result.text))
+    await report($, guard, reports => noteSkill($, reports, isResumeRun(result.text)))
     return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage, useBook) }
   })
 }
@@ -346,11 +399,14 @@ async function keepStart ($: EngineInterface, change: (start: Start) => Start): 
   return undefined
 }
 
+/** Whether the start of a session is kept: its limits go up with it, or its reports tell it. */
+const keepsStart = (guard: Guard) => guard.usual > 0 || guard.reports !== undefined
+
 /** The level of a context size under the limits of its session, with what was already told; undefined before any response. */
 async function measure ($: EngineInterface, guard: Guard, e: Look, tokens: number | undefined): Promise<Measure | undefined> {
   if (tokens === undefined) return undefined
   // Before the level: the last page of the handoff may be what takes the context past the limit of a usual start.
-  const kept = guard.usual > 0 ? await keepStart($, start => lookAt(start, tokens, pageOf(e))) : undefined
+  const kept = keepsStart(guard) ? await keepStart($, start => lookAt(start, tokens, pageOf(e))) : undefined
   const start = kept && sizeOf(kept)
   const limits = limitsFrom(guard.limits, start, guard.usual, guard.largest)
   const level = levelOf(tokens, limits)
@@ -366,16 +422,17 @@ async function measure ($: EngineInterface, guard: Guard, e: Look, tokens: numbe
     limits,
     start: start ?? 0,
     rise: riseOf(start, guard.usual, guard.largest),
-    isPast: start !== undefined && kept?.open === undefined && isStartTold(start, guard.usual, guard.largest)
+    isPast: start !== undefined && kept?.open === undefined && isStartTold(start, guard.usual, guard.largest),
+    kept
   }
 }
 
 /**
  * The notes for the model when the main session's context, or its account's usage, reaches a level it was not told yet, or when
- * the login is no longer of the account whose usage it was told.
+ * the login is no longer of the account whose usage it was told. `written` is the version of the session's handoff that the call left.
  */
 async function notesForModel (
-  $: EngineInterface, guard: Guard, quota: QuotaGuard, alone: Alone, e: Look & { agent_id?: string }, isAfterResponse: boolean
+  $: EngineInterface, guard: Guard, quota: QuotaGuard, alone: Alone, e: Look & { agent_id?: string }, isAfterResponse: boolean, written?: string
 ): Promise<string[]> {
   if (e.agent_id) return [] // a subagent's context is not the session's
   const usage = await $.session.usage()
@@ -389,6 +446,11 @@ async function notesForModel (
     m.seen.start.model = true
     notes.push(startNote(m.start, guard.largest))
   }
+  await report($, guard, async reports => {
+    if (!isAfterResponse && usage.context.tokens === undefined) return noteFirst($, reports, quota, e.session_id, usage)
+    await noteLook($, reports, e, usage, m, { isPrompt: !isAfterResponse, written })
+    await showStart($, reports, e, usage, m, false)
+  })
   const seen = await look($, quota, e.session_id, usage.rateLimits, isAfterResponse).catch(() => undefined)
   if (quota.forced.has(e.session_id)) return notes
   const near = seen && seen.level > seen.mark.model ? seen : undefined
@@ -455,6 +517,151 @@ async function lookNow ($: EngineInterface, quota: QuotaGuard) {
   } catch {
     return undefined
   }
+}
+
+/** Does the work of the session reports, one at a time. A failure in it is only for the debug log: nothing else may notice. */
+export async function report ($: Pick<EngineInterface, 'ui'>, guard: Pick<Guard, 'reports'>, work: (reports: Reports) => Promise<unknown>): Promise<void> {
+  const { reports } = guard
+  if (!reports) return
+  try {
+    await inTurn(reports, () => work(reports))
+  } catch (err) {
+    try {
+      await $.ui.log(`Session report: ${String(err)}`, { to: 'debug' })
+    } catch { /* there is nowhere left to say it */ }
+  }
+}
+
+/** Begins the reports of a session, when it is another one; `isNew` when nobody wrote in it yet. */
+function beginReports (reports: Reports, session: string, isNew = false): void {
+  const { shown, session: previous } = reports
+  if (previous === session) return
+  Object.assign(reports, { session, isNew, steps: NO_STEPS, breakdowns: 0, checked: undefined, before: shown?.session === previous ? shown : undefined })
+}
+
+/** Changes what is kept of the reports, and answers it; it fails when it cannot be kept, as a report would be shown at each look. */
+async function keepReport ($: EngineInterface, change = (kept: Report) => kept): Promise<Report> {
+  const before = reportIn((await $.state.get({ plugin: 'handoff', key: 'report' })).value)
+  const after = change(before)
+  if (after === before) return after
+  const { isSet } = await $.state.set({ plugin: 'handoff', key: 'report' }, after, { lasts: 'transcript' })
+  if (!isSet) throw new Error('what it needs could not be kept')
+  return after
+}
+
+/** The context broken down, which takes about 10 ms: at most three times in a session, and undefined after that. */
+const breakDown = async ($: EngineInterface, reports: Reports) =>
+  reports.breakdowns++ < 3 ? (await $.session.usage({ breakdown: 'summary' })).context.breakdown : undefined
+
+/** Keeps what a session starts with, at its first prompt. In one that did not begin here it is no longer known. */
+async function noteFirst ($: EngineInterface, reports: Reports, quota: QuotaGuard, session: string, { rateLimits, cost }: SessionUsage) {
+  beginReports(reports, session)
+  if (!reports.isNew) return
+  reports.isNew = false
+  const usage = { account: await loginNow($, quota), windows: windowsOf(rateLimits), ...cost ? { cost: cost.usd } : {} }
+  await keepReport($, kept => ({ ...kept, usage }))
+  const breakdown = await breakDown($, reports)
+  if (breakdown) await keepReport($, kept => ({ ...kept, loaded: loadedOf(breakdown) }))
+}
+
+/** The account of the login on disk, read apart: the usage guard tells whose a reading is by when it sees the login change. */
+const loginNow = ($: EngineInterface, quota: QuotaGuard) => readLogin($, { ...quota, login: { id: '' }, accounts: new Map(), marks: [] })
+
+/**
+ * Notes a look at the context: the step that it ends, the size of the skill's text when it has just come, and the beginning of the
+ * closing when the call `written` a version of the session's handoff that no end report told. Without `m`, nobody looked at the start.
+ */
+async function noteLook (
+  $: EngineInterface, reports: Reports, e: Look, { context: { tokens }, rateLimits }: SessionUsage, m?: Measure,
+  { isPrompt, written }: { isPrompt?: boolean; written?: string } = {}
+) {
+  beginReports(reports, e.session_id)
+  if (tokens === undefined) return
+  reports.isNew = false
+  // Loaded after a page was read, it did not see the calls beside that one: not a number, whatever is added, so none is told.
+  if (reports.steps.tokens === undefined && m?.kept?.added) reports.steps = { ...reports.steps, others: NaN }
+  const isReading = m && m.kept?.open !== undefined
+  reports.steps = stepAt(reports.steps, tokens, { call: stepName(e), isPage: pageOf(e) !== undefined, isPrompt, isReading })
+  await keepReport($, kept => {
+    const now = seenAt(kept, tokens, windowsOf(rateLimits), e.tool_name === 'Skill')
+    return written === undefined || written === kept.ended ? now : closingAt(now, tokens)
+  })
+}
+
+/** Notes a run of the handoff skill: where the closing of the session begins, and the size of the context before its text. */
+async function noteSkill ($: EngineInterface, reports: Reports, isResume: boolean) {
+  const { started, skillTokens } = await keepReport($)
+  if (isResume && started) return // its report was already shown
+  const { tokens } = (await $.session.usage()).context
+  await keepReport($, kept => ({ ...kept, ...isResume ? { isResume } : tokens === undefined ? {} : { closing: tokens } }))
+  if (skillTokens !== undefined && !isResume) return
+  const breakdown = await breakDown($, reports)
+  const at = tokens === undefined ? {} : { at: tokens }
+  if (breakdown) await keepReport($, kept => ({ ...kept, skill: { before: breakdown.totalTokens, ...at } }))
+}
+
+/**
+ * Shows the start report, once, when all of the claimed handoffs was read; at the end of a turn, with what was seen of that. Then
+ * the session may have done all of its work: of its start only the first response and what the reading added are known.
+ */
+async function showStart (
+  $: EngineInterface, reports: Reports, e: Look, { context, startedAt, rateLimits }: SessionUsage, m: Measure | undefined, isEnd: boolean
+) {
+  const start = m?.kept
+  if (!start || start.open !== undefined) return
+  const wasRead = Object.keys(start.read).length > 0
+  const pages = JSON.stringify(start.read)
+  if (!isEnd && (!wasRead || pages === reports.checked)) return
+  reports.checked = pages
+  const kept = await keepReport($)
+  if (kept.started || kept.isCompacted || !(wasRead || kept.isResume)) return
+  const folder = await sessionFolder($)
+  if (!folder) return
+  const names = (await readerOf($, folder)).claimedBy(e.session_id.slice(0, 8))
+  const claimed = await Promise.all(names.map(async name => statsOf(name, await $.fs.read(`${folder}/archive/${name}`))))
+  const isWhole = isAllRead(claimed, start)
+  if (!claimed.length || !(isWhole || isEnd)) return
+  const at = await $.clock.now()
+  const { tokens, limits } = m
+  const known = isWhole ? { tokens, read: start.added } : { tokens: (start.first ?? tokens) + start.added }
+  const sum = (key: 'bytes' | 'facts') => claimed.reduce((all, one) => all + one[key], 0)
+  const started = { ...known, handoffs: claimed.length, bytes: sum('bytes'), facts: sum('facts') }
+  await keepReport($, now => ({ ...now, started })) // first: twice is worse than never
+  await show($, startRows({
+    tokens, limits, claimed, isWhole, at, window: context.window, report: kept, read: wasRead ? start.added : undefined, ms: at - startedAt,
+    windows: windowsOf(rateLimits), before: reports.before, others: reports.steps.others
+  }))
+}
+
+/** Shows the end report when the open handoff of this session is new, or changed since the last one. */
+async function showEnd (
+  $: EngineInterface, guard: Guard, reports: Reports, quota: QuotaGuard, e: Look, { context, startedAt, rateLimits, cost }: SessionUsage, m: Measure | undefined
+) {
+  const folder = m && e.session_id ? await sessionFolder($) : undefined
+  if (!m || !folder) return
+  const mine = (await filesEnding($, folder, `-${e.session_id.slice(0, 8)}.md`)).at(-1)
+  if (!mine) return
+  const path = `${folder}/${mine.name}`
+  const ended = versionOf(path, mine)
+  const kept = await keepReport($)
+  if (kept.ended === ended) return
+  const written = statsOf(mine.name, await $.fs.read(path))
+  const account = await loginNow($, quota)
+  const at = await $.clock.now()
+  const { limits, usual, largest } = guard
+  const [tokens, first, ms] = [m.tokens, m.kept?.first, at - startedAt]
+  // First, as in the other one. A handoff written again has a closing of its own.
+  await keepReport($, ({ closing, ...others }) => ({ ...others, ended }))
+  await show($, endRows({
+    tokens, limits, usual, largest, first, written, ms, at, account, window: context.window, report: kept, steps: reports.steps,
+    windows: windowsOf(rateLimits), cost: cost?.hasUnknownPrice ? undefined : cost?.usd
+  }))
+  reports.shown = { session: e.session_id, start: startOf(kept, first), tokens, ms }
+}
+
+/** One call for each line: the transcript draws a line break inside a text as an unknown character. */
+async function show ($: EngineInterface, rows: readonly string[]) {
+  for (const row of rows) await $.ui.log(row, { to: 'transcript' })
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
@@ -569,20 +776,29 @@ async function openHandoffs (
   return { recent, old: newest && { count, newest: await withTitle(newest) } }
 }
 
+/** The files of a folder whose name ends so, oldest first by their last change: the model may write the date in the name in another time zone. */
+const filesEnding = async ($: EngineInterface, folder: string, end: string) => (await $.fs.list(folder).catch(() => []))
+  .filter(entry => entry.kind === 'file' && entry.name.endsWith(end))
+  .sort((a, b) => a.mtimeMs - b.mtimeMs || (a.name < b.name ? -1 : 1))
+
+/** What tells a handoff from itself before a change. */
+const versionOf = (path: string, { mtimeMs }: { mtimeMs: number }) => `${path} ${mtimeMs}`
+
 /**
- * Completes the "Lasting facts" of this session's handoff, when it has one. The notes for the model: what that changed,
- * and, once each, the questions open in the handoff before it that it no longer asks.
+ * Completes the "Lasting facts" of this session's handoff, when it has one, and says its version, the one from before that. The
+ * notes for the model: what that changed, and, once each, the questions open in the handoff before it that it no longer asks.
  */
-async function carryOver ($: EngineInterface, guard: Guard, sessionId: string | undefined, useBook: boolean): Promise<string[]> {
+async function carryOver (
+  $: EngineInterface, guard: Guard, sessionId: string | undefined, useBook: boolean, say: (version: string) => void
+): Promise<string[]> {
   const id = sessionId?.slice(0, 8)
   const folder = id ? await sessionFolder($) : undefined
   if (!id || !folder) return []
-  // Oldest first by their last change: the model may write the date in the name in another time zone.
-  const ending = (dir: string, end: string) => $.fs.list(dir).catch(() => []).then(entries => entries
-    .filter(entry => entry.kind === 'file' && entry.name.endsWith(end))
-    .sort((a, b) => a.mtimeMs - b.mtimeMs || (a.name < b.name ? -1 : 1)).map(entry => entry.name))
-  const mine = (await ending(folder, `-${id}.md`)).at(-1)
-  if (!mine) return []
+  const ending = async (dir: string, end: string) => (await filesEnding($, dir, end)).map(entry => entry.name)
+  const own = (await filesEnding($, folder, `-${id}.md`)).at(-1)
+  if (!own) return []
+  const mine = own.name
+  say(versionOf(`${folder}/${mine}`, own))
   // It goes on from this session's earlier handoff, which already has the others, or from those it claimed.
   const archive = `${folder}/archive`
   const earlier = (await ending(archive, `-${id}.md`)).filter(name => !name.includes('.claimed-')).at(-1)
@@ -642,7 +858,7 @@ async function keepBook ($: EngineInterface, folder: string, book: Book, written
 const today = async ($: EngineInterface) => new Date(await $.clock.now()).toISOString().slice(0, 10)
 
 /** Runs the work on the handoffs one at a time: two tool calls can end at once, and each would undo what the other wrote. */
-function inTurn<T> (guard: Guard, work: () => Promise<T>): Promise<T> {
+function inTurn<T> (guard: { last: Promise<unknown> }, work: () => Promise<T>): Promise<T> {
   const done = guard.last.then(work)
   guard.last = done.catch(() => undefined)
   return done

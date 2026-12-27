@@ -149,6 +149,7 @@ Long sessions cost more per turn and work worse. `handoff` moves the work to a f
 - **Context guard**: after each tool call and prompt the mod reads the session's context size and tells the model once at the warning (default 100k tokens: hand off at the next task boundary) and once at the hard limit (default 150k: stop at a clean point and hand off now). When a turn ends past a limit you see one line in the transcript too. A subagent's context is not counted. Set the limits in `/config` (`0` turns one off).
   - Two more limits, off by default, let a large task go on where a small one ends. With `largeHardTokens` above the hard limit, the session does only the task in progress from the warning on; at the hard limit the model judges that task by what is left of it, and ends a small one or goes on with a large one; at `largeWarnTokens`, between the two, it plans the handoff for the task's next clean point; and at `largeHardTokens` it hands off now. One of these two out of that order does not count. For a 1M window, for example: 200000 (warning), 250000 (hard limit), 350000 and 400000.
   - Two more options, also off by default, keep the room to work the same while the briefs of a long project grow. `startTokens` is the size with which a session that resumes one usually starts: when a session starts above it, all its limits go up by the difference, and they never go below the ones you set. From `maxStartTokens` on they stop going up, and past it the model and you are told once. The start is the context of the first response plus what reading the claimed brief added, so the work done before resuming it does not count; after a compaction the limits are the ones you set, until the brief is read again. For example, with the four limits above, 136000 and 300000: a start of 200k gives 264k, 314k, 414k and 464k, and one of 300k or more gives 364k, 414k, 514k and 564k. What it does not see: a brief read with a shell command, the facts that the book hands over later, and the model's window, where the last limit plus the largest rise has to fit.
+- **Session report** (`showReport`, on by default): when a session has read the brief it resumed, and when it has written its own, a few lines on your screen say [what its context is made of](#session-report). The model does not see them.
 - **Usage guard**: near the 5-hour or the weekly limit, the mod tells the model once that this session will have to close soon, and once that it has to hand off now (in an [`agent-box`](#agent-box), to commit and report); of the second one you see a line too. The closing point leaves room for every session open on the machine to write its brief: the points one takes (`sessionPoints`, 3 by default) times the open sessions (not those idle for over 5 minutes), plus what the present pace spends until all of them hear of it, and never less than 5. So 5 sessions that spend 1.5 points a minute close at 82%; for the weekly limit the distance is an eighth. From there on, `/handoff resume` only shows you the figures; `/handoff resume --forced` goes on anyway, and that session hears no more of it. A session you only asked to resume, and that had not claimed the brief yet, leaves it open as it is and writes no other.
   - Each figure counts for the account signed in when it came. After you change account, a session that was told of a limit is told once, at its next prompt or at the first tool call after a response of the new account, that this no longer holds; one that was told nothing hears nothing.
   - Its limits: a session hears of it at its next tool call; right after a Claude Code opens (half a second) or a `/reload-plugins`, a prompt brings no warning and `/handoff resume` goes on, because nobody knows yet whose the figures are, and the first tool call tells it; a burst can outrun the estimate, and use on another machine shows only in the pace. The 3 points were measured on one plan; a smaller plan needs a higher number. Change it in `/config` (`0` turns the guard off, and the wait below too).
@@ -164,6 +165,40 @@ Long sessions cost more per turn and work worse. `handoff` moves the work to a f
 ```
 /plugin install handoff --marketplace airvzxf/claude-marketplace
 ```
+
+### Session report
+
+What takes the context of a session: what it loads before you write anything, the brief it resumes, the work and the closing. When a session has read all of the brief it resumed, at its next tool call or when the turn ends:
+
+```
+Session start: 136.2k tokens, 14% of the 1M window; 63.8k left before the first context notice (200k)
+  Loaded before the first prompt: 25.0k (system 3.7k, tools 9.2k, MCP 0.3k, CLAUDE.md and memory 6.6k, skills 2.7k, hooks and other notes 2.6k)
+  Of that, plugins: 1.9k in 7 skills and 2 MCP tools (agent-box 0.4k, handoff 0.3k, meter 0.6k, second-opinion 0.6k)
+  The handoff skill and the prompt: 8.2k
+  Reading the handoff: 96.1k with 2 other calls = 20261227-064000-286c08d3.md, 212 KB, 542 lines, 451 lasting facts (95% of the file)
+  Other steps until here: 6.9k
+  In 1m 40s; 5-hour limit 16%, weekly 80%
+  The session before it: 132.1k to 274.4k tokens in 43m 10s
+```
+
+When a turn ends and the session has written its brief, or written it again:
+
+```
+Session end: 274.4k tokens, 27% of the 1M window, in 43m 10s
+  Start 136.2k + work 128.4k + closing 9.8k
+  Heaviest steps of the work: 38.2k Read register.ts · 21.0k Bash "Search the mod API types" · 12.4k Bash "Run the tests" and 2 more
+  Handoff written: 20261227-113000-1bb03656.md, 218 KB (+5.9 KB), about 99k tokens, 459 lasting facts (+8)
+  The next session will start at about 132k tokens, 68.0k before its first context notice (200k)
+  5-hour limit 16% to 41%, weekly 80% to 83%, all sessions included; about 12.40 USD at API prices
+```
+
+- **Measured**: the totals, what reading the brief added, and each step. They are the difference between the sizes of two responses, so a step is what its calls returned plus what the model wrote. It has the name of its first call (`and 2 more` for the others of the same response), `last reply and your message` when it is a prompt of yours, or `no tool call`. For the same reason, the calls made in the same response as a page of the brief are in its size, and the row says how many there were.
+- **The closing** begins at the first call that wrote or changed the brief since the last end report, or before that, when the skill runs again to write it; most times it does not, as the model has its text since the resume. It is one figure with the work when no call was seen to write the brief, such as one that failed after writing it.
+- **Estimated**: what was loaded, and its split, which Claude Code works out without asking the API; the size of the skill's text, which is measured from that estimate; and what says `about`: the new brief, at the bytes per token of the one the session read (2.5 when it read none, or when that figure is not between 1.5 and 5), and the start of the next session, which is what this one loaded, the skill and the new brief, without the steps that it will take to check them.
+- **Usage** is of the account: every open session spends it, not only this one. Only a window that is still the same one, of the same account, and that moved, shows both figures. The USD are what this session would cost at API prices, not a bill.
+- **A late one**: when the brief was read with a shell command, or only in part, the first report waits until the turn ends, which may be after all of the work. Then it is titled `Session so far`, and the end report takes as the start only what is known of it: the first response, plus what the pages that were read added.
+- **What is not known is left out**: what was loaded, when the plugin came later than the first prompt; the size of a brief read with a shell command, which is then in the other steps; the split into start, work and closing after a compaction, and the start of that session in the report of the next one. The list of steps is lost with `/reload-plugins` or a restart, and says so. The session before is told only when it ran in the same Claude Code and showed its own end.
+- Turn it off in `/config` (`showReport`).
 
 ## second-opinion
 

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, isForcedResume, levelOf, modelNote, personNote, projectSlug, resumeWords,
-  section, titleOf
+  DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, isForcedResume, type Level, type Limits, levelOf, limitsOf, modelNote,
+  personNote, projectSlug, resumeWords, section, titleOf
 } from './guard'
 
 test('the folder of a working directory replaces every character but letters and digits', async () => {
@@ -70,9 +70,9 @@ test('levels start at each limit, and a limit of 0 is off', async () => {
   expect(levelOf(99_999, DEFAULT_LIMITS)).toBe(0)
   expect(levelOf(100_000, DEFAULT_LIMITS)).toBe(1)
   expect(levelOf(150_000, DEFAULT_LIMITS)).toBe(2)
-  expect(levelOf(500_000, { warn: 0, hard: 0 })).toBe(0)
-  expect(levelOf(120_000, { warn: 0, hard: 150_000 })).toBe(0)
-  expect(levelOf(160_000, { warn: 0, hard: 150_000 })).toBe(2)
+  expect(levelOf(500_000, { ...DEFAULT_LIMITS, warn: 0, hard: 0 })).toBe(0)
+  expect(levelOf(120_000, { ...DEFAULT_LIMITS, warn: 0 })).toBe(0)
+  expect(levelOf(160_000, { ...DEFAULT_LIMITS, warn: 0 })).toBe(2)
 })
 
 test('the notes name the size and the limit in thousands', async () => {
@@ -80,6 +80,133 @@ test('the notes name the size and the limit in thousands', async () => {
   expect(modelNote(2, 152_000, DEFAULT_LIMITS)).toContain('past the 150k hard limit. Do not start the next task.')
   expect(personNote(1, 101_500, DEFAULT_LIMITS)).toBe('Context ~101k tokens (warning at 100k). Plan a /handoff at the end of the current task.')
   expect(personNote(2, 152_000, DEFAULT_LIMITS)).toBe('Context ~152k tokens (hard limit 150k). Run /handoff, then /clear and type: continue.')
+})
+
+const LARGE: Limits = { warn: 200_000, hard: 250_000, largeWarn: 350_000, largeHard: 400_000 }
+const NAMES = ['warn', 'hard', 'largeWarn', 'largeHard'] as const
+/** The options in every order of the four limits, each one also with any of them at 0; `order` is of those above 0. */
+const OPTIONS = NAMES.flatMap(a => NAMES.flatMap(b => NAMES.flatMap(c => NAMES.map(d => [a, b, c, d]))))
+  .filter(order => new Set(order).size === 4)
+  .flatMap(order => Array.from({ length: 16 }, (_, zeros) => {
+    const options = { ...LARGE }
+    for (const [i, name] of order.entries()) options[name] = zeros >> i & 1 ? 0 : [200_000, 250_000, 350_000, 400_000][i]!
+    return { options, order: order.filter(name => options[name] > 0).join(' ') }
+  }))
+
+test('the limits of a large task count only in their order, above the hard limit, whatever the warning', async () => {
+  expect(OPTIONS.length).toBe(24 * 16)
+  for (const { options, order } of OPTIONS) {
+    const above = options.hard ? order.split('hard').slice(1).join('hard') : order // `largeHard` has a capital
+    const isLarge = above.includes('largeHard')
+    const isWarned = /largeWarn.*largeHard/.test(above)
+    expect(limitsOf(options)).toEqual({ ...options, largeWarn: isWarned ? options.largeWarn : 0, largeHard: isLarge ? options.largeHard : 0 })
+  }
+  expect(limitsOf(LARGE)).toEqual(LARGE)
+  expect(limitsOf(DEFAULT_LIMITS)).toEqual(DEFAULT_LIMITS)
+})
+
+test('a limit of a large task that is equal to its neighbour does not count, nor does one below 0', async () => {
+  expect(limitsOf({ ...LARGE, largeHard: 250_000 })).toEqual({ ...LARGE, largeWarn: 0, largeHard: 0 })
+  expect(limitsOf({ ...LARGE, largeWarn: 250_000 })).toEqual({ ...LARGE, largeWarn: 0 })
+  expect(limitsOf({ ...LARGE, largeWarn: 400_000 })).toEqual({ ...LARGE, largeWarn: 0 })
+  expect(limitsOf({ warn: -4, hard: -3, largeWarn: -2, largeHard: -1 })).toEqual({ warn: 0, hard: 0, largeWarn: 0, largeHard: 0 })
+  expect(limitsOf({ ...LARGE, hard: -3, largeWarn: -2 })).toEqual({ ...LARGE, hard: 0, largeWarn: 0 })
+})
+
+test('with a large task there are four levels, each from its limit on', async () => {
+  for (const [i, name] of NAMES.entries()) {
+    expect([-1, 0, 1].map(more => levelOf(LARGE[name] + more, LARGE))).toEqual([i, i + 1, i + 1])
+  }
+  expect(levelOf(399_999, { ...LARGE, largeWarn: 0 })).toBe(2)
+  expect(levelOf(350_000, { ...LARGE, hard: 0 })).toBe(3)
+  expect(levelOf(300_000, { ...LARGE, warn: 300_000 })).toBe(2)
+  expect(levelOf(400_000, { ...LARGE, warn: 500_000 })).toBe(4)
+})
+
+const WARNING = (size: number, warn: number) => `[context-guard] The main context is ~${size}k tokens (warning at ${warn}k). ` +
+  'Keep going, but at the next task boundary (the current task finished and validated) run the handoff skill instead of starting ' +
+  'the next task. Delegate heavy reading to subagents that return short summaries.'
+const STOP = (size: number, hard: number) => `[context-guard] The main context is ~${size}k tokens, past the ${hard}k hard limit. ` +
+  'Do not start the next task. If the task in progress needs only a few more steps, finish and validate it; otherwise stop at a ' +
+  "clean point. Then run the handoff skill without asking, and tell the user to run /clear and type 'continue'. An explicit user " +
+  'instruction to stay in this session overrides this note.'
+const PERSON_WARNING = (size: number, warn: number) =>
+  `Context ~${size}k tokens (warning at ${warn}k). Plan a /handoff at the end of the current task.`
+const PERSON_STOP = (size: number, hard: number) =>
+  `Context ~${size}k tokens (hard limit ${hard}k). Run /handoff, then /clear and type: continue.`
+
+test('without the limits of a large task, the notes are the two of always, word for word', async () => {
+  for (const [warn, hard] of [[100, 150], [200, 250], [250, 200], [100, 0], [0, 150]] as const) {
+    const limits = { ...DEFAULT_LIMITS, warn: warn * 1000, hard: hard * 1000 }
+    if (warn) {
+      expect(modelNote(1, warn * 1000 + 1500, limits)).toBe(WARNING(warn + 1, warn))
+      expect(personNote(1, warn * 1000 + 1500, limits)).toBe(PERSON_WARNING(warn + 1, warn))
+    }
+    if (hard) {
+      expect(modelNote(2, hard * 1000 + 2000, limits)).toBe(STOP(hard + 2, hard))
+      expect(personNote(2, hard * 1000 + 2000, limits)).toBe(PERSON_STOP(hard + 2, hard))
+    }
+  }
+})
+
+test('with a large task, what the model is told at each level, word for word', async () => {
+  expect(modelNote(1, 201_500, LARGE)).toBe('[context-guard] The main context is ~201k tokens (warning at 200k). Go on with the task ' +
+    'in progress, and only with it: the next one is for a new session, also when the user asked for both in one prompt or list. Say ' +
+    'in one line which task is in progress and which one is left for the new session, if any. As soon as the one in progress is ' +
+    'finished and validated, with its follow-up chain, run the handoff skill. A small task should end before 250k; a large one can ' +
+    'go on until 400k. Delegate heavy reading to subagents that return short summaries.')
+  expect(modelNote(1, 201_500, { ...LARGE, hard: 0 })).toBe(WARNING(201, 200))
+
+  const small = (warning: string) => '[context-guard] The main context is ~252k tokens, past the 250k limit of a small task. From here ' +
+    'on this session does only the task in progress: the next one is for a new session, also when the user asked for both in one ' +
+    'prompt or list. Say in one line which task is in progress, which one is left for the new session, if any, and whether the one ' +
+    'in progress is small or large, by what is left of it alone. Small (finished, or a few more steps finish it): finish and ' +
+    'validate it. Large (more than that is left): go on with it here; this session has until 400k' + warning + '. In both cases, as ' +
+    'soon as it is finished and validated, with its follow-up chain, run the handoff skill without asking, and tell the user to run ' +
+    "/clear and type 'continue'. An explicit user instruction to stay in this session overrides this note."
+  expect(modelNote(2, 252_000, LARGE)).toBe(small(', with a warning at 350k'))
+  expect(modelNote(2, 252_000, { ...LARGE, largeWarn: 0 })).toBe(small(''))
+
+  for (const limits of [LARGE, { ...LARGE, hard: 0 }]) {
+    expect(modelNote(3, 351_000, limits)).toBe('[context-guard] The main context is ~351k tokens, past the 350k warning of a large ' +
+      'task. Plan the handoff now: say in one line which is the next clean point of the task in progress (a part of it finished and ' +
+      'checked; when its follow-up chain already began, the end of that chain), work only until there, and run the handoff skill ' +
+      "without asking, and tell the user to run /clear and type 'continue'. Do it even if the task is not finished, unless a few " +
+      'more steps finish it: the handoff says what is left. Do not start another task. The hard limit is 400k. An explicit user ' +
+      'instruction to stay in this session overrides this note.')
+    expect(modelNote(4, 403_000, limits)).toBe(STOP(403, 400))
+  }
+})
+
+test('with a large task, what the person is told at each level, word for word', async () => {
+  for (const limits of [LARGE, { ...LARGE, largeWarn: 0 }]) {
+    expect(personNote(1, 201_500, limits)).toBe(PERSON_WARNING(201, 200))
+    expect(personNote(2, 252_000, limits)).toBe('Context ~252k tokens (limit of a small task: 250k). A small task ends here: run ' +
+      '/handoff, then /clear and type: continue. A large one can go on until 400k.')
+    expect(personNote(4, 403_000, limits)).toBe(PERSON_STOP(403, 400))
+  }
+  expect(personNote(3, 351_000, LARGE)).toBe('Context ~351k tokens (warning of a large task: 350k). Plan a /handoff at its next clean point.')
+})
+
+test('whatever the limits, a note names the one that was reached, and of the others only those still to come', async () => {
+  const told = new Set<Level>()
+  const wrong: string[] = [] // one `expect` for each note would take seconds
+  const all = new Map(OPTIONS.map(({ options }) => limitsOf(options)).map(limits => [JSON.stringify(limits), limits]))
+  for (const limits of all.values()) {
+    for (let tokens = 5000; tokens <= 455_000; tokens += 10_000) {
+      const level = levelOf(tokens, limits)
+      if (!level) continue
+      told.add(level)
+      for (const note of [modelNote(level, tokens, limits), personNote(level, tokens, limits)]) {
+        const [size, reached, ...ahead] = [...note.matchAll(/(\d+)k\b/g)].map(([, figure]) => Number(figure) * 1000)
+        const isRight = size === tokens && reached === limits[NAMES[level - 1]!] &&
+          ahead.every(next => next > tokens && Object.values(limits).includes(next))
+        if (!isRight || /\b0k\b|undefined|NaN/.test(note)) wrong.push(`${JSON.stringify(limits)} ${note}`)
+      }
+    }
+  }
+  expect(wrong).toEqual([])
+  expect([...told].sort()).toEqual([1, 2, 3, 4])
 })
 
 test('the title is the first top-level heading', async () => {

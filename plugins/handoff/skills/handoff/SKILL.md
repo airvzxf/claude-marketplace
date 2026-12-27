@@ -53,10 +53,10 @@ questions". Do not wait for the [context-guard] warning.
 
 A task includes its follow-up chain (commit, push, PR, CI, merge, `git pull`,
 tag/release and its CI): never hand off between its links. Only the hard
-limit may cut a chain, at a clean link (CI finished, not running), or a
-[quota-guard] note that says to close. For that one, a CI run still going is a
-clean link too: do not wait for it. The handoff names the run, and checking it
-is the start of the next step.
+limit (never the limit of a small task) may cut a chain, at a clean link (CI
+finished, not running), or a [quota-guard] note that says to close. For that
+one, a CI run still going is a clean link too: do not wait for it. The handoff
+names the run, and checking it is the start of the next step.
 
 Write it even when nothing is pending: the next session starts from its
 summary, so the user can begin something new with the context of this one.

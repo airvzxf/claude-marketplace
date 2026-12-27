@@ -104,6 +104,60 @@ test('the person is told once per level when a turn ends', async ($, on) => {
   ])
 })
 
+const LARGE = { warnTokens: 200_000, hardTokens: 250_000, largeWarnTokens: 350_000, largeHardTokens: 400_000 }
+/** A world with a context, and what its model and its person are told: `told` runs a tool call and ends a turn. */
+function largeWorld (on: On, $: any) {
+  const context = { tokens: 0 }
+  const logs = world(on, context)
+  const told = async (tokens: number) => {
+    context.tokens = tokens
+    const result = await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: {}, tool_response: '', tool_use_id: 't' })
+    await $.classic.Stop({ stop_hook_active: false })
+    return { model: result.additionalContext ?? [], person: logs.splice(0) }
+  }
+  return told
+}
+const NOTHING = { model: [], person: [] }
+
+test('with a large task, the model and the person are told each of the four levels once, and again after the context drops', { options: LARGE }, async ($, on) => {
+  const told = largeWorld(on, $)
+  const levels = [
+    [200_000, '~200k tokens (warning at 200k). Go on with the task in progress, and only with it', '(warning at 200k)'],
+    [250_000, '~250k tokens, past the 250k limit of a small task', '(limit of a small task: 250k)'],
+    [350_000, '~350k tokens, past the 350k warning of a large task', '(warning of a large task: 350k)'],
+    [400_000, '~400k tokens, past the 400k hard limit', '(hard limit 400k)']
+  ] as const
+  for (const before of [199_999, 40_000]) { // the second time, after a compaction
+    expect(await told(before)).toEqual(NOTHING)
+    for (const [tokens, toModel, toPerson] of levels) {
+      const { model, person } = await told(tokens)
+      expect([model.length, person.length]).toEqual([1, 1])
+      expect(model[0]).toContain(toModel)
+      expect(person[0]).toContain(toPerson)
+      expect(await told(tokens + 1000)).toEqual(NOTHING)
+    }
+  }
+})
+
+test('a context that jumps over several limits is told only of the last one', { options: LARGE }, async ($, on) => {
+  const told = largeWorld(on, $)
+  expect(await told(199_000)).toEqual(NOTHING)
+  const { model, person } = await told(360_000)
+  expect([model.length, person.length]).toEqual([1, 1])
+  expect(model[0]).toContain('~360k tokens, past the 350k warning of a large task')
+  expect(person[0]).toContain('(warning of a large task: 350k)')
+  expect(await told(361_000)).toEqual(NOTHING)
+})
+
+test('a warning of a large task below the hard limit stops nothing there, and no note names it', { options: { largeWarnTokens: 110_000, largeHardTokens: 300_000 } }, async ($, on) => {
+  const told = largeWorld(on, $)
+  expect((await told(101_000)).model[0]).toContain('A small task should end before 150k; a large one can go on until 300k.')
+  expect(await told(125_000)).toEqual(NOTHING)
+  const { model, person } = await told(151_000)
+  expect(model[0]).toContain('this session has until 300k. In both cases')
+  expect(person[0]).toContain('(limit of a small task: 150k)')
+})
+
 test('after a /clear the model gets the rule, the previous session\'s handoff, and the old one in the last line', async ($, on) => {
   world(on, {})
   await $.classic.SessionStart({ source: 'startup', session_id: 'aaaaaaaa-0000', cwd: '/work/app' } as never)

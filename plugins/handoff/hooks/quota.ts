@@ -1,8 +1,8 @@
 // What the usage guard decides, kept apart from the engine so it can be tested alone: how fast the account's 5-hour
 // limit goes, and from which percentage this session has to close so that every session open here still can.
 
-import type { Level } from './guard'
-
+/** Not the one of the context guard, which has two more. */
+type Level = 0 | 1 | 2
 /** A usage window of the account, `five_hour` or `seven_day`; its reset in milliseconds. */
 export type Window = { kind: string; percent: number; resetsAt?: number }
 /** How much of the 5-hour limit was used when a response told it. */

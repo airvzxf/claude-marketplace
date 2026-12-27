@@ -6,8 +6,8 @@ import { carriedNote } from './facts'
 import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, type Shelf, shelfOf, startRequest } from './gate'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
-  isForcedResume, type Level, type Limits, levelOf, limitsOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
-  resumeWords, titleOf
+  isForcedResume, isStartTold, type Level, type Limits, levelOf, limitsFrom, limitsOf, MAX_AGE_MS, modelNote, type OldHandoffs,
+  personNote, projectSlug, resumeWords, riseOf, startNote, startPersonNote, titleOf
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
 import {
@@ -15,10 +15,14 @@ import {
   paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
 } from './quota'
 import { type Decision, decide, isPerson } from './rotate'
+import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
+import type { Start } from '../types'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
 // tells the model once per level (warning, hard limit, and with `largeHardTokens` those of a large task) to plan
-// or run a handoff, and tells the person once per level when a turn ends. At a session's start it hands the model
+// or run a handoff, and tells the person once per level when a turn ends. With `startTokens`, the limits of a session go up with
+// the size it started with, handoff included; `start.ts` holds the rules of that size, which `$.state` keeps with the
+// conversation, as a reload would forget it. At a session's start the mod hands the model
 // the handoff rule and, after a start or a /clear, the open handoffs of the folder. The folder is named after the session's
 // project root, which a `cd` in its shell does not move, and the mod writes it into the handoff
 // skill's text, so the skill writes where the next session looks. Once a tool call leaves this session's
@@ -36,9 +40,19 @@ import { type Decision, decide, isPerson } from './rotate'
 // it arrives, with the login then on disk: also the one that Claude Code asks for at its start, before any response. When the
 // login changes, the model is told that what it heard of the account before no longer holds.
 
-type Levels = { model: Level; person: Level }
+type Levels = {
+  model: Level
+  person: Level
+  /** Who was told that the session started past the largest start. */
+  start: { model: boolean; person: boolean }
+}
 type Guard = {
+  /** The ones of the options; those of a session go up with its start. */
   limits: Limits
+  /** The start of a session that its limits are for; 0 keeps them fixed. */
+  usual: number
+  /** The start where they stop going up; it counts only above `usual`. */
+  largest: number
   /** Per session: the highest level already told to the model and to the person. */
   told: Map<string, Levels>
   /** The dropped questions already told, each with its handoff. */
@@ -48,7 +62,18 @@ type Guard = {
   /** The end of the last work on the handoffs: see `inTurn`. */
   last: Promise<unknown>
 }
-type Measure = { level: Level; tokens: number; seen: Levels }
+type Measure = {
+  level: Level
+  tokens: number
+  seen: Levels
+  /** The ones of this session. */
+  limits: Limits
+  /** What the session started with, 0 when unknown, and how much that moved its limits. */
+  start: number
+  rise: number
+  /** Whether the start is past the largest one, enough to tell it, once its last page is counted. */
+  isPast: boolean
+}
 type QuotaGuard = {
   /** Points of the 5-hour limit that closing a session takes; 0 or less turns the guard off. */
   points: number
@@ -114,6 +139,8 @@ export const register: Register = (on, options) => {
       largeWarn: limit(options?.largeWarnTokens, DEFAULT_LIMITS.largeWarn),
       largeHard: limit(options?.largeHardTokens, DEFAULT_LIMITS.largeHard)
     }),
+    usual: Math.max(0, limit(options?.startTokens, 0)),
+    largest: Math.max(0, limit(options?.maxStartTokens, 0)),
     told: new Map(),
     dropped: new Set(),
     filled: new Set(),
@@ -199,10 +226,14 @@ export const register: Register = (on, options) => {
     if (e.agent_id) return result
     alone.background = e.background_tasks?.length ?? 0
     const usage = await $.session.usage()
-    const m = measure(guard, e.session_id, usage.context.tokens)
+    const m = await measure($, guard, e, usage.context.tokens)
     if (m && m.level > 0 && m.seen.person < m.level) {
       m.seen.person = m.level
-      await $.ui.log(personNote(m.level, m.tokens, guard.limits), { to: 'transcript' })
+      await $.ui.log(personNote(m.level, m.tokens, m.limits, m.start, m.rise), { to: 'transcript' })
+    }
+    if (m?.isPast && !m.seen.start.person) {
+      m.seen.start.person = true
+      await $.ui.log(startPersonNote(m.start, guard.largest), { to: 'transcript' })
     }
     const seen = await look($, quota, e.session_id, usage.rateLimits, true).catch(() => undefined)
     if (seen?.level === 2 && !seen.mark.person && !quota.forced.has(e.session_id)) {
@@ -221,6 +252,8 @@ export const register: Register = (on, options) => {
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
       if (e.source !== 'fork') Object.assign(gate, newGate())
     }
+    // The handoff is no longer in the context: if it is read again, it counts again.
+    if (guard.usual > 0 && !e.agent_id && e.source === 'compact') await keepStart($, start => start.first === undefined ? start : NO_START)
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [boundaryRule(alone.enabled)]
     if (e.source === 'startup' || e.source === 'clear') {
@@ -294,16 +327,47 @@ async function sessionFolder ($: EngineInterface, fallback?: string): Promise<st
   return `${handoffRoot(await $.env.get('XDG_STATE_HOME'), home)}/${projectSlug(real)}`
 }
 
-/** The level of a context size, with the levels already told; undefined before any response. */
-function measure (guard: Guard, sessionId: string, tokens: number | undefined): Measure | undefined {
+/**
+ * Changes what is kept of the session's start, and answers it; undefined when it cannot be read or kept, and then the limits are
+ * those of the options: a start that is not kept would grow at each look.
+ */
+async function keepStart ($: EngineInterface, change: (start: Start) => Start): Promise<Start | undefined> {
+  try {
+    // The calls of one response end at the same time: what another one wrote meanwhile is read again and not undone.
+    for (let tries = 0; tries < 20; tries++) {
+      const { value, version } = await $.state.get({ plugin: 'handoff', key: 'start' })
+      const before = startIn(value)
+      const after = change(before)
+      if (after === before) return after
+      const { isSet } = await $.state.set({ plugin: 'handoff', key: 'start' }, after, { ifVersion: version, lasts: 'transcript' })
+      if (isSet) return after
+    }
+  } catch { /* as if nothing was kept */ }
+  return undefined
+}
+
+/** The level of a context size under the limits of its session, with what was already told; undefined before any response. */
+async function measure ($: EngineInterface, guard: Guard, e: Look, tokens: number | undefined): Promise<Measure | undefined> {
   if (tokens === undefined) return undefined
-  const level = levelOf(tokens, guard.limits)
-  const seen = guard.told.get(sessionId) ?? { model: 0, person: 0 }
+  // Before the level: the last page of the handoff may be what takes the context past the limit of a usual start.
+  const kept = guard.usual > 0 ? await keepStart($, start => lookAt(start, tokens, pageOf(e))) : undefined
+  const start = kept && sizeOf(kept)
+  const limits = limitsFrom(guard.limits, start, guard.usual, guard.largest)
+  const level = levelOf(tokens, limits)
+  const seen = guard.told.get(e.session_id) ?? { model: 0, person: 0, start: { model: false, person: false } }
   // The context dropped (compaction, rewind): tell each level again when it comes back.
   if (level < seen.model) seen.model = level
   if (level < seen.person) seen.person = level
-  guard.told.set(sessionId, seen)
-  return { level, tokens, seen }
+  guard.told.set(e.session_id, seen)
+  return {
+    level,
+    tokens,
+    seen,
+    limits,
+    start: start ?? 0,
+    rise: riseOf(start, guard.usual, guard.largest),
+    isPast: start !== undefined && kept?.open === undefined && isStartTold(start, guard.usual, guard.largest)
+  }
 }
 
 /**
@@ -311,15 +375,19 @@ function measure (guard: Guard, sessionId: string, tokens: number | undefined): 
  * the login is no longer of the account whose usage it was told.
  */
 async function notesForModel (
-  $: EngineInterface, guard: Guard, quota: QuotaGuard, alone: Alone, e: { session_id: string; agent_id?: string }, isAfterResponse: boolean
+  $: EngineInterface, guard: Guard, quota: QuotaGuard, alone: Alone, e: Look & { agent_id?: string }, isAfterResponse: boolean
 ): Promise<string[]> {
   if (e.agent_id) return [] // a subagent's context is not the session's
   const usage = await $.session.usage()
   const notes: string[] = []
-  const m = measure(guard, e.session_id, usage.context.tokens)
+  const m = await measure($, guard, e, usage.context.tokens)
   if (m && m.level > 0 && m.seen.model < m.level) {
     m.seen.model = m.level
-    notes.push(modelNote(m.level, m.tokens, guard.limits))
+    notes.push(modelNote(m.level, m.tokens, m.limits))
+  }
+  if (m?.isPast && !m.seen.start.model) {
+    m.seen.start.model = true
+    notes.push(startNote(m.start, guard.largest))
   }
   const seen = await look($, quota, e.session_id, usage.rateLimits, isAfterResponse).catch(() => undefined)
   if (quota.forced.has(e.session_id)) return notes

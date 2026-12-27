@@ -1589,3 +1589,300 @@ test('hold: `sessionPoints` 0 goes on whatever the usage', { options: { ...alone
   await w.clock.advance(20_000)
   expect(w.calls).toEqual(['load'])
 })
+
+const STARTS = { options: { ...LARGE, startTokens: 136_000, maxStartTokens: 300_000 } }
+const CLAIMED = `${FOLDER}/archive/${OLD}.claimed-bbbbbbbb.md`
+/** A `Read` of these lines of the handoff that the session claimed. */
+const paged = (startLine: number, numLines: number, file_path = CLAIMED) => ({
+  tool_name: 'Read', tool_input: { file_path }, tool_response: { type: 'text', file: { filePath: file_path, content: '', startLine, numLines, totalLines: 900 } }
+})
+
+/**
+ * The session `bbbbbbbb`: `respond` is a response over a context of `tokens` with its calls, which end at the same time, and
+ * answers what the model is told; `end` is the end of the turn, and answers what the person is told.
+ */
+function startWorld (on: On, $: any) {
+  const context: { tokens?: number } = {}
+  const logs = world(on, context)
+  const session_id = 'bbbbbbbb-0000'
+  const respond = async (tokens: number, ...calls: object[]): Promise<string[]> => {
+    context.tokens = tokens
+    const results = await Promise.all((calls.length ? calls : [{}]).map(call => $.classic.PostToolUse({
+      tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: '', tool_use_id: 't', session_id, ...call
+    })))
+    return results.flatMap(result => result.additionalContext ?? [])
+  }
+  const ask = async (tokens: number): Promise<string[]> => {
+    context.tokens = tokens
+    return (await $.classic.UserPromptSubmit({ prompt: 'go', session_id })).additionalContext ?? []
+  }
+  const end = async (tokens: number) => {
+    context.tokens = tokens
+    await $.classic.Stop({ stop_hook_active: false, session_id })
+    return logs.splice(0)
+  }
+  const begin = (source: string) => $.classic.SessionStart({ source, session_id, cwd: '/work/app' })
+  /** A fresh session that resumes a handoff and has `size` tokens once it read it, in one page. */
+  const resumeAt = async (size: number) => [...await respond(30_000), ...await respond(31_000, paged(1, 900)), ...await respond(size + 1000)]
+  return { respond, ask, end, begin, resumeAt }
+}
+/** What is kept of a session that started with 200k. */
+const KEPT = { first: 30_000, added: 170_000, read: { [`${OLD}.claimed-bbbbbbbb.md`]: 900 } }
+
+test('start: in a session that started at 200k, each notice comes 64k later, with those figures', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  expect(await w.resumeAt(200_000)).toEqual([])
+  expect([await w.respond(263_999), await w.end(263_999)]).toEqual([[], []])
+  const moved = ' This session started at ~200k, so its limits are 64k higher.'
+  const levels = [
+    [264_000, '~264k tokens (warning at 264k). Go on', 'A small task should end before 314k; a large one can go on until 464k.', '(warning at 264k)'],
+    [314_000, 'past the 314k limit of a small task', 'this session has until 464k, with a warning at 414k', '(limit of a small task: 314k)'],
+    [414_000, 'past the 414k warning of a large task', 'The hard limit is 464k.', '(warning of a large task: 414k)'],
+    [464_000, 'past the 464k hard limit', 'Do not start the next task.', '(hard limit 464k)']
+  ] as const
+  for (const [tokens, reached, ahead, toPerson] of levels) {
+    expect(await w.respond(tokens - 1)).toEqual([])
+    const notes = await w.respond(tokens)
+    expect(notes.length).toBe(1)
+    expect(notes[0]).toContain(reached)
+    expect(notes[0]).toContain(ahead)
+    const lines = await w.end(tokens)
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain(toPerson)
+    expect(lines[0]!.endsWith(moved)).toBe(true)
+  }
+})
+
+test('start: the last page moves the limits before its size is judged', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  await w.respond(30_000)
+  await w.respond(31_000, paged(1, 450))
+  expect(await w.respond(180_000, paged(451, 450))).toEqual([])
+  expect(await w.respond(230_000)).toEqual([]) // it started at 229k
+  expect(await w.respond(292_999)).toEqual([])
+  expect((await w.respond(293_000))[0]).toContain('(warning at 293k)')
+})
+
+test('start: the end of a turn, or a prompt, closes a reading as a call does', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  await w.respond(30_000)
+  await w.respond(31_000, paged(1, 450))
+  expect(await w.end(201_000)).toEqual([])
+  await w.respond(202_000, paged(451, 450))
+  expect(await w.ask(252_000)).toEqual([]) // it started at 250k
+  expect(await w.respond(313_999)).toEqual([])
+  expect((await w.respond(314_000))[0]).toContain('(warning at 314k)')
+})
+
+test('start: a session that worked before it resumed a handoff hears of its limits as one that did not', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  await w.respond(30_000)
+  await w.respond(180_000, paged(1, 900))
+  expect((await w.respond(286_000))[0]).toContain('~286k tokens, past the 250k limit of a small task') // 136k of start
+  // With 50k more of handoff, the limits do move, by that.
+  await w.respond(290_000, paged(1, 200, CLAIMED.replace('aaaaaaaa', 'cccccccc')))
+  expect(await w.respond(340_000)).toEqual([])
+  expect((await w.respond(400_000))[0]).toContain('past the 400k warning of a large task')
+})
+
+for (const [what, call] of [
+  ['an open handoff', paged(1, 900, `${FOLDER}/${OLD}.md`)],
+  ['one that another session claimed', paged(1, 900, CLAIMED.replace('claimed-bbbbbbbb', 'claimed-dddddddd'))],
+  ['one that a subagent reads', { ...paged(1, 900), agent_id: 'a1' }],
+  ['one read with a command', { tool_input: { command: `cat ${CLAIMED}` } }]
+] as const) {
+  test(`start: ${what} is not start, and the one that the session claimed and reads is`, STARTS, async ($, on) => {
+    const w = startWorld(on, $)
+    await w.respond(30_000)
+    await w.respond(31_000, call)
+    await w.respond(36_000, paged(1, 900))
+    expect(await w.respond(230_000)).toEqual([]) // it started at 224k: the first 5k are not in it
+    expect(await w.respond(287_999)).toEqual([])
+    expect((await w.respond(288_000))[0]).toContain('(warning at 288k)')
+  })
+}
+
+test('start: two handoffs read at the same time both count, and neither does again', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  const other = CLAIMED.replace('aaaaaaaa', 'cccccccc')
+  await w.respond(30_000)
+  await w.respond(31_000, paged(1, 900), paged(1, 900, other))
+  expect(await w.respond(201_000, paged(1, 900), paged(1, 900, other))).toEqual([]) // it started at 200k
+  expect((await w.respond(264_000))[0]).toContain('(warning at 264k)')
+})
+
+test('start: of two calls that read the state before either writes it, none undoes what the other kept', STARTS, async ($, on) => {
+  const other = CLAIMED.replace('aaaaaaaa', 'cccccccc')
+  let waiting = 0
+  let free = () => {}
+  const both = new Promise<void>(resolve => { free = resolve })
+  let isHeld = false
+  on('state.get', async (_, e, next) => {
+    const read = await next(e)
+    if (isHeld && ++waiting === 2) free()
+    if (isHeld) await both
+    return read
+  })
+  const w = startWorld(on, $)
+  await w.respond(30_000)
+  isHeld = true
+  await w.respond(31_000, paged(1, 900), paged(1, 900, other))
+  expect(waiting).toBe(3) // the one that came second read it again
+  // Neither of them is news any more: 200k of start, and not the 50k after it.
+  await w.respond(201_000, paged(1, 900), paged(1, 900, other))
+  await w.respond(251_000)
+  expect((await w.respond(264_000))[0]).toContain('(warning at 264k)')
+})
+
+test('start: what is kept goes with the conversation, and is written only when it changes', STARTS, async ($, on) => {
+  const kept: unknown[] = []
+  on('state.set', (_, e, next) => {
+    kept.push([e.plugin, e.key, e.value, e.lasts])
+    return next(e)
+  })
+  const w = startWorld(on, $)
+  await w.resumeAt(200_000)
+  const { first, read } = KEPT
+  expect(kept).toEqual([{ first, added: 0, read: {} }, { first, added: 0, open: 31_000, read }, KEPT].map(value => ['handoff', 'start', value, 'transcript']))
+  await w.respond(210_000, paged(1, 900), {})
+  await w.ask(220_000)
+  await w.end(230_000)
+  await w.begin('resume')
+  await $.classic.SessionStart({ source: 'compact', agent_id: 'a1', session_id: 'bbbbbbbb-0000', cwd: '/work/app' } as never)
+  expect(kept.length).toBe(3)
+  await w.begin('compact')
+  await w.begin('compact')
+  expect(kept.slice(3)).toEqual([['handoff', 'start', { added: 0, read: {} }, 'transcript']])
+})
+
+test('start: after a compaction the limits are those of the settings, until the handoff is read again', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  await w.resumeAt(200_000)
+  await w.begin('compact')
+  // The figure may still be that of before, and then the limits of the settings hold for it too.
+  expect((await w.ask(263_000))[0]).toContain('past the 250k limit of a small task')
+  expect(await w.respond(40_000)).toEqual([])
+  expect((await w.respond(200_000))[0]).toContain('(warning at 200k)')
+  await w.begin('compact')
+  await w.respond(40_000)
+  await w.respond(41_000, paged(1, 900))
+  expect(await w.respond(211_000)).toEqual([]) // it started at 210k
+  expect(await w.respond(273_999)).toEqual([])
+  expect((await w.respond(274_000))[0]).toContain('(warning at 274k)')
+})
+
+// The kit cannot reload the module, nor raise the `state.set` with which the engine brings back what was kept: checked live.
+test('start: a fresh copy of the module goes on with what was kept, and one put back by a rewind counts from the next look', STARTS, async ($, on) => {
+  let value: unknown = KEPT
+  on('state.get', () => ({ value: { value, version: 1 } }))
+  const w = startWorld(on, $)
+  await w.begin('resume')
+  expect(await w.ask(263_999)).toEqual([])
+  expect((await w.respond(264_000))[0]).toContain('(warning at 264k)')
+  value = { first: 30_000, added: 0, read: {} } // rewound to before the handoff was read
+  expect((await w.respond(201_000))[0]).toBe(undefined) // the warning was already told
+  expect((await w.end(201_000))[0]).toBe('Context ~201k tokens (warning at 200k). Plan a /handoff at the end of the current task.')
+  expect((await w.respond(250_000))[0]).toContain('past the 250k limit of a small task')
+})
+
+test('start: past the largest one, the model and the person hear it once, when the last page is counted', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  await w.respond(30_000)
+  await w.respond(31_000, paged(1, 450))
+  expect(await w.respond(331_000, paged(451, 450))).toEqual([]) // 330k already, and a page to come
+  expect(await w.respond(351_000)).toEqual([expect.stringContaining('[context-guard] This session started at ~350k tokens with the handoff it resumed, past the 300k where') as never])
+  expect(await w.end(352_000)).toEqual(['Context: this session started at ~350k tokens, past the 300k where its limits stop going up. Each session of this work now has less room; see maxStartTokens in /config.'])
+  expect([await w.respond(363_999), await w.end(363_999)]).toEqual([[], []])
+  // The limits stopped at 164k more.
+  expect((await w.respond(364_000))[0]).toContain('(warning at 364k)')
+  expect(await w.end(364_000)).toEqual(['Context ~364k tokens (warning at 364k). Plan a /handoff at the end of the current task. This session started at ~350k, so its limits are 164k higher.'])
+  // Not even when it is read again after a compaction.
+  await w.begin('compact')
+  expect(await w.resumeAt(340_000)).toEqual([])
+  expect(await w.end(341_000)).toEqual([])
+})
+
+test('start: the notice of the largest one waits for the end of the reading, also at the end of a turn, and comes after that of a level', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  await w.respond(30_000)
+  await w.respond(31_000, paged(1, 450))
+  await w.respond(371_000, paged(451, 450)) // 370k, past the warning at 364k
+  expect(await w.end(371_000)).toEqual(['Context ~371k tokens (warning at 364k). Plan a /handoff at the end of the current task. This session started at ~370k, so its limits are 164k higher.'])
+  expect(await w.respond(415_000)).toEqual([expect.stringContaining('past the 414k limit of a small task') as never, expect.stringContaining('started at ~414k tokens') as never])
+  const lines = await w.end(415_000)
+  expect(lines.map(line => line.slice(0, 22))).toEqual(['Context ~415k tokens (', 'Context: this session '])
+})
+
+test('start: until it is above the largest one in thousands nothing is told, to the model or to the person', STARTS, async ($, on) => {
+  const w = startWorld(on, $)
+  expect(await w.resumeAt(300_000)).toEqual([])
+  expect(await w.end(301_000)).toEqual([])
+  let context = 302_000
+  for (const [line, more] of [[901, 200], [902, 799]] as const) { // it started at 300,200, and then at 300,999
+    await w.respond(context, paged(line, 1))
+    context += more
+    expect([await w.respond(context), await w.end(context)]).toEqual([[], []])
+  }
+  await w.respond(context, paged(903, 1))
+  expect((await w.respond(context + 1))[0]).toContain('started at ~301k tokens with the handoff it resumed, past the 300k where')
+  expect((await w.end(context + 1))[0]).toContain('started at ~301k tokens, past the 300k where')
+})
+
+test('start: without a largest one the limits go up as far as the start, and nothing is told of it', { options: { ...LARGE, startTokens: 136_000 } }, async ($, on) => {
+  const w = startWorld(on, $)
+  expect(await w.resumeAt(320_000)).toEqual([])
+  expect([await w.respond(383_999), await w.end(383_999)]).toEqual([[], []])
+  expect((await w.respond(384_000))[0]).toContain('(warning at 384k)')
+})
+
+for (const options of [LARGE, { ...LARGE, startTokens: 0, maxStartTokens: 300_000 }]) {
+  test(`start: without a usual one nothing is read or written, and the limits are fixed${'startTokens' in options ? ', also with a largest one' : ''}`, { options }, async ($, on) => {
+    let calls = 0
+    on('state.get', (_, e, next) => { calls++; return next(e) })
+    on('state.set', (_, e, next) => { calls++; return next(e) })
+    const w = startWorld(on, $)
+    expect((await w.resumeAt(320_000))[0]).toContain('~321k tokens, past the 250k limit of a small task')
+    expect(await w.end(321_000)).toEqual(['Context ~321k tokens (limit of a small task: 250k). A small task ends here: run /handoff, then /clear and type: continue. A large one can go on until 400k.'])
+    await w.ask(322_000)
+    await w.begin('compact')
+    expect(calls).toBe(0)
+  })
+}
+
+for (const [what, broken] of [
+  ['cannot be read', (on: On) => on('state.get', () => ({ deny: 'EIO' }) as never)],
+  ['answers nothing', (on: On) => on('state.get', () => ({ value: undefined }) as never)],
+  ['refuses what is written', (on: On) => on('state.set', () => ({ deny: 'full' }))],
+  ['never takes a write', (on: On) => on('state.set', () => ({ value: { isSet: false, version: 0 } }))]
+] as const) {
+  test(`start: when the state ${what}, the limits are those of the settings, and no notice is lost`, STARTS, async ($, on) => {
+    broken(on)
+    const w = startWorld(on, $)
+    expect((await w.resumeAt(200_000))[0]).toContain('(warning at 200k)')
+    expect(await w.end(201_000)).toEqual(['Context ~201k tokens (warning at 200k). Plan a /handoff at the end of the current task.'])
+    expect((await w.begin('compact')).additionalContext[0]).toContain('Handoff rule')
+    expect((await w.respond(250_000))[0]).toContain('past the 250k limit of a small task')
+  })
+}
+
+test('start: a state that is kept but cannot be brought up to date does not move the limits with the work', STARTS, async ($, on) => {
+  on('state.get', () => ({ value: { value: { ...KEPT, added: 0, open: 31_000 }, version: 1 } }))
+  on('state.set', () => ({ deny: 'full' }))
+  const w = startWorld(on, $)
+  expect((await w.respond(201_000))[0]).toContain('(warning at 200k)')
+  expect((await w.respond(400_000))[0]).toContain('past the 400k hard limit')
+})
+
+for (const value of [null, 7, 'x', [], {}, { ...KEPT, first: 'x' }, { ...KEPT, read: 3 }, { ...KEPT, added: -5 }]) {
+  test(`start: ${JSON.stringify(value)} in the state is as nothing, and the next look starts anew`, STARTS, async ($, on) => {
+    let isOdd = true
+    on('state.get', (_, e, next) => isOdd ? { value: { value, version: 0 } } as never : next(e))
+    const w = startWorld(on, $)
+    expect((await w.respond(201_000))[0]).toContain('(warning at 200k)')
+    isOdd = false
+    await w.respond(30_000)
+    await w.respond(31_000, paged(1, 900))
+    expect(await w.respond(201_000)).toEqual([])
+    expect((await w.respond(264_000))[0]).toContain('(warning at 264k)')
+  })
+}

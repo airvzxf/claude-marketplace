@@ -32,6 +32,16 @@ test('the rule of the usage takes no room when there is none', async () => {
   expect(fillSkill(text, '/x', true, false, 'Usage: $& left.\n\n')).toBe('## Mode 1\n\nUsage: $& left.\n\nWhen the first argument')
 })
 
+test('the rules of the fact book are in the skill only when it is on', async () => {
+  const text = 'of\n   this work.@HANDOFF_BOOK@\n   A usage\nalready says.@HANDOFF_BOOK_MARKS@\n\nThe section'
+  expect(fillSkill(text, '/x', true)).toBe('of\n   this work.\n   A usage\nalready says.\n\nThe section')
+  const on = fillSkill(text, '/x', true, false, '', true)
+  expect(on).toContain('did not run. Read them all, then repeat it, or\n   change it if one of them says so.\n   A usage')
+  expect(on).toContain('\n    - tag F12, F20-F25: agent-box, tests\n')
+  expect(on.replace(/\s+/g, ' ')).toContain('Write the handoff with the Write tool, not with a command, which would bring the facts of every topic that it names.')
+  expect(on).not.toContain('@HANDOFF')
+})
+
 test('the words after `resume` come from the line of the arguments alone', async () => {
   expect(resumeWords('d=1\n\nArguments: `resume /h/a b.md --forced`\n\n## Language\nresume --other')).toEqual(['/h/a', 'b.md', '--forced'])
   expect(resumeWords('Arguments: `resume`\n`x --forced`')).toEqual([])

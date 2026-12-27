@@ -7,9 +7,10 @@ import { boundsOf, section } from './guard'
 export const FACTS = 'Lasting facts'
 
 type Fact = { stamp: string; text: string }
-export type Carried = { text: string; kept: number; added: number[]; retired: number[]; problems: string[] }
+/** `body` is the section alone, empty when there is nothing in it. */
+export type Carried = { text: string; body: string; kept: number; added: number[]; retired: number[]; problems: string[] }
 
-const STAMPED = /^\**F(\d+)\**[:.)]?\s+\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
+export const STAMPED = /^\**F(\d+)\**[:.)]?\s+\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
 const NUMBERED = /^\**F(\d+)\**(?:\s*([:.)–—-])\**\s+|\s+(?!\s)(?=[^\p{L}\d]*\p{Lu}))/u
 const STAMP = /^\[(\d{4}-\d\d-\d\d[^\]]*)\]\s*/
 /** A date and a session, as the plugin writes them; the model sometimes makes up another. */
@@ -18,10 +19,20 @@ const isStamp = (stamp: string | undefined) => /^\d{4}-\d\d-\d\d \w{8}$/.test(st
 const RETIRE = /^[^\p{L}\p{N}]*retir(?:ed?|ar?|ad[oa])\s+\**(F\d+(?:(?:[\s,&*]|\b(?:and|y)\b)+F\d+)*)\**(?:--|[:;.),–—-]|\s+(?:--|[:;.),–—-])(?=\**(?:\s|$)))?(?:\*+(?=\s|$))?\s*([^]*)$/iu
 const NOTHING = /^[^\p{L}\p{N}]*(none( new)?|n\/a|nothing new|no (new|changes)( lasting)?( facts)?|ningun[oa]|nada( nuevo)?|sin (novedades|cambios|datos( duraderos)? nuevos))[^\p{L}\p{N}]*$/iu
 
-const keyOf = (text: string) => text.replace(/\s+/g, ' ').trim().replace(/\.$/, '').toLowerCase()
+/** What tells one fact from another: its text, whatever its spaces, its case and its final period. */
+export function keyOf (text: string): string {
+  const known = keysOfTexts.get(text)
+  if (known !== undefined) return known
+  if (keysOfTexts.size > 5000) keysOfTexts.clear()
+  const key = text.replace(/\s+/g, ' ').trim().replace(/\.$/, '').toLowerCase()
+  keysOfTexts.set(text, key)
+  return key
+}
+/** Each text is asked for many times in a run, and Claude Code runs a mod without a JIT, where that is most of the time. */
+const keysOfTexts = new Map<string, string>()
 
 /** The section's items: one per line, with the lines indented under it. The whole list may be indented. */
-function itemsOf (handoff: string): string[] {
+export function itemsOf (handoff: string): string[] {
   const items: string[] = []
   const lines = section(handoff, FACTS).split('\n').filter(line => line.trim())
   const indent = Math.min(...lines.map(line => line.search(/\S/)))
@@ -41,6 +52,12 @@ const retiredBy = (item: string) => [...(RETIRE.exec(item)?.[1] ?? '').matchAll(
 /** The texts of the facts of the sources, as `keyOf` gives them, by their length. */
 type Texts = ReadonlyMap<number, ReadonlySet<string>>
 const QUOTE = '(was: '
+
+function byLength (facts: Iterable<string>): Texts {
+  const texts = new Map<number, Set<string>>()
+  for (const key of [...facts].map(keyOf)) texts.set(key.length, (texts.get(key.length) ?? new Set<string>()).add(key))
+  return texts
+}
 
 /**
  * Where the quote at the end of a `retire` line starts, if it has one. The reason and the fact can have a `(was: ` of
@@ -82,6 +99,13 @@ function retireOf (item: string, texts: Texts): { ids: number[]; why: string; wa
     why: /[\p{L}\p{N}]/u.test(why) ? why : 'no reason given',
     was: isOurs && quote !== undefined ? line.slice(quote + QUOTE.length, -1) : undefined
   }
+}
+
+/** The facts that the `retired` lines among `items` quote, as `keyOf` gives them; `facts` are the texts they may be of. */
+export function retiredTexts (items: readonly string[], facts: Iterable<string>): Set<string> {
+  const lines = items.filter(item => RETIRE.test(item))
+  const texts = byLength(lines.length ? facts : [])
+  return new Set(lines.map(item => retireOf(item, texts)?.was).filter(was => was !== undefined).map(keyOf))
 }
 
 /**
@@ -131,11 +155,7 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
     keys.set(keyOf(fact.text), number)
     return number
   }
-  const texts = new Map<number, Set<string>>()
-  for (const { fact } of given.flatMap(({ lines }) => lines)) {
-    const key = keyOf(fact.text)
-    texts.set(key.length, (texts.get(key.length) ?? new Set<string>()).add(key))
-  }
+  const texts = byLength(given.flatMap(({ lines }) => lines.map(({ fact }) => fact.text)))
 
   // The number that this handoff already gives to a text. One both retired and written again has two, and the retired
   // one is that of the fact of `sources`.
@@ -219,6 +239,7 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
   const body = [...all, ...lines].join('\n')
   return {
     text: body || own.length ? withSection(handoff, body || 'None') : handoff,
+    body,
     kept,
     added,
     retired,
@@ -227,7 +248,7 @@ export function carry (handoff: string, sources: readonly string[], stamp: strin
 }
 
 /** The handoff with `body` as its section, put before "Pitfalls", or at the end, when it has none. */
-function withSection (handoff: string, body: string): string {
+export function withSection (handoff: string, body: string): string {
   const lines = handoff.split('\n')
   const own = boundsOf(lines, FACTS)
   const next = own ?? boundsOf(lines, 'Pitfalls')

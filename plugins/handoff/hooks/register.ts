@@ -1,5 +1,9 @@
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
-import { carriedNote, carry } from './facts'
+import {
+  bind, type Binding, type Book, bookRef, bookText, boundNote, fillBack, gather, hasCatalog, readBook, type Reader, unbound
+} from './book'
+import { carriedNote } from './facts'
+import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, type Shelf, shelfOf, startRequest } from './gate'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
   isForcedResume, type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
@@ -19,7 +23,9 @@ import { type Decision, decide, isPerson } from './rotate'
 // project root, which a `cd` in its shell does not move, and the mod writes it into the handoff
 // skill's text, so the skill writes where the next session looks. Once a tool call leaves this session's
 // handoff written, the mod adds to it the "Lasting facts" of the one it goes on from, and names to the model the
-// open questions of that one that it no longer asks. With `autoContinue`
+// open questions of that one that it no longer asks. With `factBook` on, the handoff holds only the facts that its next
+// step needs, and a book beside it (`facts/`) has them all; `book.ts` holds the rules. The mod hands over the others before the
+// first action that touches their topic, and `gate.ts` holds the rules of that. With `autoContinue`
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
 // the session and resumes the handoff in the new one; `rotate.ts` holds the rules. With `useAgentBox` on, the skill's
 // text also says when the resumed step goes to a box of the `agent-box` plugin.
@@ -37,6 +43,10 @@ type Guard = {
   told: Map<string, Levels>
   /** The dropped questions already told, each with its handoff. */
   dropped: Set<string>
+  /** The claimed handoffs already looked at, to put back the facts that are only in a book. */
+  filled: Set<string>
+  /** The end of the last work on the handoffs: see `inTurn`. */
+  last: Promise<unknown>
 }
 type Measure = { level: Level; tokens: number; seen: Levels }
 type QuotaGuard = {
@@ -103,7 +113,9 @@ export const register: Register = (on, options) => {
       hard: limit(options?.hardTokens, DEFAULT_LIMITS.hard)
     },
     told: new Map(),
-    dropped: new Set()
+    dropped: new Set(),
+    filled: new Set(),
+    last: Promise.resolve()
   }
   const alone: Alone = {
     enabled: options?.autoContinue === true,
@@ -124,6 +136,8 @@ export const register: Register = (on, options) => {
     forced: new Set()
   }
   const useBoxes = options?.useAgentBox === true
+  const useBook = options?.factBook === true
+  const gate = newGate()
   // The session this Claude Code process ran last: after a /clear, the one whose handoff to point at.
   let lastSession: string | undefined
 
@@ -132,18 +146,49 @@ export const register: Register = (on, options) => {
     // A subagent's edit too: it leaves a handoff already written just as stale.
     if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
     const carried = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
-      ? await carryOver($, guard, e.session_id).catch(err => [
-        `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed.`])
+      ? await inTurn(guard, () => carryOver($, guard, e.session_id, useBook)).catch(err => [
+        `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed` +
+        `${useBook ? ', and from its book, in the folder `facts` beside `archive`' : ''}.`])
       : []
     const notes = [...carried, ...await notesForModel($, guard, quota, alone, e, true)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
+  // A handoff is claimed with a command: it is looked for here and not after the tool's own event, which a command that claims
+  // it and then fails does not raise.
+  if (useBook) {
+    on('turn.step', async function * ($, e, next) {
+      if (e.agentId === undefined) await lookAtRequest($, gate)
+      return yield * next(e)
+    })
+    on('tool.call', async ($, e, next) => {
+      if (e.agentId !== undefined) return next(e)
+      const { deny, tell } = isReading(e.tool) || ((e.tool === 'Write' || e.tool === 'Edit') && isHandoff(e)) ? {} : await askGate($, gate, e)
+      if (tell) await $.ui.log(tell, { to: 'transcript' })
+      if (deny) return { deny }
+      const ran = await next(e)
+      if (e.tool === 'Bash') await findShelves($, gate).catch(() => { gate.shelves = undefined }) // looked for again at the next call
+      return ran
+    }).catch(($, e, next) => {
+      const deny = next.called || e.agentId !== undefined ? undefined : failNote(gate, next.error.message ?? next.error.kind)
+      return deny ? { deny } : next(e)
+    })
+  } else { // nothing hands over what a claimed handoff left in its book
+    on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+      const ran = await next(e)
+      if (e.agentId !== undefined || ran.deny !== undefined) return ran
+      const notes = await inTurn(guard, () => fillClaimed($, guard)).catch(err => [
+        `[handoff] The plugin could not put the facts back in the handoff you claimed: ${String(err)}. Read them in the book it names.`])
+      return notes.length ? { ...ran, context: [...(ran.context ?? []), ...notes] } : ran
+    })
+  }
+
   on('classic.UserPromptSubmit', async ($, e, next) => {
     const result = await next(e)
     // The engine asks for the skill's text, where the word is read too, only after this: no note may say to close by then.
     if (isForcedResume(e.prompt)) quota.forced.add(e.session_id)
-    const notes = await notesForModel($, guard, quota, alone, e, false)
+    const facts = useBook && gate.isPerson && !e.agent_id ? await factsForPrompt($, gate, e.prompt) : []
+    const notes = [...facts, ...await notesForModel($, guard, quota, alone, e, false)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
@@ -169,7 +214,11 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     const previous = lastSession !== e.session_id ? lastSession : undefined
     lastSession = e.session_id
-    if (previous && !e.agent_id) endHold(alone) // another session took this terminal
+    if (previous && !e.agent_id) { // another session took this terminal
+      endHold(alone)
+      // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
+      if (e.source !== 'fork') Object.assign(gate, newGate())
+    }
     if (e.agent_id || e.source === 'resume' || e.source === 'fork') return result
     const notes = [boundaryRule(alone.enabled)]
     if (e.source === 'startup' || e.source === 'clear') {
@@ -198,6 +247,7 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     alone.moves++
+    gate.isPerson = isPerson(e.origin.kind)
     if (isPerson(e.origin.kind)) {
       alone.rotations = 0
       alone.previousStep = undefined
@@ -226,7 +276,7 @@ export const register: Register = (on, options) => {
     // Inside a box the step is done there: a box opens no other.
     const boxes = useBoxes && !(await $.env.get('AGENT_BOX'))
     const usage = await usageRule($, quota, resumeWords(result.text))
-    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage) }
+    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage, useBook) }
   })
 }
 
@@ -453,7 +503,7 @@ async function openHandoffs (
  * Completes the "Lasting facts" of this session's handoff, when it has one. The notes for the model: what that changed,
  * and, once each, the questions open in the handoff before it that it no longer asks.
  */
-async function carryOver ($: EngineInterface, guard: Guard, sessionId: string | undefined): Promise<string[]> {
+async function carryOver ($: EngineInterface, guard: Guard, sessionId: string | undefined, useBook: boolean): Promise<string[]> {
   const id = sessionId?.slice(0, 8)
   const folder = id ? await sessionFolder($) : undefined
   if (!id || !folder) return []
@@ -475,10 +525,141 @@ async function carryOver ($: EngineInterface, guard: Guard, sessionId: string | 
   const dropped = droppedQuestions(text, before).filter(question => !guard.dropped.has(key(question)))
   for (const question of dropped) guard.dropped.add(key(question))
   const notes = dropped.length ? [droppedNote(path, dropped)] : []
-  const carried = carry(text, before, `${day ? day.slice(1).join('-') : new Date(await $.clock.now()).toISOString().slice(0, 10)} ${id}`)
-  if (carried.text === text) return notes
-  await $.fs.write(path, carried.text)
-  return [carriedNote(path, carried), ...notes]
+  const { read, claimedBy } = await readerOf($, folder)
+  const named = await Promise.all(sources.map((name, i) => gather(name, before[i]!, folder, read, useBook ? claimedBy : undefined)))
+  const written = useBook || hasCatalog(text) ? await read(bookRef(mine)) : undefined
+  const binding: Binding = {
+    name: mine,
+    text,
+    folder,
+    sources: named,
+    own: written === undefined ? undefined : await readBook(written, bookRef(mine)),
+    stamp: `${day ? day.slice(1).join('-') : await today($)} ${id}`
+  }
+  if (!useBook) {
+    const { text: after, carried, problems } = unbound(binding)
+    if (after === text) return notes
+    await $.fs.write(path, after)
+    return [carriedNote(path, { ...carried, problems }), ...notes]
+  }
+  const { isNew, ...bound } = await bindAndKeep($, binding, written)
+  if (bound.text !== text) await $.fs.write(path, bound.text)
+  return isNew || bound.text !== text ? [boundNote(path, folder, bound), ...notes] : notes
+}
+
+/** The short handoff, once its book is on disk with every fact; the whole list, and why, when anything of that fails. */
+async function bindAndKeep ($: EngineInterface, binding: Binding, written: string | undefined) {
+  try {
+    const bound = bind(binding)
+    return { ...bound, isNew: bound.book !== undefined && await keepBook($, binding.folder, bound.book, written) }
+  } catch (err) {
+    return { ...unbound(binding, `it could not be written (${String(err)})`), isNew: false }
+  }
+}
+
+/** Writes a book, unless it is as `written` already, and reads it back; whether it changed. */
+async function keepBook ($: EngineInterface, folder: string, book: Book, written: string | undefined): Promise<boolean> {
+  const path = `${folder}/${book.ref}`
+  const text = await bookText(book, folder)
+  if (text === written) return false
+  await $.fs.write(`${path}.tmp`, text)
+  await $.fs.rename(`${path}.tmp`, path)
+  // The very text that holds the list of `carry` as it is: with it, every fact is there, word for word.
+  if (await $.fs.read(path) !== text || !text.includes(book.body)) throw new Error('what was read back is not what was written')
+  return true
+}
+
+const today = async ($: EngineInterface) => new Date(await $.clock.now()).toISOString().slice(0, 10)
+
+/** Runs the work on the handoffs one at a time: two tool calls can end at once, and each would undo what the other wrote. */
+function inTurn<T> (guard: Guard, work: () => Promise<T>): Promise<T> {
+  const done = guard.last.then(work)
+  guard.last = done.catch(() => undefined)
+  return done
+}
+
+/** What reads the books of a handoffs folder, and which handoffs a session claimed. */
+async function readerOf ($: EngineInterface, folder: string): Promise<{ read: Reader; claimedBy: (sid: string) => string[] }> {
+  const [facts, archive] = await Promise.all(['facts', 'archive'].map(async dir => (await $.fs.list(`${folder}/${dir}`).catch(() => []))
+    .filter(entry => entry.kind === 'file').map(entry => entry.name)))
+  const there = new Set([...facts!.map(name => `facts/${name}`), ...archive!.map(name => `archive/${name}`)])
+  return {
+    read: async ref => there.has(ref) ? await $.fs.read(`${folder}/${ref}`).catch(() => '') : undefined,
+    claimedBy: sid => archive!.filter(name => name.endsWith(`.claimed-${sid}.md`))
+  }
+}
+
+/** Reads the books of the handoffs that this session claimed and nobody read yet. */
+async function findShelves ($: EngineInterface, gate: Gate): Promise<void> {
+  const known = gate.shelves
+  const found = new Map<string, Shelf>()
+  const folder = await sessionFolder($)
+  if (folder) {
+    const id = (await $.session.id()).slice(0, 8)
+    const { read, claimedBy } = await readerOf($, folder)
+    for (const name of claimedBy(id).filter(name => !known?.has(name))) {
+      const path = `${folder}/archive/${name}`
+      found.set(name, shelfOf(path, await gather(name, await $.fs.read(path), folder, read)))
+    }
+    const root = await $.session.root()
+    const real = (await $.fs.stat(root, { resolve: true }).catch(() => undefined))?.realPath ?? root
+    gate.places = [folder, folder.slice(folder.lastIndexOf('/') + 1), real, root].filter(place => place.length > 1).sort((a, b) => b.length - a.length)
+  }
+  // Two calls can end at once: what the other one found meanwhile stays, and when it failed, the next call looks again.
+  if (!known || gate.shelves) gate.shelves = new Map([...gate.shelves ?? [], ...found])
+}
+
+/** Keeps the conversation as a request starts with it. The response waits for this, so the calls are the ones to read it. */
+async function lookAtRequest ($: EngineInterface, gate: Gate): Promise<void> {
+  // With no book there is nothing to look for; one claimed by a call of this response is news to it.
+  const isIdle = gate.shelves !== undefined && !hasBooks(gate)
+  startRequest(gate, isIdle ? [] : await $.session.messages({ as: 'api' }).catch(() => undefined))
+}
+
+/** Whether a call has to wait for facts. An error of ours stops one call, to say it, and no more. */
+async function askGate ($: EngineInterface, gate: Gate, input: object): Promise<{ deny?: string; tell?: string }> {
+  try {
+    if (!gate.shelves) await findShelves($, gate)
+    return hasBooks(gate) ? await judgeCall(gate, input as Record<string, unknown>, () => $.session.messages({ as: 'api' })) : {}
+  } catch (err) {
+    const deny = failNote(gate, String(err))
+    return deny ? { deny } : {}
+  }
+}
+
+/** The facts that what a person wrote needs; an error is for the next call to tell. */
+async function factsForPrompt ($: EngineInterface, gate: Gate, prompt: string): Promise<string[]> {
+  try {
+    if (!gate.shelves) await findShelves($, gate)
+    const note = hasBooks(gate) ? noteForPrompt(gate, prompt, await $.session.messages({ as: 'api' })) : undefined
+    return note ? [note] : []
+  } catch {
+    return []
+  }
+}
+
+/** Puts back in the handoffs that this session claimed the facts that are only in their books; the notes for the model. */
+async function fillClaimed ($: EngineInterface, guard: Guard): Promise<string[]> {
+  const id = (await $.session.id()).slice(0, 8)
+  const folder = await sessionFolder($)
+  if (!folder) return []
+  const { read, claimedBy } = await readerOf($, folder)
+  const notes: string[] = []
+  for (const name of claimedBy(id).filter(name => !guard.filled.has(name))) {
+    const path = `${folder}/archive/${name}`
+    const text = await $.fs.read(path)
+    if (hasCatalog(text)) {
+      const source = await gather(name, text, folder, read)
+      const filled = fillBack(text, source, `${await today($)} ${id}`)
+      if (filled !== text) await $.fs.write(path, filled)
+      notes.push([
+        `[handoff] The plugin put back in ${path} the lasting facts that were only in its book: read it now, whole, also if you did before.`,
+        ...source.problems.map(problem => `Check: ${problem}.`)
+      ].join('\n'))
+    }
+    guard.filled.add(name)
+  }
+  return notes
 }
 
 /** What to do with this session's handoff, as things stand now. */

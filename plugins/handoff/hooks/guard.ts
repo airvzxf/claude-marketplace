@@ -1,11 +1,13 @@
 // What the context guard decides, kept apart from the engine so it can be tested alone.
 
-export type Level = 0 | 1 | 2
-export type Limits = { warn: number; hard: number }
+/** The limit that the context reached: 1 `warn`, 2 `hard`, 3 `largeWarn`, 4 `largeHard`; 0 when none. */
+export type Level = 0 | 1 | 2 | 3 | 4
+/** Sizes in tokens, 0 when off. With `largeHard` on, `hard` is only the limit of a small task. */
+export type Limits = { warn: number; hard: number; largeWarn: number; largeHard: number }
 export type Handoff = { path: string; title: string; ageMs: number }
 export type OldHandoffs = { count: number; newest: Handoff }
 
-export const DEFAULT_LIMITS: Limits = { warn: 100_000, hard: 150_000 }
+export const DEFAULT_LIMITS: Limits = { warn: 100_000, hard: 150_000, largeWarn: 0, largeHard: 0 }
 const DAY_MS = 24 * 3_600_000
 /** Handoffs older than this are announced together, in one line. */
 export const MAX_AGE_MS = 7 * DAY_MS
@@ -119,33 +121,87 @@ export function isForcedResume (prompt: string): boolean {
 export const handoffRoot = (xdgStateHome: string | undefined, home: string) =>
   `${xdgStateHome || `${home.replace(/[\\/]+$/, '')}/.local/state`}/claude-handoffs`
 
-/** 0 below the warning, 1 from the warning, 2 from the hard limit; a limit of 0 or less is off. */
+/**
+ * The limits that count, of the four in the options; the others are 0. Those of a large task count only in their order, above
+ * `hard`: a wrong one leaves what there is without them, never a stop at a size that nobody meant.
+ */
+export function limitsOf (options: Limits): Limits {
+  const [warn, hard] = [Math.max(0, options.warn), Math.max(0, options.hard)]
+  const largeHard = options.largeHard > hard ? options.largeHard : 0
+  const largeWarn = options.largeWarn > hard && options.largeWarn < largeHard ? options.largeWarn : 0
+  return { warn, hard, largeWarn, largeHard }
+}
+
+/** The highest level whose limit is reached; a limit of 0 or less is off. */
 export function levelOf (tokens: number, limits: Limits): Level {
-  if (limits.hard > 0 && tokens >= limits.hard) return 2
-  if (limits.warn > 0 && tokens >= limits.warn) return 1
-  return 0
+  const isReached = (limit: number) => limit > 0 && tokens >= limit
+  if (isReached(limits.largeHard)) return 4
+  if (isReached(limits.largeWarn)) return 3
+  if (isReached(limits.hard)) return 2
+  return isReached(limits.warn) ? 1 : 0
 }
 
 const k = (tokens: number) => Math.floor(tokens / 1000)
 
-/** The note handed to the model the first time the context reaches a level. */
+/** The limit where every task stops, once the context is there: `hard`, or `largeHard` when it is on. */
+const stopOf = (level: Level, limits: Limits) =>
+  level === 4 ? limits.largeHard : level === 2 && !limits.largeHard ? limits.hard : undefined
+
+/**
+ * The note handed to the model the first time the context reaches a level. Nobody knows beforehand whether a task is large:
+ * the model judges it at `hard`, by what is left of it. The words were tried with real models, and small changes of them
+ * changed what the models did.
+ */
 export function modelNote (level: Level, tokens: number, limits: Limits): string {
-  if (level === 2) {
-    return `[context-guard] The main context is ~${k(tokens)}k tokens, past the ${k(limits.hard)}k hard limit. ` +
+  const size = `[context-guard] The main context is ~${k(tokens)}k tokens`
+  const stop = stopOf(level, limits)
+  if (stop) {
+    return `${size}, past the ${k(stop)}k hard limit. ` +
       'Do not start the next task. If the task in progress needs only a few more steps, finish and validate it; ' +
       'otherwise stop at a clean point. Then run the handoff skill without asking, and tell the user to run /clear ' +
       "and type 'continue'. An explicit user instruction to stay in this session overrides this note."
   }
-  return `[context-guard] The main context is ~${k(tokens)}k tokens (warning at ${k(limits.warn)}k). ` +
+  if (level === 3) {
+    return `${size}, past the ${k(limits.largeWarn)}k warning of a large task. Plan the handoff now: say in one line which is ` +
+      'the next clean point of the task in progress (a part of it finished and checked; when its follow-up chain already began, ' +
+      'the end of that chain), work only until there, and run the handoff skill without asking, and tell the user to run /clear ' +
+      "and type 'continue'. Do it even if the task is not finished, unless a few more steps finish it: the handoff says what is " +
+      `left. Do not start another task. The hard limit is ${k(limits.largeHard)}k. An explicit user instruction to stay in this ` +
+      'session overrides this note.'
+  }
+  if (level === 2) {
+    const warning = limits.largeWarn ? `, with a warning at ${k(limits.largeWarn)}k` : ''
+    return `${size}, past the ${k(limits.hard)}k limit of a small task. From here on this session does only the task in ` +
+      'progress: the next one is for a new session, also when the user asked for both in one prompt or list. Say in one line ' +
+      'which task is in progress, which one is left for the new session, if any, and whether the one in progress is small or ' +
+      'large, by what is left of it alone. Small (finished, or a few more steps finish it): finish and validate it. Large (more ' +
+      `than that is left): go on with it here; this session has until ${k(limits.largeHard)}k${warning}. In both cases, as soon ` +
+      'as it is finished and validated, with its follow-up chain, run the handoff skill without asking, and tell the user to run ' +
+      "/clear and type 'continue'. An explicit user instruction to stay in this session overrides this note."
+  }
+  if (limits.hard && limits.largeHard) {
+    return `${size} (warning at ${k(limits.warn)}k). Go on with the task in progress, and only with it: the next one is for a ` +
+      'new session, also when the user asked for both in one prompt or list. Say in one line which task is in progress and which ' +
+      'one is left for the new session, if any. As soon as the one in progress is finished and validated, with its follow-up ' +
+      `chain, run the handoff skill. A small task should end before ${k(limits.hard)}k; a large one can go on until ` +
+      `${k(limits.largeHard)}k. Delegate heavy reading to subagents that return short summaries.`
+  }
+  return `${size} (warning at ${k(limits.warn)}k). ` +
     'Keep going, but at the next task boundary (the current task finished and validated) run the handoff skill ' +
     'instead of starting the next task. Delegate heavy reading to subagents that return short summaries.'
 }
 
 /** The line shown to the person the first time a turn ends at a level. */
 export function personNote (level: Level, tokens: number, limits: Limits): string {
-  return level === 2
-    ? `Context ~${k(tokens)}k tokens (hard limit ${k(limits.hard)}k). Run /handoff, then /clear and type: continue.`
-    : `Context ~${k(tokens)}k tokens (warning at ${k(limits.warn)}k). Plan a /handoff at the end of the current task.`
+  const size = `Context ~${k(tokens)}k tokens`
+  const stop = stopOf(level, limits)
+  if (stop) return `${size} (hard limit ${k(stop)}k). Run /handoff, then /clear and type: continue.`
+  if (level === 3) return `${size} (warning of a large task: ${k(limits.largeWarn)}k). Plan a /handoff at its next clean point.`
+  if (level === 2) {
+    return `${size} (limit of a small task: ${k(limits.hard)}k). A small task ends here: run /handoff, then /clear and type: ` +
+      `continue. A large one can go on until ${k(limits.largeHard)}k.`
+  }
+  return `${size} (warning at ${k(limits.warn)}k). Plan a /handoff at the end of the current task.`
 }
 
 /** The rule every session gets, so the plugin works without a line in CLAUDE.md; `alone` when the plugin goes on by itself. */

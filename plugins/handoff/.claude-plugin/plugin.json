@@ -1,6 +1,6 @@
 {
   "name": "handoff",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows, and a usage guard closes the session before the 5-hour or weekly limit cuts it.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",
@@ -19,6 +19,18 @@
       "title": "Context hard limit (tokens)",
       "description": "Context size at which the model is told not to start the next task and to hand off now. 0 turns it off.",
       "default": 150000
+    },
+    "largeWarnTokens": {
+      "type": "number",
+      "title": "Large task: warning (tokens)",
+      "description": "Context size at which the model is told to plan the handoff of a large task, at its next clean point. It counts only between the context hard limit and the one of a large task. 0 turns it off.",
+      "default": 0
+    },
+    "largeHardTokens": {
+      "type": "number",
+      "title": "Large task: hard limit (tokens)",
+      "description": "Context size at which the model is told to hand off now, also in a large task. Above 0, the context hard limit becomes the one of a small task, and this one has to be above it. 0 turns it off.",
+      "default": 0
     },
     "sessionPoints": {
       "type": "number",

@@ -6,7 +6,7 @@ import { carriedNote } from './facts'
 import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, type Shelf, shelfOf, startRequest } from './gate'
 import {
   boundaryRule, DEFAULT_LIMITS, FOLDER_PLACEHOLDER, fillSkill, HANDOFF_NAME, type Handoff, handoffNotice, handoffRoot,
-  isForcedResume, type Level, type Limits, levelOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
+  isForcedResume, type Level, type Limits, levelOf, limitsOf, MAX_AGE_MS, modelNote, type OldHandoffs, personNote, projectSlug,
   resumeWords, titleOf
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
@@ -17,9 +17,9 @@ import {
 import { type Decision, decide, isPerson } from './rotate'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
-// tells the model once per level (warning, hard limit) to plan or run a handoff, and tells the person
-// once per level when a turn ends. At a session's start it hands the model the handoff rule and,
-// after a start or a /clear, the open handoffs of the folder. The folder is named after the session's
+// tells the model once per level (warning, hard limit, and with `largeHardTokens` those of a large task) to plan
+// or run a handoff, and tells the person once per level when a turn ends. At a session's start it hands the model
+// the handoff rule and, after a start or a /clear, the open handoffs of the folder. The folder is named after the session's
 // project root, which a `cd` in its shell does not move, and the mod writes it into the handoff
 // skill's text, so the skill writes where the next session looks. Once a tool call leaves this session's
 // handoff written, the mod adds to it the "Lasting facts" of the one it goes on from, and names to the model the
@@ -108,10 +108,12 @@ const limit = (value: unknown, fallback: number) =>
 export const register: Register = (on, options) => {
   // Kept by the module, so a reload may tell a level once more, never less.
   const guard: Guard = {
-    limits: {
+    limits: limitsOf({
       warn: limit(options?.warnTokens, DEFAULT_LIMITS.warn),
-      hard: limit(options?.hardTokens, DEFAULT_LIMITS.hard)
-    },
+      hard: limit(options?.hardTokens, DEFAULT_LIMITS.hard),
+      largeWarn: limit(options?.largeWarnTokens, DEFAULT_LIMITS.largeWarn),
+      largeHard: limit(options?.largeHardTokens, DEFAULT_LIMITS.largeHard)
+    }),
     told: new Map(),
     dropped: new Set(),
     filled: new Set(),

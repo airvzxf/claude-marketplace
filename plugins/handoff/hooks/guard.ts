@@ -132,6 +132,23 @@ export function limitsOf (options: Limits): Limits {
   return { warn, hard, largeWarn, largeHard }
 }
 
+/** Whether a start is past the largest one, which counts only above the usual one. */
+export const isPastLargest = (start: number, usual: number, largest: number) => usual > 0 && largest > usual && start > largest
+
+/** How much the limits of a session go up: what its start is above the usual one, and no more past the largest one. */
+export const riseOf = (start: number | undefined, usual: number, largest: number) =>
+  usual > 0 && start !== undefined ? Math.max(0, (isPastLargest(start, usual, largest) ? largest : start) - usual) : 0
+
+/**
+ * The limits of a session, from the ones of the options: those that are on go up together by what its `start` is above the
+ * `usual` one, so that the room to work stays the same. Without a start, or with `usual` at 0, they are the ones of the options.
+ */
+export function limitsFrom (limits: Limits, start: number | undefined, usual: number, largest: number): Limits {
+  const rise = riseOf(start, usual, largest)
+  const up = (limit: number) => limit > 0 ? limit + rise : limit
+  return { warn: up(limits.warn), hard: up(limits.hard), largeWarn: up(limits.largeWarn), largeHard: up(limits.largeHard) }
+}
+
 /** The highest level whose limit is reached; a limit of 0 or less is off. */
 export function levelOf (tokens: number, limits: Limits): Level {
   const isReached = (limit: number) => limit > 0 && tokens >= limit
@@ -191,18 +208,36 @@ export function modelNote (level: Level, tokens: number, limits: Limits): string
     'instead of starting the next task. Delegate heavy reading to subagents that return short summaries.'
 }
 
-/** The line shown to the person the first time a turn ends at a level. */
-export function personNote (level: Level, tokens: number, limits: Limits): string {
+/** The line shown to the person the first time a turn ends at a level; `rise` is how much the start of the session moved its limits. */
+export function personNote (level: Level, tokens: number, limits: Limits, start = 0, rise = 0): string {
   const size = `Context ~${k(tokens)}k tokens`
+  // Less than the thousand that the figures show would read "0k higher".
+  const moved = k(rise) > 0 ? ` This session started at ~${k(start)}k, so its limits are ${k(rise)}k higher.` : ''
   const stop = stopOf(level, limits)
-  if (stop) return `${size} (hard limit ${k(stop)}k). Run /handoff, then /clear and type: continue.`
-  if (level === 3) return `${size} (warning of a large task: ${k(limits.largeWarn)}k). Plan a /handoff at its next clean point.`
+  if (stop) return `${size} (hard limit ${k(stop)}k). Run /handoff, then /clear and type: continue.${moved}`
+  if (level === 3) return `${size} (warning of a large task: ${k(limits.largeWarn)}k). Plan a /handoff at its next clean point.${moved}`
   if (level === 2) {
     return `${size} (limit of a small task: ${k(limits.hard)}k). A small task ends here: run /handoff, then /clear and type: ` +
-      `continue. A large one can go on until ${k(limits.largeHard)}k.`
+      `continue. A large one can go on until ${k(limits.largeHard)}k.${moved}`
   }
-  return `${size} (warning at ${k(limits.warn)}k). Plan a /handoff at the end of the current task.`
+  return `${size} (warning at ${k(limits.warn)}k). Plan a /handoff at the end of the current task.${moved}`
 }
+
+/** Whether a start past the largest one is told: only when the notice, in thousands, would show it. */
+export const isStartTold = (start: number, usual: number, largest: number) =>
+  isPastLargest(start, usual, largest) && k(start) > k(largest)
+
+/** What the model is told once, when the session started past the size where its limits stop going up. */
+export const startNote = (start: number, largest: number) =>
+  `[context-guard] This session started at ~${k(start)}k tokens with the handoff it resumed, past the ${k(largest)}k where its ` +
+  'context limits stop going up with the start. This is not one of those limits: go on with the task as usual, and do not ' +
+  'shorten, merge or retire any lasting fact because of this. Tell the user in one sentence of your final summary that the ' +
+  `start passed ${k(largest)}k, so from now on each session of this work has less room before its limits.`
+
+/** The line shown to the person for the same. */
+export const startPersonNote = (start: number, largest: number) =>
+  `Context: this session started at ~${k(start)}k tokens, past the ${k(largest)}k where its limits stop going up. Each session ` +
+  'of this work now has less room; see maxStartTokens in /config.'
 
 /** The rule every session gets, so the plugin works without a line in CLAUDE.md; `alone` when the plugin goes on by itself. */
 export const boundaryRule = (alone: boolean) =>

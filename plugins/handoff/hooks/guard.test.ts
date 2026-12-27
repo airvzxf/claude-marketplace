@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, isForcedResume, type Level, type Limits, levelOf, limitsOf, modelNote,
-  personNote, projectSlug, resumeWords, section, titleOf
+  DEFAULT_LIMITS, fillSkill, handoffNotice, handoffRoot, isForcedResume, isPastLargest, isStartTold, type Level, type Limits, levelOf, limitsFrom,
+  limitsOf, modelNote, personNote, projectSlug, resumeWords, riseOf, section, startNote, startPersonNote, titleOf
 } from './guard'
 
 test('the folder of a working directory replaces every character but letters and digits', async () => {
@@ -207,6 +207,78 @@ test('whatever the limits, a note names the one that was reached, and of the oth
   }
   expect(wrong).toEqual([])
   expect([...told].sort()).toEqual([1, 2, 3, 4])
+})
+
+const inK = (limits: Limits) => NAMES.map(name => limits[name] / 1000)
+
+test('the limits go up with what the start is above the usual one, until the largest one', async () => {
+  const table = [[undefined, 0], [0, 0], [30, 0], [135.999, 0], [136, 0], [137, 1], [200, 64], [299, 163], [300, 164], [301, 164], [320, 164], [900, 164]] as const
+  for (const [start, rise] of table) {
+    const tokens = start && start * 1000
+    expect(inK(limitsFrom(LARGE, tokens, 136_000, 300_000))).toEqual([200 + rise, 250 + rise, 350 + rise, 400 + rise])
+    expect(riseOf(tokens, 136_000, 300_000)).toBe(rise * 1000)
+  }
+})
+
+test('a largest start that is off, or not above the usual one, stops nothing', async () => {
+  for (const largest of [0, -1, 100_000, 135_999, 136_000]) {
+    expect(inK(limitsFrom(LARGE, 320_000, 136_000, largest))).toEqual([384, 434, 534, 584])
+    expect(isPastLargest(320_000, 136_000, largest)).toBe(false)
+  }
+  expect([299_999, 300_000, 300_001].map(start => isPastLargest(start, 136_000, 300_000))).toEqual([false, false, true])
+})
+
+test('a start past the largest one is told once the thousands show it, and the limits stop to the token', async () => {
+  const told = (largest: number, ...starts: number[]) => starts.map(start => isStartTold(start, 136_000, largest))
+  expect(told(300_000, 300_000, 300_001, 300_200, 300_999, 301_000, 320_000)).toEqual([false, false, false, false, true, true])
+  expect(told(300_900, 300_950, 301_000)).toEqual([false, true])
+  for (const largest of [0, 136_000]) expect(told(largest, 320_000)).toEqual([false])
+  expect([299_999, 300_000, 300_001, 300_999, 301_000].map(start => riseOf(start, 136_000, 300_000))).toEqual([163_999, 164_000, 164_000, 164_000, 164_000])
+})
+
+test('without a usual start the limits are fixed', async () => {
+  for (const usual of [0, -5]) {
+    expect(limitsFrom(LARGE, 320_000, usual, 300_000)).toEqual(LARGE)
+    expect(isPastLargest(320_000, usual, 300_000)).toBe(false)
+  }
+})
+
+test('whatever the options, those that are on go up by the same, in their order, and one that is off stays off', async () => {
+  const wrong: string[] = []
+  for (const limits of new Map(OPTIONS.map(({ options }) => limitsOf(options)).map(one => [JSON.stringify(one), one])).values()) {
+    for (const start of [undefined, 0, 136_000, 136_001, 200_000, 300_000, 500_000]) {
+      for (const largest of [0, 136_000, 300_000]) {
+        const rise = riseOf(start, 136_000, largest)
+        const moved = limitsFrom(limits, start, 136_000, largest)
+        const isRight = rise >= 0 && NAMES.every(name => moved[name] === (limits[name] ? limits[name] + rise : 0))
+        // Moved, they still count as they did: the order that `limitsOf` asks for is kept.
+        if (!isRight || JSON.stringify(limitsOf(moved)) !== JSON.stringify(moved)) wrong.push(JSON.stringify([limits, start, largest, moved]))
+      }
+    }
+  }
+  expect(wrong).toEqual([])
+})
+
+test('the line of the person says, at each level, that the start moved the limits, and only then', async () => {
+  const moved = limitsFrom(LARGE, 200_000, 136_000, 300_000)
+  for (const [level, tokens] of [[1, 265_000], [2, 315_000], [3, 415_000], [4, 465_000]] as const) {
+    const today = personNote(level, tokens, moved)
+    expect(today).not.toContain('This session started')
+    expect(personNote(level, tokens, moved, 200_000, 64_000)).toBe(`${today} This session started at ~200k, so its limits are 64k higher.`)
+    // With less than a thousand, the figures of the limits do not change either.
+    for (const rise of [0, 999]) expect(personNote(level, tokens, moved, 136_000 + rise, rise)).toBe(today)
+  }
+  expect(personNote(1, 265_000, moved, 200_000, 64_000)).toBe('Context ~265k tokens (warning at 264k). Plan a /handoff at the end of ' +
+    'the current task. This session started at ~200k, so its limits are 64k higher.')
+})
+
+test('what is told of a start past the largest one, word for word', async () => {
+  expect(startNote(320_500, 300_000)).toBe('[context-guard] This session started at ~320k tokens with the handoff it resumed, past the ' +
+    '300k where its context limits stop going up with the start. This is not one of those limits: go on with the task as usual, and ' +
+    'do not shorten, merge or retire any lasting fact because of this. Tell the user in one sentence of your final summary that the start passed ' +
+    '300k, so from now on each session of this work has less room before its limits.')
+  expect(startPersonNote(320_500, 300_000)).toBe('Context: this session started at ~320k tokens, past the 300k where its limits stop ' +
+    'going up. Each session of this work now has less room; see maxStartTokens in /config.')
 })
 
 test('the title is the first top-level heading', async () => {

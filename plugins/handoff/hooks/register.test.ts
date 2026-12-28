@@ -3,6 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import { CHANGED_NOTE, FORCED_RULE } from './quota'
 import { bind, bookText, gather } from './book'
 import { register, report, resume } from './register'
+import { lookNote } from './rotate'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
 const FOLDER = '/state/claude-handoffs/-work-app'
@@ -784,6 +785,87 @@ test('a question that the new handoff no longer asks is told to the model once, 
   expect(note).toContain('- Q2: ¿Borramos el archivo viejo?')
   expect(note).not.toContain('Q1')
   expect(rest).toEqual([])
+})
+
+/** The handoff with that `User looks first`, and the notes after a tool call of its session. */
+const looking = (line: string, mode = 'yes') => HANDOFF.replace('- Continue alone: yes', `- User looks first: ${line}\n- Continue alone: ${mode}`)
+const after = ($: any, tool_name: string, over = {}) => call($, 'aaaaaaaa-0000', { tool_name, ...over })
+
+for (const tool of ['Write', 'Edit', 'Bash']) {
+  test(`alone: a handoff left by ${tool} that goes on with nothing to look at has the model decide that line again, once for each file`, alone, async ($, on) => {
+    const w = idleWorld(on, { handoff: looking('at nothing, 3 tasks left') })
+    expect(await after($, tool)).toEqual([lookNote(PATH)])
+    expect(await after($, tool)).toEqual([])
+    w.files[PATH] = looking('at nothing, 2 tasks left')
+    expect([...await after($, tool), ...await after($, 'Bash')]).toEqual([])
+    // Another handoff of the session, with the first one in the archive.
+    const next = PATH.replace('114800', '115900')
+    w.files[PATH.replace(FOLDER, `${FOLDER}/archive`)] = w.files[PATH]!
+    delete w.files[PATH]
+    w.files[next] = looking('at nothing')
+    expect(await after($, tool)).toEqual([lookNote(next)])
+  })
+}
+
+test('alone: two calls that end at once bring that note once', alone, async ($, on) => {
+  idleWorld(on, { handoff: looking('at nothing') })
+  expect((await Promise.all([after($, 'Write'), after($, 'Bash')])).flat()).toEqual([lookNote(PATH)])
+})
+
+test('alone: that note comes also when the lasting facts cannot be completed', alone, async ($, on) => {
+  idleWorld(on, { handoff: looking('at nothing'), files: { [`${FOLDER}/archive/20261204-120000-bbbbbbbb.claimed-aaaaaaaa.md`]: '# Go\n\n## Lasting facts\n- F1 [2026-12-04 bbbbbbbb] x\n' } })
+  on('fs.write', () => ({ deny: 'EIO' }) as never)
+  const [failed, ...rest] = await after($, 'Write')
+  expect(failed).toContain('[handoff] The plugin could not complete "Lasting facts"')
+  expect(rest).toEqual([lookNote(PATH)])
+})
+
+test('alone: a handoff that asks to look after that note stops, for the person to check in', alone, async ($, on) => {
+  const w = idleWorld(on, { handoff: looking('at nothing') })
+  await $.classic.SessionStart({ source: 'startup', session_id: 'aaaaaaaa-0000', cwd: '/work/app' } as never)
+  expect(await after($, 'Write')).toEqual([lookNote(PATH)])
+  w.files[PATH] = looking('at "the intro", ~/intro.mp4')
+  expect(await after($, 'Edit')).toEqual([])
+  await turn($)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(w.logs).toEqual([`Handoff ready, waiting for you: you look first at what was finished: "the intro", ~/intro.mp4. ${PATH}`])
+  expect(await comesBack($, 'bbbbbbbb-0000')).toBe('first')
+})
+
+for (const [what, handoff] of [
+  ['without that line', HANDOFF], ['that does not go on alone', looking('at nothing', 'no (Q1)')], ['that waits for the plan', looking('at nothing, plan first')],
+  ['that asks to look', looking('at "the intro", ~/intro.mp4')]
+] as const) {
+  test(`alone: a handoff ${what} brings no such note`, alone, async ($, on) => {
+    idleWorld(on, { handoff })
+    expect([...await after($, 'Write'), ...await after($, 'Bash')]).toEqual([])
+  })
+}
+
+for (const [what, name, line, isTold] of [
+  ['when the handoff it claimed waited for it too', '20261204-120000-bbbbbbbb.claimed-aaaaaaaa.md', 'at nothing, plan first', true],
+  ['when the one before of its session waited for it too', '20261205-110000-aaaaaaaa.md', 'at nothing, plan first', true],
+  ['but not when the one it claimed did not wait for it', '20261204-120000-bbbbbbbb.claimed-aaaaaaaa.md', 'at nothing, 2 tasks left', false],
+  ['but not when it was one that it does not go on from', '20261204-120000-bbbbbbbb.claimed-cccccccc.md', 'at nothing, plan first', false]
+] as const) {
+  test(`alone: a handoff that waits for the plan brings that note ${what}`, alone, async ($, on) => {
+    idleWorld(on, { handoff: looking('at nothing, plan first'), files: { [`${FOLDER}/archive/${name}`]: looking(line) } })
+    expect([...await after($, 'Write'), ...await after($, 'Bash')]).toEqual(isTold ? [lookNote(PATH)] : [])
+  })
+}
+
+test('alone: nor does a claimed handoff, one of another session, a call of a subagent, or one that only reads', alone, async ($, on) => {
+  const w = idleWorld(on, { handoff: looking('at nothing') })
+  expect([...await after($, 'Write', { agent_id: 'a1' }), ...await after($, 'Read'), ...await call($, 'cccccccc-0000', { tool_name: 'Bash' })]).toEqual([])
+  w.files[`${FOLDER}/archive/20261205-114800-aaaaaaaa.claimed-bbbbbbbb.md`] = w.files[PATH]!
+  delete w.files[PATH]
+  expect(await call($, 'bbbbbbbb-0000', { tool_name: 'Bash' })).toEqual([])
+})
+
+test('off by default: a handoff with nothing to look at brings no such note', async ($, on) => {
+  idleWorld(on, { handoff: looking('at nothing') })
+  expect([...await after($, 'Write'), ...await after($, 'Bash')]).toEqual([])
 })
 
 test('alone: after the pause it clears the session, and a refusal is told', alone, async ($, on) => {
@@ -2445,6 +2527,8 @@ test('report: with two handoffs, the questions left for later are of those with 
 
 for (const [what, maxAutoSessions, mode, reason, left] of [
   ['a stop for the person to check in, no question is', 0, 'yes', '0 session(s) in a row without you', []],
+  ['a stop for the person to look at what was finished, no question is', 10, 'yes\n- User looks first: at "the intro", ~/intro.mp4',
+    'waiting for you: you look first at what was finished: "the intro", ~/intro.mp4. /', []],
   ['any other stop, the questions are', 10, 'no (Q1)', 'waiting for you: Q1.', [LEFT]]
 ] as const) {
   test(`report: after ${what} left for later`, { options: { ...AND_ALONE, maxAutoSessions } }, async ($, on) => {

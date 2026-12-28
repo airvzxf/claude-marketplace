@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Quota } from './quota'
-import { continueAlone, decide, type Facts, offGoal } from './rotate'
+import { continueAlone, decide, type Facts, looksFirst, offGoal, skipsLook } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
   `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
@@ -54,6 +54,117 @@ test('a next step that serves nothing in the request stops, even when it may go 
   expect(offGoal(`${text()}\n- Next step serves: nothing, x\n`)).toBeUndefined()
 })
 
+const looks = (line: string, alone = 'yes') => text(alone).replace('- Continue', `- User looks first:${line && ` ${line}`}\n- Continue`)
+
+test('nothing to look at, however the header says it', () => {
+  for (const word of ['nothing', 'none', 'no', 'nada', 'Nothing', 'NADA']) {
+    for (const line of [word, `at ${word}`, `en ${word}`, `a ${word}`, `"${word}"`, `at "${word}"`, `at “${word}”`, `at «${word}»`, `"at ${word}"`,
+      `at '${word}'`, `**at ${word}**`, `at \`${word}\``, `at **"${word}"**`]) {
+      expect([line, looksFirst(looks(line))]).toEqual([line, undefined])
+    }
+    for (const rest of [', plan first', ', quedan 3 | 4 tareas', ' (3 tasks left)', ' — 3 tasks left', ' - 3 tasks left', ': 3 tasks left', '; tarea 3 | en curso', '.']) {
+      for (const line of [`at ${word}${rest}`, `at "${word}"${rest}`, `"at ${word}${rest}"`, `**${word}**${rest}`]) {
+        expect([line, looksFirst(looks(line))]).toEqual([line, undefined])
+      }
+    }
+  }
+  expect(looksFirst(looks('at nothing while 3 tasks are left'))).toBeUndefined()
+  expect(looksFirst(looks('at nothing, 3 left').replace(/\n/g, '\r\n'))).toBeUndefined()
+})
+
+test('what to look at, without the `at`', () => {
+  expect(looksFirst(looks('at "the intro video", ~/intro.mp4'))).toBe('"the intro video", ~/intro.mp4')
+  expect(looksFirst(looks('**at** "the intro video", `~/intro.mp4`'))).toBe('"the intro video", ~/intro.mp4')
+  expect(looksFirst(looks('en "la versión 2", http://localhost:3000'))).toBe('"la versión 2", http://localhost:3000')
+  expect(looksFirst(looks('a "la canción", ~/c.mp3'))).toBe('"la canción", ~/c.mp3')
+  expect(looksFirst(looks('the plan | the video'))).toBe('the plan | the video')
+  // A name that begins with one of the words of nothing.
+  for (const what of ['"Nothing Else Matters", ~/n.mp3', '"no more tears", ~/n.mp3', '"Nada, un corto", ~/n.mp4', 'Nothing Else Matters, ~/n.mp3', 'no-code demo, ~/n.html',
+    'nada.mp3', 'notes.md', 'nonexistent', 'no more tears, ~/n.mp3', 'no auth page, http://localhost:3000', 'No tears, ~/n.mp3']) {
+    expect(looksFirst(looks(`at ${what}`))).toBe(what)
+    expect(decide(facts({}, looks(`at ${what}`)))).toMatchObject({ action: 'stop', isCheckIn: true })
+  }
+  for (const line of ['at nothing while 3 tasks are left', 'none of them yet', 'nada todavía', 'at no, 3 tasks left']) expect([line, looksFirst(looks(line))]).toEqual([line, undefined])
+})
+
+test('the line counts whatever its bullet, marks and capitals, and only in the header', () => {
+  for (const key of ['- **User looks first**:', '- **User looks first:**', '* User looks first:', '+ User looks first:', '  - User looks first:', '\t* **User looks first** :',
+    '- user looks first:', '- User Looks First:', '- `User looks first`:', '- __User looks first:__', '**User looks first:**', 'User looks first:']) {
+    const says = (line: string) => looks(line).replace('- User looks first:', key)
+    expect([key, looksFirst(says('at "the intro", ~/intro.mp4'))]).toEqual([key, '"the intro", ~/intro.mp4'])
+    expect([key, decide(facts({}, says('at "the intro", ~/intro.mp4'))).action]).toEqual([key, 'stop'])
+    expect([key, looksFirst(says('at nothing, 3 tasks left')), skipsLook(says('at nothing, 3 tasks left'))]).toEqual([key, undefined, true])
+    expect([key, looksFirst(`${text()}\n${key} at "the intro", ~/intro.mp4\n`)]).toEqual([key, undefined])
+  }
+  // Words of the request are not that line.
+  expect(looksFirst(text().replace('- Continue', '- Original request: "the user looks first: at the menu"\n- Continue'))).toBeUndefined()
+})
+
+test('a doubt about what to look at stops', () => {
+  for (const line of ['', '  ', 'at', '""', 'at ""', 'at “ ”', '** **']) expect([line, looksFirst(looks(line))]).toEqual([line, ''])
+  expect(looksFirst(looks('at "", ~/intro.mp4'))).toBe('~/intro.mp4')
+  expect(looksFirst(looks('yes'))).toBe('yes')
+  expect(looksFirst(looks('?'))).toBe('?')
+  // Both choices of the template, or the line twice.
+  expect(looksFirst(looks('at nothing, 3 | 4 tasks left | at "the intro", ~/intro.mp4'))).toBe('"the intro", ~/intro.mp4')
+  expect(looksFirst(looks('at nothing | en "la intro", ~/intro.mp4'))).toBe('"la intro", ~/intro.mp4')
+  expect(looksFirst(looks('at "the intro", ~/intro.mp4 | at nothing, 3 tasks left'))).toContain('"the intro", ~/intro.mp4')
+  for (const both of ['at nothing\n- User looks first: at "the intro", ~/i', 'at "the intro", ~/i\n- User looks first: at nothing']) {
+    expect(looksFirst(looks(both))).toBe('"the intro", ~/i')
+  }
+  expect(looksFirst(looks('at nothing\n- User looks first: nada'))).toBeUndefined()
+})
+
+test('a finished work that the person looks at first stops, even when it may go on alone', () => {
+  const stop = (reason: string) => ({ action: 'stop', path: '/h/1-aaaaaaaa.md', reason, isCheckIn: true })
+  const intro = 'at "the intro video", ~/intro.mp4'
+  expect(decide(facts({}, looks(intro)))).toEqual(stop('you look first at what was finished: "the intro video", ~/intro.mp4'))
+  expect(decide(facts({}, looks('at ""')))).toEqual(stop('you look first at what was finished'))
+  // Whatever else stops it, the person is there to look at the work.
+  expect(decide(facts({}, looks(intro, 'no (Q1: the intro video)')))).toEqual(stop('Q1: the intro video'))
+  expect(decide(facts({}, looks(intro, 'no')))).toEqual(stop('the handoff needs you'))
+  expect(decide(facts({}, looks(intro).replace(/- Continue.*\n/, '')))).toMatchObject({ isCheckIn: true })
+  expect(decide(facts({}, looks(intro).replace('- User', '- Next step serves: nothing, a bug\n- User'))))
+    .toEqual(stop('the next step is not part of what you asked for: a bug'))
+  expect(decide(facts({ turn: { startedAt: 100, reason: 'error' } }, looks(intro)))).toEqual(stop('the turn ended with: error'))
+})
+
+test('with nothing to look at, or in a handoff from before that line, all goes on as without it', () => {
+  for (const line of ['at nothing', 'at nothing, plan first', 'at nothing, quedan 3 | 4 tareas', 'at "nada"']) {
+    expect(decide(facts({}, looks(line)))).toEqual({ action: 'rotate', path: '/h/1-aaaaaaaa.md', step: 'Task 3: add slugify.' })
+    expect(decide(facts({}, looks(line, 'no (Q1)')))).toMatchObject({ action: 'stop', reason: 'Q1', isCheckIn: false })
+  }
+  expect(looksFirst(text())).toBeUndefined()
+  // One that only names it further down does not have it.
+  const below = `${text()}\n- User looks first: at "x", y\n`
+  expect(looksFirst(below)).toBeUndefined()
+  expect(decide(facts({}, below)).action).toBe('rotate')
+})
+
+test('a handoff that goes on alone with nothing to look at skips the look, unless the plan of the next part comes first', () => {
+  for (const line of ['at nothing', 'at nothing, 3 tasks left', '**at** "nada"', 'at nothing, the plan is done', 'at nothing\n- User looks first: nada']) {
+    expect([line, skipsLook(looks(line))]).toEqual([line, true])
+    for (const alone of ['no (Q1)', 'yes | no (<why>)']) expect([line, alone, skipsLook(looks(line, alone))]).toEqual([line, alone, false])
+    expect([line, skipsLook(looks(line).replace(/- Continue.*\n/, ''))]).toEqual([line, false])
+  }
+  for (const line of ['at nothing, plan first', '`at nothing, Plan first`', '"at nothing, plan first"', 'at nothing\n- User looks first: at nothing, plan first',
+    'at "the intro", ~/intro.mp4', '', 'at nothing | at "the intro", ~/intro.mp4']) {
+    expect([line, skipsLook(looks(line))]).toEqual([line, false])
+  }
+  expect(skipsLook(text())).toBe(false)
+  expect(skipsLook(`${text()}\n- User looks first: at nothing\n`)).toBe(false)
+})
+
+test('a plan that already came first in a handoff before is no reason to skip the look', () => {
+  const [plan, copied] = [looks('at nothing, plan first'), looks('**at nothing**, Plan first', 'no (Q1)')]
+  expect(skipsLook(plan, [copied])).toBe(true)
+  expect(skipsLook(plan, [text(), looks('at nothing, 3 tasks left'), copied])).toBe(true)
+  // Only what their own line says counts.
+  expect(skipsLook(plan, [text(), looks('at nothing, 3 tasks left'), looks('at "the intro", ~/intro.mp4'), `${text()}\n- User looks first: at nothing, plan first\n`])).toBe(false)
+  expect(skipsLook(plan, [])).toBe(false)
+  for (const other of [looks('at "the intro", ~/intro.mp4'), looks('at nothing, plan first', 'no (Q1)'), text()]) expect(skipsLook(other, [copied])).toBe(false)
+})
+
 test('a next step that is missing or waits on a question stops, whatever the header says', () => {
   expect(reason(facts({}, text('yes', '')))).toBe('the handoff has no next step')
   for (const step of ['After Q1: publish.', '**After Q1**', 'Después de responder Q2, publicar.', 'Wait for Q1.', '`blocked: Q1`', 'Bloqueada por Q3']) {
@@ -76,7 +187,7 @@ test('loops stop: too many sessions alone, or the same next step twice', () => {
   expect(reason(facts({ previousStep: 'Task 3: add slugify.' }))).toContain('same as in the previous handoff')
 })
 
-test('every stop asks the person to check in once the sessions without them reach the limit, and below it only the same next step', () => {
+test('every stop asks the person to check in once the sessions without them reach the limit, and below it, with nothing to look at first, only the same next step', () => {
   const spent: Quota = { window: { kind: 'five_hour', percent: 86.4 }, level: 2, closeAt: 85, pace: 1, sessions: 5, at: 300 }
   const areCheckIns = (over: Partial<Facts>) => ([
     [{ turn: { startedAt: 100, reason: 'error' } }], [{}, text('no (Q1)')], [{}, text().replace(/- Continue.*\n/, '')],

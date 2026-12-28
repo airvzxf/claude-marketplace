@@ -225,6 +225,7 @@ a brief for a colleague, not a log. Facts the next session can get from
 - Date: <YYYY-mm-dd HH:MM>  Directory: <cwd>  Branch: <branch> @ <short sha>
 - Original request: <the goal, in the user's words; shortened only if long>
 - Next step serves: "<the words of the original request it works for>"
+- User looks first: at nothing, <the tasks left of the part in progress>
 - Continue alone: yes | no (<why>)
 
 ## Status
@@ -276,14 +277,45 @@ Rules for the content:
   next step: A) in a session of its own, in its project, with a prompt you
   leave ready (recommended) · B) here · C) leave it. Once the user chooses
   "here", that work is part of the goal: add it to `Original request`.
+- `User looks first` says whether the user has to see the finished work before
+  the next step. Compare what was finished with what comes next. The user looks
+  first in two cases:
+  - What was finished is the first whole piece of a series that depends on their
+    taste (a video, a text, a song, a lesson, a screen), they have not seen it,
+    and the next step makes or finishes another. The pieces left are not a
+    reason to go on: all of them may have to be done again.
+  - What was finished is a whole part of the request, and the next step starts
+    another part. A part is a group of tasks with a result of its own: a
+    milestone, a version, a migration, the «first this» of «first this, then
+    that». That one request names all the parts does not make them one. Some
+    tasks of the group, done and tested, are not yet a part; and loose points of
+    a list (five fixes, three ideas) are together one part, also when each was
+    published.
+  Then the line is instead
+  `- User looks first: at "<what was finished>", <where to see it>`, and
+  `Continue alone` is `no`. It is `at nothing` while other tasks are left of the
+  same part; when the user said, in their own words, to go from one to the next
+  without them (quote those words); when they already liked the first piece; and
+  when a check, and not their taste, says that the pieces are right.
+  One exception: when the next step is only to write the plan of the next part,
+  for the user to approve, write `at nothing, plan first` and go on: they look
+  at the finished part and at the plan together.
+  Whenever a first piece or a part was finished and the user did not say to go
+  on without them, whether they accept it is an open question that says where to
+  see it: A) accept it and go on (recommended) · B) change something first, and
+  look at it again · C) stop here. It blocks the next step, or, with
+  `plan first`, the step after the plan. Their answer, and any words of theirs
+  to go on without them, are lasting facts: a later session needs them to fill
+  in this line.
 - `Continue alone` is read by the plugin: write `yes` or `no (<why>)`, those
   words in English, the reason in the user's language. Going on alone is
   @HANDOFF_ALONE@ in this session; when it is on, the user turned it on so that
   the tasks they already asked for follow one another, each in its own session,
   without them. So the default is `yes` while such a task is left. Write `no`
-  only when no such task is left, or when the next step was never asked for,
-  serves `nothing`, waits on an open question, needs a permission the user has
-  not given, or something of this session is still running or failing.
+  only when no such task is left, when the user looks first, or when the next
+  step was never asked for, serves `nothing`, waits on an open question, needs a
+  permission the user has not given, or something of this session is still
+  running or failing.
   These are not reasons for `no`: "one task per session" or "only task 1 now"
   (the next session is the next task's turn), an open question that blocks
   only a later task, not having asked "shall I start task 2?", a usage limit
@@ -318,9 +350,11 @@ Rules for the content:
 This is the last message of the work, and often the only one the user reads.
 Write one summary of the whole finished work, short but complete, for someone
 who read nothing before it: what was asked, what was done, the evidence that it
-works, the decisions taken with their reason, and what is left. Tell the work in its
-final state: what a review changed is part of it, not a story of its own. Do not
-count on an earlier summary: say again what still holds. Ask no question.
+works, the decisions taken with their reason, and what is left. When the user
+looks first, the summary tells what was finished as one whole result, not only
+the last task, and where to see it. Tell the work in its final state: what a
+review changed is part of it, not a story of its own. Do not count on an earlier
+summary: say again what still holds. Ask no question.
 
 Close it with the file path, how many open questions there are and what they
 are about in a few words ("2 questions are open: the currency and the old CSV;

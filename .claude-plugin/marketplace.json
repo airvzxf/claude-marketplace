@@ -11,6 +11,13 @@
       "category": "productivity"
     },
     {
+      "name": "timestamp",
+      "source": "./plugins/timestamp",
+      "description": "Above each text Claude writes in the terminal, a dim report: when, how long since the last one and since the conversation began, and where that time went (thinking, writing, each shell command and subagent, the other tools, waits for a permission or for you).",
+      "version": "0.1.0",
+      "category": "productivity"
+    },
+    {
       "name": "sessions",
       "source": "./plugins/sessions",
       "description": "/sessions: every open Claude Code session on this machine, with its status, account, model and effort, shells, background tasks, agents, version and folder, in two lines each.",

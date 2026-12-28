@@ -1,0 +1,20 @@
+{
+  "name": "timestamp",
+  "version": "0.1.0",
+  "description": "Above each text Claude writes in the terminal, a dim report: when, how long since the last one and since the conversation began, and where that time went (thinking, writing, each shell command and subagent, the other tools, waits for a permission or for you).",
+  "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
+  "homepage": "https://github.com/airvzxf/claude-marketplace",
+  "repository": "https://github.com/airvzxf/claude-marketplace",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["time", "timestamp", "duration", "transcript", "mod"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "detail": {
+      "type": "string",
+      "title": "Detail of the report",
+      "description": "What each report shows: full, its first line and one line for each thing that took time; line, only the first line; off, no new reports.",
+      "options": ["full", "line", "off"],
+      "default": "full"
+    }
+  }
+}

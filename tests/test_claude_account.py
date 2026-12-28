@@ -72,7 +72,7 @@ fake_curl() {
   [[ ! -e $W/server/offline ]] || { [[ -z $status ]] || printf '\n000'; return 6; }
   if [[ -e $W/server/status ]]; then
     read -r code <"$W/server/status"; body='{"error":{}}'
-  elif [[ -e $W/server/access/$token ]]; then
+  elif [[ -f $W/server/access/$token ]]; then
     read -r who <"$W/server/access/$token"
     if [[ $url == */usage ]]; then body=$(<"$W/server/usage-$who")
     else body="{\"account\":{\"email\":\"$who@example.com\"}}"; fi
@@ -664,6 +664,12 @@ class DamagedStates(WorldCase):
         self.assertTrue(w.is_on("a"))
         self.fine(w)
 
+    def test_a_new_login_during_the_repair(self):
+        w = self.cut_switch(saved="abc")
+        self.order(w, "use", "b", ON="curl", ONCE=1, WHEN="after", ACT="login:c")
+        self.assertTrue(w.is_on("b"))
+        self.fine(w)
+
     def test_an_owner_that_is_not_saved(self):
         w = self.world()
         w.live(w.renewed("c"))
@@ -747,6 +753,12 @@ class AfterTheSwitch(WorldCase):
                 self.assertTrue(w.is_on(stays))
                 self.fine(w)
 
+    def test_no_network(self):
+        w = self.world().offline()
+        r = self.order(w, "use", "b", says="verify: the server can't confirm yet (no answer)")
+        self.assertNotIn("expired", r.stdout)
+        self.assertTrue(w.is_on("b"))
+
     def test_a_third_account(self):
         w = self.world(saved="abc")
         self.order(w, "use", "b", code=1, ON="sleep", WHEN="after", ACT="renew:c", says=["did not hold", "'c'"])
@@ -812,6 +824,37 @@ class Save(WorldCase):
         self.order(w, "use", "b")   # there is nothing to lose
         self.assertTrue(w.is_on("b"))
 
+    def test_a_login_that_appears_in_the_middle(self):
+        # Logged out, and /login of an account that is not saved while the order runs.
+        w = self.world(renewed=False)
+        w.write("home/.claude/.credentials.json", {"mcpOAuth": {"x": {"accessToken": "mcp"}}})
+        self.order(w, "use", "b", code=1, says="not made", WHEN="after", ACT="login:c",
+                   ON=f"mktemp {w.dir}/home/.claude/.credentials.json.ca-XXXXXX")
+        self.assertTrue(w.is_on("c"))
+        self.assertEqual({p.name for p in (w.dir / "store").iterdir()}, {"a", "b", ".backup", ".lock"})
+        self.fine(w)
+
+    def test_a_login_without_access_token(self):
+        w = self.world()
+        w.live({k: v for k, v in w.live().items() if k != "accessToken"})
+        self.order(w, "save", "a", says="the server could not confirm")
+
+    def test_a_renewal_while_the_server_answers(self):
+        w = self.world()
+        self.order(w, "save", "a", ON="curl", ONCE=1, WHEN="after", ACT="renew:a")
+        self.assertEqual(w.stored("a")["refreshToken"], w.good("a"))
+
+    def test_a_login_that_does_not_stop_changing(self):
+        w = self.world()
+        self.order(w, "save", "a", code=1, says="keep writing", ON="curl", WHEN="after", ACT="renew:a")
+        self.fine(w)
+
+    def test_names_that_are_not_a_folder_of_the_store(self):
+        w = self.world()
+        for name in ".", "..", ".backup", "-x", "a/b", "":
+            with self.subTest(name):
+                self.refused(w, "save", name, says="invalid name")
+
     def test_flock_is_needed_only_to_write(self):
         w = self.world()
         with tempfile.TemporaryDirectory() as d:
@@ -860,9 +903,10 @@ class FailedWrites(WorldCase):
         self.fine(w)
 
     def test_a_damaged_target(self):
-        w = self.world()
-        (w.dir / "store/b/oauth.json").write_text("")
-        self.refused(w, "use", "b", says="damaged")
+        for damage in "", json.dumps({"accessToken": "at-b-1", "refreshToken": ""}):
+            w = self.world()
+            (w.dir / "store/b/oauth.json").write_text(damage)
+            self.refused(w, "use", "b", says="damaged")
 
 
 class UsageRunsTheActiveLoginAsItIs(WorldCase):

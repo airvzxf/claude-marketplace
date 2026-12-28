@@ -65,7 +65,7 @@ open_sessions() {
 }
 
 valid_name() {
-  [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid name: '$1'"
+  [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "invalid name: '$1'"
   [[ $1 != auto ]] || die "'auto' is reserved"
 }
 
@@ -139,7 +139,7 @@ api() { # api <token> <endpoint>
 # none, WHY says the reason and THEN what to do. It is asked once for each token.
 ASKED="" SAYS="" WHY="" THEN=""
 ask_server() {
-  [[ $1 == "$ASKED" ]] && return 0
+  [[ -n $1 && $1 == "$ASKED" ]] && return 0
   api "$1" profile
   ASKED=$1 SAYS="" WHY="it answered HTTP $API_CODE" THEN="repeat this in a while"
   case $API_CODE in
@@ -205,10 +205,12 @@ look() {
 # can leave the tokens of one account with the name of another; then the tokens
 # are right, and only the name is written.
 settle() {
-  local was
+  local was tries=0
   [[ -f $CREDS && -f $STATE ]] || die "no Claude Code login found"
   look "$1" || die "$BAD is not valid JSON; it was left as it is"
-  until lock_logins "$CUR" "$1"; do
+  # The server can take seconds to answer: go on only with what the file still has.
+  until lock_logins "$CUR" "$1" && [[ $(<"$CREDS") == "$RAW" ]]; do
+    (( ++tries < 6 )) || die "open sessions keep writing $CREDS; it was left as it is, try again later"
     look "$1" || die "$BAD is not valid JSON; it was left as it is"
   done
   [[ -n $LIVE ]] || return 0
@@ -286,7 +288,7 @@ active_name() {
 # Read into TARGET the login saved as $1, which has to be of WANT, and stop if it is of another account.
 read_target() {
   local out token="" other="" says="" first=""
-  out=$(jq -cerS 'select(.refreshToken) | ., if (.expiresAt // 0) > now * 1000 then .accessToken // "" else "" end' \
+  out=$(jq -cerS 'select((.refreshToken // "") != "") | ., if (.expiresAt // 0) > now * 1000 then .accessToken // "" else "" end' \
     "$STORE/$1/oauth.json" 2>/dev/null) || out=""
   [[ -n $out && -n $WANT ]] || die "the files of the login saved as '$1' are damaged; nothing changed"
   { read -r TARGET; read -r token; } <<<"$out" || true
@@ -320,7 +322,7 @@ replace_login() {
     install -m 600 "$CREDS" "$STORE/.backup/credentials.json" || return 1
     draft "$CREDS" --slurpfile o <(printf '%s' "$TARGET") '.claudeAiOauth = $o[0]' <<<"$RAW" || return 1
     if [[ $(<"$CREDS") == "$RAW" ]]; then mv -f "$DRAFT" "$CREDS"; return; fi
-    if ! look "$1" || [[ $CUR != "$prev" ]]; then return 1; fi
+    if ! look "$1" || [[ $CUR != "$prev" || ( -n $LIVE && -z $CUR ) ]]; then return 1; fi
   done
   echo "claude-account: open sessions keep writing $CREDS" >&2
   return 1
@@ -402,6 +404,7 @@ verify_switch() {
     [[ $OWNER != "$WANT" && ( -z $DOUBT || $LIVE != "$TARGET" ) ]] || ours=1
     if [[ -n $ours && $NAMED == "$WANT" ]]; then
       if [[ -z $DOUBT ]]; then echo "verify: server confirms $OWNER"
+      elif [[ $API_CODE != 401 ]]; then echo "verify: the server can't confirm yet ($DOUBT); run 'claude-account whoami' later"
       else echo "verify: token expired, the server can't confirm yet; Claude Code renews it on the next prompt, then run 'claude-account whoami'"; fi
       return 0
     fi

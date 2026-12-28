@@ -1,6 +1,6 @@
 {
   "name": "handoff",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows, and a usage guard closes the session before the 5-hour or weekly limit cuts it.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",
@@ -80,6 +80,12 @@
       "title": "Keep the lasting facts in a book",
       "description": "For work with a long list of lasting facts: the handoff holds only the ones that its next step needs, and a file beside it, the book, has them all, word for word. The plugin hands over the others before the first action that touches their topic. Turned off, the next handoff has the whole list again.",
       "default": false
+    },
+    "showReport": {
+      "type": "boolean",
+      "title": "Session report",
+      "description": "When a session has read the handoff it resumed, and when it has written its own, show what its context is made of: what was loaded, the handoff, the heaviest steps, and what the next session will start with. Only on your screen: the model does not see it.",
+      "default": true
     }
   }
 }

@@ -4,8 +4,8 @@ import type { Start } from '../types'
 // what reading the handoffs that it claimed added. The size after the reading would not do: in a session that worked before it
 // resumed one, that work is no start.
 
-/** What a call read of a claimed handoff: the name of its file, and the last line, undefined when the engine did not say it. */
-export type Page = { name: string; end: number | undefined }
+/** What a call read of a claimed handoff: the name of its file, the last line, and how many it has, when the engine said them. */
+export type Page = { name: string; end: number | undefined; total?: number }
 /** What a look needs of the event that brings it: only a tool call has the last three. */
 export type Look = { session_id: string; tool_name?: string; tool_input?: unknown; tool_response?: unknown }
 
@@ -15,9 +15,9 @@ const isSize = (value: unknown) => typeof value === 'number' && Number.isFinite(
 
 /** What was kept, when it is a start; an empty one for anything else, as the transcript is a file that anybody can change. */
 export function startIn (value: unknown): Start {
-  const { first, added, open, read } = (value ?? {}) as Partial<Start>
-  const isStart = isSize(first) && isSize(added) && (open === undefined || isSize(open)) &&
-    typeof read === 'object' && read !== null && Object.values(read).every(isSize)
+  const { first, added, open, read, lines = {} } = (value ?? {}) as Partial<Start> // a state of 0.11.0 has no `lines`
+  const areSizes = (sizes: unknown) => typeof sizes === 'object' && sizes !== null && Object.values(sizes).every(isSize)
+  const isStart = isSize(first) && isSize(added) && (open === undefined || isSize(open)) && areSizes(read) && areSizes(lines)
   return isStart ? value as Start : NO_START
 }
 
@@ -26,9 +26,11 @@ export function pageOf ({ session_id: id, tool_name: tool, tool_input: input, to
   const path = tool === 'Read' ? String((input as { file_path?: unknown } | undefined)?.file_path) : ''
   const [, name, claimedBy] = /[\\/]claude-handoffs[\\/](?:.*[\\/])?([^\\/]+\.claimed-([^\\/]+)\.md)$/.exec(path) ?? []
   if (!name || claimedBy !== id.slice(0, 8)) return undefined
-  const { startLine, numLines } = (response as { file?: { startLine?: unknown; numLines?: unknown } } | undefined)?.file ?? {}
+  const { startLine, numLines, totalLines } =
+    (response as { file?: { startLine?: unknown; numLines?: unknown; totalLines?: unknown } } | undefined)?.file ?? {}
   const hasLines = typeof startLine === 'number' && typeof numLines === 'number'
-  return { name, end: hasLines ? (numLines > 0 ? startLine + numLines - 1 : 0) : undefined }
+  const end = hasLines ? (numLines > 0 ? startLine + numLines - 1 : 0) : undefined
+  return { name, end, ...hasLines && typeof totalLines === 'number' ? { total: totalLines } : {} }
 }
 
 /**
@@ -47,7 +49,8 @@ export function lookAt (start: Start, tokens: number, page?: Page): Start {
   // A page read again is not start: only one with lines past the furthest one, or the first without its lines.
   const furthest = page && now.read[page.name]
   if (page && (page.end === undefined ? furthest === undefined : page.end > (furthest ?? 0))) {
-    now = { ...now, open: tokens, read: { ...now.read, [page.name]: page.end ?? 0 } }
+    const lines = page.total === undefined ? {} : { lines: { ...now.lines, [page.name]: page.total } }
+    now = { ...now, open: tokens, read: { ...now.read, [page.name]: page.end ?? 0 }, ...lines }
   }
   return now
 }

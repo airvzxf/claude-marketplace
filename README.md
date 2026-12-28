@@ -73,6 +73,58 @@ CI checks it with Claude Code 2.1.353; a version that lacks the `session.state` 
 /plugin install usage-line --marketplace airvzxf/claude-marketplace
 ```
 
+## timestamp
+
+Each time Claude writes something, a dim report appears just above it: when that was, how long since the report before it, how long since the conversation began, and where that time went.
+
+```
+» 2026-12-27 17:43:12 · last output 5m 3s ago · total 20m 3s
+  API wait   6s
+  Thinking   1m 33s
+  Shell #1   3m 20s  Run the test suite
+  Shell #2   4s      Show the state of the tree · failed
+
+● The suite passes, but one file is not in the commit.
+```
+
+A report closes the stretch that ends with its text: the tools that ran since the text before it, and the thinking that led to this one. At the end of a turn there is one more after the answer, if that stretch lasted 10 seconds or more or has something that is always told (below); if not, its time goes on into the next report. The model never reads a report, and it costs no tokens.
+
+| Line | The time it tells |
+|---|---|
+| `You` | from the end of the turn until your next message |
+| `Idle` | the same, when something else woke the session: a background task that ended, another session, a plugin |
+| `API wait` | from each request to the model until its response begins, retries included |
+| `Thinking` | the model thinking, also when its thinking is hidden |
+| `Writing` | the model writing: its text, and the arguments of its calls (a long file takes a while) |
+| `Permission` | a permission prompt waiting for you, with the tool that asked. It is taken off the time of that call, unless two calls of the same tool could have asked |
+| `Shell #1` | each command, with its description or its first line |
+| `Agent #1` | each subagent, with its description |
+| `Question` | a question of Claude's, until your answer |
+| `Read ×3` | all the calls of any other tool: the time during which at least one of them ran |
+| `Background` | a command or a subagent left in the background that ended in this stretch, from its launch to its end. Its launch has its own line, marked `in the background` |
+| `Compacting` | the conversation being compacted |
+| `Other` | what none of the lines above explains, `Background` apart: hooks, and Claude Code itself |
+
+- `Shell`, `Agent`, `Question`, `Permission` and `Background` always have their line; the others, from one second up. With more than 12 commands in one report, the 11 slowest stay and `+ 9 more shells` sums up the rest.
+- A call that ended in an error says `failed`, and one that was refused, by you or by a rule, `denied`. A call that is still running when a report is written has its line there too, with its time so far and `still running`, and the report after it ends tells it whole. `Shell #1`, `#2`... count from 1 in each report, those still running included.
+- Lines can overlap, as when a command runs while the model still writes, or tell of a time before the stretch, so they may add up to more than it. Durations are rounded down.
+- The total counts from your first message, not from when you opened the terminal. It starts again after `/clear`, and after `--resume` or a fork it goes on from the last saved report.
+
+The reports are saved with the conversation and show again when you resume it. With the `detail` option (`/plugin`, or `pluginConfigs["timestamp@airvzxf"].options.detail` in `settings.json`), `full` (the default) shows them whole; `line`, only the first line of each, and back in `full` the old ones are whole again; `off` writes no new ones.
+
+Its limits:
+
+- Only the interactive terminal: `claude -p` writes no reports.
+- The tools of a subagent are not listed, only how long the subagent took.
+- The time of a call includes the hooks that run around it.
+- The requests to the model that other plugins or Claude Code make on their own are not seen: their time is in `Other`, if anything waited for them.
+- After a restart, a task that was left in the background has no line when it ends. If you compact a conversation and close it before Claude writes again, its total starts anew when you resume it.
+- As any plugin that follows every tool call, it keeps a web search or a web fetch from moving to the background.
+
+```
+/plugin install timestamp --marketplace airvzxf/claude-marketplace
+```
+
 ## sessions
 
 `/sessions` lists every Claude Code session open on this machine, the one you type in marked with `▶`: whether it waits for you, works, has only background work left (a blue `●`, listed right under the busy ones) or idles, the folder of its project and its name (then the status in words, in the dot's color), the account its conversation started on, the model and effort, the version, running shells, background tasks and agents, an open pull request and the path. Signs after the dot tell [what is pending](#what-is-pending-in-a-session). A header counts all of it and says when a newer Claude Code is released.

@@ -27,8 +27,8 @@ export type Facts = {
 export type Decision =
   | { action: 'none' }
   /**
-   * `isCheckIn`: the person is expected to look at the work, as it reached the sessions that it may do without them, whatever
-   * stopped the last one, or as its next step is the same as before.
+   * `isCheckIn`: the person is expected to look at the work, as its handoff says that they look first or it reached the sessions
+   * that it may do without them, whatever stopped the last one, or as its next step is the same as before.
    */
   | { action: 'stop'; path: string; reason: string; isCheckIn: boolean }
   | { action: 'hold'; path: string; quota: Quota }
@@ -52,6 +52,56 @@ export function offGoal (text: string): string | undefined {
   return what?.replace(/["”»]$/, '').replace(/^\((.*)\)\.?$/, '$1')
 }
 
+/**
+ * Whether a `User looks first` says that there is nothing to look at. The name of a finished work may begin with the same word
+ * ("Nothing Else Matters", "no more tears"): so in quotes the word has to be alone, and without them other words may come right after
+ * it only when it has no capital and is not a `no`.
+ */
+function isNothing (value: string): boolean {
+  const bare = value.replace(/^["“«'‘]([^"“”«»]*)["”»'’]$/, '$1').replace(/^(?:at|en|a)\s+/i, '') // the quotes may hold all of it
+  const [, quote, word = '', rest = ''] = /^(["“«'‘]?)\s*(nothing|none|nada|no)(.*)$/i.exec(bare) ?? []
+  if (!word) return false
+  if (quote) return /^\s*["”»'’]/.test(rest)
+  return /^\s*(?:$|[,;(|–—]|[.:…-](?:\s|$))/.test(rest) || (/^\s/.test(rest) && ['nothing', 'none', 'nada'].includes(word))
+}
+
+/** What the header lines `- User looks first: ...` say, whatever their bullet, marks and capitals: taken as missing, one would not stop. */
+const looksIn = (text: string) => [...(text.split('\n## ')[0] ?? '').matchAll(/^[ \t*+_`-]*user looks first[ \t*_`]*:[*_`]*(.*)$/gim)]
+  .map(([, value = '']) => value.replace(/[*`]/g, '').trim())
+
+/**
+ * What the person looks at before the next step, from the header line `- User looks first: at "<what>", <where>`: empty when the
+ * line does not say it, and undefined when it says `at nothing` or is missing. Anything else is a doubt, and the doubt stops.
+ */
+export function looksFirst (text: string): string | undefined {
+  // A model may write the line twice, or fill in both choices, `at nothing, ... | at "x", ...`: the one that asks to look counts.
+  const asked = looksIn(text).flatMap(value => isNothing(value) ? value.split(/\|\s*(?=at\s|(?:(?:en|a)\s+)?["“«])/i).slice(1) : [value])
+    .find(value => !isNothing(value))
+  return asked?.replace(/^(?:at|en|a)(?:\s+|$)/i, '').replace(/^["“«]\s*["”»][\s,]*/, '')
+}
+
+const isPlanFirst = (text: string) => looksIn(text).some(value => /\bplan first\b/i.test(value))
+
+/**
+ * Whether a handoff that may go on alone says that there is nothing to look at first. That the plan of the next part comes first is a
+ * good reason for it, unless one of the handoffs `before` it said so too: by now that plan may be written, and the line only copied.
+ */
+export function skipsLook (text: string, before: readonly string[] = []): boolean {
+  return looksIn(text).length > 0 && looksFirst(text) === undefined && continueAlone(text)?.yes === true &&
+    (!isPlanFirst(text) || before.some(isPlanFirst))
+}
+
+/** What the model is told, once, when its handoff `skipsLook`: a small one copies that line from the handoff before, or leaves it bare. */
+export const lookNote = (path: string) =>
+  `[handoff] ${path} says that the user looks first \`at nothing\`, so the next session starts without them. Decide that line again, from ` +
+  'what this session finished and what the next step starts, and not from the line of the handoff before:\n' +
+  '- It finished the first whole piece of a series that depends on the taste of the user, who has not seen it (the pieces left are not ' +
+  'a reason to go on), or the last task of a part, and the next step starts another part: the user looks first. Write ' +
+  '`at "<what was finished>", <where to see it>`, `Continue alone: no (<why>)`, and the open question of whether they accept it, as the skill says.\n' +
+  '- Tasks of the same part are left: `at nothing, <those tasks>`.\n' +
+  '- The user said to go on without them: `at nothing, «<their words>»`. That they asked for one task or piece per session does not say it.\n' +
+  'If the line already says the right one, leave it as it is.'
+
 /** A next step that opens by waiting on a question ("After Q1", "Blocked: Q1"), in the languages seen; one that only names it goes on. */
 const WAITS = /^[\W_]*(?:(?:after|once|when|wait(?:s|ing)?|tras|después de|cuando|esper(?:a|ar|ando))\s[^.:;,\n]*|(?:blocked|bloquead[oa])\b[^.;,\n]*)\bQ\d+\b/i
 
@@ -59,13 +109,16 @@ export function decide (f: Facts): Decision {
   const { handoff, turn } = f
   // A handoff older than the last prompt belongs to a turn already left behind: the person went on here.
   if (!handoff || !turn || handoff.mtimeMs < turn.startedAt || turn.reason === 'aborted') return { action: 'none' }
-  const stop = (reason: string, isCheckIn = f.rotations >= f.maxRotations): Decision => ({ action: 'stop', path: handoff.path, reason, isCheckIn })
+  const toSee = looksFirst(handoff.text)
+  const stop = (reason: string, isCheckIn = toSee !== undefined || f.rotations >= f.maxRotations): Decision =>
+    ({ action: 'stop', path: handoff.path, reason, isCheckIn })
   if (turn.reason !== 'answer') return stop(`the turn ended with: ${turn.reason ?? 'no answer'}`)
   const alone = continueAlone(handoff.text)
   if (!alone) return stop('the handoff does not say whether the work can continue alone')
   if (!alone.yes) return stop(alone.why || 'the handoff needs you')
   const aside = offGoal(handoff.text)
   if (aside !== undefined) return stop(`the next step is not part of what you asked for${aside ? `: ${aside}` : ''}`)
+  if (toSee !== undefined) return stop(`you look first at what was finished${toSee ? `: ${toSee}` : ''}`)
   const step = section(handoff.text, 'Next step')
   if (!step) return stop('the handoff has no next step')
   if (WAITS.test(step)) return stop('the next step depends on an open question')

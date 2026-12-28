@@ -18,7 +18,7 @@ import {
   closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
   statsOf, stepAt, stepName, type Steps
 } from './report'
-import { type Decision, decide, isPerson } from './rotate'
+import { type Decision, decide, isPerson, lookNote, skipsLook } from './rotate'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
 import type { Report, Start } from '../types'
 
@@ -36,7 +36,8 @@ import type { Report, Start } from '../types'
 // first action that touches their topic, and `gate.ts` holds the rules of that. With `autoContinue`
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
 // the session and resumes the handoff in the new one; `rotate.ts` holds the rules. Resumed by hand, such a handoff does not
-// start with its open questions, unless it stopped for the person to check in. With `useAgentBox` on, the skill's
+// start with its open questions, unless it stopped for the person to check in. One that would go on with nothing for the person
+// to look at first has the model decide that again, once, as soon as it is written. With `useAgentBox` on, the skill's
 // text also says when the resumed step goes to a box of the `agent-box` plugin.
 //
 // The usage guard, at the same moments: it reads what is used of the account's 5-hour and weekly limits, tells the model and
@@ -67,6 +68,8 @@ type Guard = {
   told: Map<string, Levels>
   /** The dropped questions already told, each with its handoff. */
   dropped: Set<string>
+  /** The handoffs whose `User looks first` the model was already told to decide again. */
+  looked: Set<string>
   /** The claimed handoffs already looked at, to put back the facts that are only in a book. */
   filled: Set<string>
   /** The end of the last work on the handoffs: see `inTurn`. */
@@ -74,6 +77,8 @@ type Guard = {
   /** Undefined with the session reports off. */
   reports?: Reports
 }
+/** The handoff of a session as a tool call left it, before the plugin completes it, and the text of those it goes on from, once read. */
+type Written = { path: string; version: string; text: string; before: string[] }
 /** What the module keeps of a session for its reports; the rest is in `$.state`. */
 type Reports = {
   session?: string
@@ -181,6 +186,7 @@ export const register: Register = (on, options) => {
     largest: Math.max(0, limit(options?.maxStartTokens, 0)),
     told: new Map(),
     dropped: new Set(),
+    looked: new Set(),
     filled: new Set(),
     last: Promise.resolve(),
     ...options?.showReport === false ? {} : { reports: { isNew: false, steps: NO_STEPS, breakdowns: 0, last: Promise.resolve() } }
@@ -213,13 +219,14 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // A subagent's edit too: it leaves a handoff already written just as stale.
     if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
-    let written: string | undefined
+    let written: Written | undefined
     const carried = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
-      ? await inTurn(guard, () => carryOver($, guard, e.session_id, useBook, version => { written = version })).catch(err => [
+      ? await inTurn(guard, () => carryOver($, guard, e.session_id, useBook, handoff => { written = handoff })).catch(err => [
         `[handoff] The plugin could not complete "Lasting facts": ${String(err)}. Copy them from the handoff you resumed` +
         `${useBook ? ', and from its book, in the folder `facts` beside `archive`' : ''}.`])
       : []
-    const notes = [...carried, ...await notesForModel($, guard, quota, alone, e, true, written)]
+    const looks = alone.enabled ? lookAgain(guard, written) : []
+    const notes = [...carried, ...looks, ...await notesForModel($, guard, quota, alone, e, true, written?.version)]
     return notes.length ? { ...result, additionalContext: [...(result.additionalContext ?? []), ...notes] } : result
   })
 
@@ -795,11 +802,11 @@ const filesEnding = async ($: EngineInterface, folder: string, end: string) => (
 const versionOf = (path: string, { mtimeMs }: { mtimeMs: number }) => `${path} ${mtimeMs}`
 
 /**
- * Completes the "Lasting facts" of this session's handoff, when it has one, and says its version, the one from before that. The
- * notes for the model: what that changed, and, once each, the questions open in the handoff before it that it no longer asks.
+ * Completes the "Lasting facts" of this session's handoff, when it has one, and says how it was before that. The notes for the
+ * model: what that changed, and, once each, the questions open in the handoff before it that it no longer asks.
  */
 async function carryOver (
-  $: EngineInterface, guard: Guard, sessionId: string | undefined, useBook: boolean, say: (version: string) => void
+  $: EngineInterface, guard: Guard, sessionId: string | undefined, useBook: boolean, say: (handoff: Written) => void
 ): Promise<string[]> {
   const id = sessionId?.slice(0, 8)
   const folder = id ? await sessionFolder($) : undefined
@@ -808,15 +815,17 @@ async function carryOver (
   const own = (await filesEnding($, folder, `-${id}.md`)).at(-1)
   if (!own) return []
   const mine = own.name
-  say(versionOf(`${folder}/${mine}`, own))
+  const path = `${folder}/${mine}`
+  const text = await $.fs.read(path)
+  const left: Written = { path, version: versionOf(path, own), text, before: [] }
+  say(left)
   // It goes on from this session's earlier handoff, which already has the others, or from those it claimed.
   const archive = `${folder}/archive`
   const earlier = (await ending(archive, `-${id}.md`)).filter(name => !name.includes('.claimed-')).at(-1)
   const sources = earlier ? [earlier] : await ending(archive, `.claimed-${id}.md`)
-  const path = `${folder}/${mine}`
-  const text = await $.fs.read(path)
   const day = /^(\d{4})(\d\d)(\d\d)-/.exec(mine)
   const before = await Promise.all(sources.map(name => $.fs.read(`${archive}/${name}`)))
+  left.before = before
   const key = (question: { text: string }) => `${path}\n${question.text}`
   const dropped = droppedQuestions(text, before).filter(question => !guard.dropped.has(key(question)))
   for (const question of dropped) guard.dropped.add(key(question))
@@ -841,6 +850,13 @@ async function carryOver (
   const { isNew, ...bound } = await bindAndKeep($, binding, written)
   if (bound.text !== text) await $.fs.write(path, bound.text)
   return isNew || bound.text !== text ? [boundNote(path, folder, bound), ...notes] : notes
+}
+
+/** The note about a handoff that goes on alone with nothing to look at: once for each file, as the model may leave that line as it is. */
+function lookAgain (guard: Guard, handoff: Written | undefined): string[] {
+  if (!handoff || guard.looked.has(handoff.path) || !skipsLook(handoff.text, handoff.before)) return []
+  guard.looked.add(handoff.path)
+  return [lookNote(handoff.path)]
 }
 
 /** The short handoff, once its book is on disk with every fact; the whole list, and why, when anything of that fails. */

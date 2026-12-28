@@ -1,7 +1,9 @@
 import type { SessionContextBreakdown } from 'claude-code'
 import { FACTS } from './facts'
 import { type Limits, limitsFrom, section } from './guard'
+import { type Question, questionsOf } from './questions'
 import { sharesResets, type Window } from './quota'
+import { continueAlone } from './rotate'
 import type { Look } from './start'
 import type { Loaded, Report, Start } from '../types'
 
@@ -235,6 +237,20 @@ function loadedRows ({ total, parts, plugins, skills, tools }: Loaded): string[]
   ]
 }
 
+/** The open questions of the handoffs that could go on alone, when a session that resumes one does not ask them first. */
+export const questionsForLater = (handoffs: readonly string[]): Question[] =>
+  handoffs.filter(text => continueAlone(text)?.yes).flatMap(questionsOf).filter(({ isAnswered }) => !isAnswered)
+
+const MAX_QUESTIONS = 6
+const QUESTION_LENGTH = 60
+function questionsRow (questions: readonly Question[]): string[] {
+  if (!questions.length) return []
+  const shown = questions.slice(0, MAX_QUESTIONS).map(({ id, text }) => `${id} ${cut(plain(text), QUESTION_LENGTH)}`)
+  const more = questions.length - shown.length
+  const list = [...shown, ...more ? [`and ${more} more`] : []].join(' · ')
+  return [`Open questions: ${questions.length}, left for later unless the next step waits on one; say so to have them now: ${list}`]
+}
+
 /** An end report that was shown, for the start report of the session that comes after it. */
 export type Shown = { session: string; start?: number; tokens: number; ms: number }
 
@@ -249,6 +265,8 @@ export function startRows (view: {
   /** The calls of the same responses that read something else. */
   others: number
   isWhole: boolean; ms: number; at: number; windows: readonly Window[]; before?: Shown
+  /** The open questions left for later; none when the session asks them all. */
+  questions: readonly Question[]
 }): string[] {
   const { tokens, report: { loaded, skillTokens = 0 }, claimed, read, before } = view
   const total = (key: 'bytes' | 'lines' | 'facts' | 'factBytes') => claimed.reduce((sum, one) => sum + one[key], 0)
@@ -269,6 +287,7 @@ export function startRows (view: {
     `Reading the handoff: ${reading}${files}`,
     ...others >= 100 ? [`${loaded ? 'Other' : 'What was loaded, and other'} steps until here: ${kilo(others)}`] : [],
     `In ${timeText(view.ms)}${usage && `; ${usage}`}`,
+    ...questionsRow(view.questions),
     ...before ? [`The session before it: ${before.start === undefined ? '' : `${kilo(before.start)} to `}${kilo(before.tokens)} tokens in ${timeText(before.ms)}`] : []
   ])
 }

@@ -915,6 +915,59 @@ test('off by default: a handoff changes nothing, and the rule says to run /clear
   expect(text).toContain('Then tell the user to run /clear')
 })
 
+/**
+ * The person comes back after a /clear, or a restart, and types "continue" in the session `id`: whether the notice and the text of the
+ * skill, which say the same, put the open questions of the handoff first or leave them for later. The plugin still goes on alone or not.
+ */
+async function comesBack ($: any, id: string, { source = 'clear', mode = 'on' } = {}): Promise<'first' | 'later'> {
+  const [notice] = (await $.classic.SessionStart({ source, session_id: id, cwd: '/work/app' })).additionalContext
+  await $.prompt.submit({ text: 'continue', wait: false, origin: { kind: 'composer' } })
+  const text = "d='@HANDOFF_FOLDER@'\nArguments: `resume`\n   @HANDOFF_QUESTIONS@ open questions come before any work. Alone: @HANDOFF_ALONE@."
+  const skill = (await $.skill.prompt({ skill: 'handoff', text, pluginName: 'handoff' })).text
+  expect(skill).toContain(`open questions come before any work. Alone: ${mode}.`)
+  const areFirst = [notice.includes('ask its open questions before doing any work, and talk to the user in'), skill.includes('\n   Without it, open questions come')]
+  const areLater = [
+    notice.includes('ask its open questions before doing any work, unless its header says `Continue alone: yes`: then, only those that'),
+    skill.includes('\n   Without it, look at `Continue alone` in the header of the handoff. A `yes`\n')
+  ]
+  expect([areFirst, areLater]).toContainEqual([true, true])
+  expect([areFirst, areLater]).toContainEqual([false, false])
+  return areLater[0] ? 'later' : 'first'
+}
+
+test('alone: a person who comes back to a handoff after a restart does not get its questions first', alone, async ($, on) => {
+  idleWorld(on)
+  expect(await comesBack($, 'cccccccc-0000', { source: 'startup' })).toBe('later')
+})
+
+test('off by default: a resumed handoff starts with its questions', async ($, on) => {
+  idleWorld(on)
+  expect(await comesBack($, 'cccccccc-0000', { source: 'startup', mode: 'off' })).toBe('first')
+})
+
+test('alone: after a stop for too many sessions, a /clear and a typed "continue", the questions come first', { options: { ...alone.options, maxAutoSessions: 0 } }, async ($, on) => {
+  const w = idleWorld(on)
+  await turn($)
+  expect(w.logs[0]).toContain('0 session(s) in a row without you')
+  expect(await comesBack($, 'bbbbbbbb-0000')).toBe('first')
+  await turn($, 'aborted') // nothing is decided
+  expect(await comesBack($, 'cccccccc-0000')).toBe('first')
+})
+
+test('alone: at the limit of sessions the questions come first also when the last one ended with an error', { options: { ...alone.options, maxAutoSessions: 0 } }, async ($, on) => {
+  const w = idleWorld(on)
+  await turn($, 'error')
+  expect(w.logs[0]).toContain('waiting for you: the turn ended with: error.')
+  expect(await comesBack($, 'bbbbbbbb-0000')).toBe('first')
+})
+
+test('alone: after a wait for the usage the questions are left for later', alone, async ($, on) => {
+  const w = idleWorld(on, { files: { [LOGIN]: login('a-1'), '/proc/self': '' }, rateLimits: used(96) })
+  await turn($)
+  expect(w.logs[0]).toContain('Handoff ready. The 5-hour limit is 96% used')
+  expect(await comesBack($, 'bbbbbbbb-0000')).toBe('later')
+})
+
 const MIN = 60_000
 const LOGIN = '/home/me/.claude.json'
 const login = (id: string) => JSON.stringify({ oauthAccount: { accountUuid: id, emailAddress: 'ana@example.com' } })
@@ -1231,7 +1284,7 @@ function byHand (options: Record<string, unknown>) {
   let answer = (_: string) => {}
   const opened = new Promise<string>(resolve => { answer = resolve })
   const $ = {
-    clock: { now: async () => NOW, after: (_: number, run: () => void) => { world.pause = run } },
+    clock: { now: async () => NOW, after: (_: number, run: () => void) => { world.pause = run }, every: () => ({ cancel: () => {} }) },
     command: { run: async ({ args }: { args: string }) => answer(args) },
     env: { get: async (name: string) => env[name] },
     fs: {
@@ -1250,13 +1303,13 @@ function byHand (options: Record<string, unknown>) {
     },
     ui: { log: async (text: string) => answer(text), notify: async () => {}, toast: () => {} }
   }
-  const fire = (event: string, e: object = {}) => hooks[event]!($, e, async () => ({}))
+  const fire = (event: string, e: object = {}, below: object = {}) => hooks[event]!($, e, async () => below)
   /** The notes at a prompt that enters the session, written by the person or by the plugin. */
   const enter = async (kind: string): Promise<string[]> => {
     await fire('prompt.submit', { origin: { kind } })
     return (await fire('classic.UserPromptSubmit', { prompt: 'go', session_id: world.id })).additionalContext ?? []
   }
-  return { world, opened, fire, enter }
+  return { world, files, opened, fire, enter }
 }
 
 test('usage: a session that the plugin started by itself is not told to leave its handoff, until the person writes there', async () => {
@@ -1451,6 +1504,53 @@ test('usage: nor is it when the account gets its name while a slower look is on 
   release()
   expect((await slow)[0]).toContain('96% used')
   expect(await ask($)).toEqual([])
+})
+
+test('alone: a rotation, a wait for the usage, or a stop below the limit of sessions takes back that the last stop was for the person to check in', async () => {
+  const { world, files, fire } = byHand({ ...alone.options, maxAutoSessions: 2, showReport: false })
+  const $ = {
+    classic: { SessionStart: (e: object) => fire('classic.SessionStart', e) },
+    prompt: { submit: (e: object) => fire('prompt.submit', e) },
+    skill: { prompt: (e: { text: string }) => fire('skill.prompt', e, { text: e.text }) }
+  }
+  /** The session `id` ends a turn that wrote its handoff, and the pause passes: whether another session was opened. */
+  const ends = async (id: string, step: string, reason = 'answer') => {
+    world.id = id
+    files[`${FOLDER}/20261205-120000-${id.slice(0, 8)}.md`] = HANDOFF.replace('Task 2.', step)
+    await fire('turn.start')
+    await fire('session.measure', { changed: ['rateLimits'] })
+    await fire('turn.complete', { reason })
+    world.pause = () => {}
+    await fire('session.state', { status: 'idle' })
+    world.pause()
+    for (let i = 0; i < 100 && world.id === id; i++) await Promise.resolve()
+    return world.id !== id
+  }
+  expect(await ends('aaaaaaaa-0000', 'Task 2.')).toBe(true)
+  expect(await comesBack($, 'bbbbbbbb-0000')).toBe('later')
+
+  // The same step again.
+  expect(await ends('bbbbbbb1-0000', 'Task 3.')).toBe(true)
+  expect(await ends('bbbbbbb2-0000', 'Task 3.')).toBe(false)
+  expect(await comesBack($, 'cccccccc-0000')).toBe('first')
+  expect(await ends('cccccccc-0000', 'Task 4.')).toBe(true)
+  expect(await comesBack($, 'dddddddd-0000')).toBe('later')
+
+  // The same step again, and then an error.
+  expect([await ends('ddddddda-0000', 'Task 4.'), await ends('dddddddb-0000', 'Task 4.')]).toEqual([true, false])
+  expect(await comesBack($, 'dddddddc-0000')).toBe('first')
+  expect(await ends('dddddddc-0000', 'Task 4.', 'error')).toBe(false)
+  expect(await comesBack($, 'dddddddd-0000')).toBe('later')
+
+  // Too many sessions, and then no usage left.
+  expect([await ends('ddddddd1-0000', 'Task 5.'), await ends('ddddddd2-0000', 'Task 6.'), await ends('ddddddd3-0000', 'Task 7.')]).toEqual([true, true, false])
+  // What the person types counts the sessions anew, and could go on now, but that handoff was already told.
+  await $.prompt.submit({ origin: { kind: 'composer' } })
+  await fire('session.state', { status: 'idle' })
+  expect(await comesBack($, 'eeeeeeee-0000')).toBe('first')
+  world.rateLimits = used(96)
+  expect(await ends('eeeeeeee-0000', 'Task 8.')).toBe(false)
+  expect(await comesBack($, 'ffffffff-0000')).toBe('later')
 })
 
 const HELD = `Handoff ready. The 5-hour limit is 96% used: the next session starts by itself when it resets, in 2 h 6 min (${inMinutes(125)}), ` +
@@ -2297,6 +2397,70 @@ test('report: the session before is told when it showed its end report in this t
   await w.respond(34_000, part(1, 11, last))
   expect(await w.respond(136_200)).toEqual(STARTED)
 })
+
+const AND_ALONE = { ...REPORTS.options, ...alone.options }
+/** A claimed handoff with two open questions, and one with an answer. */
+const withQuestions = (mode: string) => written(8).replace('\n\n', `\n\n- Continue alone: ${mode}\n\n## Open questions\n` +
+  '- **Q1** (blocks: nothing): ¿Cómo se cobra el envío?\n- **Q2** (blocks: nothing): ¿Va\u001b[31m en rojo?\n- **Q3** (discussion): El logo.\n  → Answer: azul\n\n')
+/** What the person sees, from the time on, of a session that resumes that handoff, and what the model is told. */
+async function resumed (w: ReturnType<typeof reportWorld>, mode = 'yes') {
+  w.files[CLAIMED] = withQuestions(mode)
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  const lines = await w.respond(136_200)
+  expect(w.told).toEqual([])
+  return lines.slice(lines.findIndex(line => line.startsWith('  In ')) + 1)
+}
+const LEFT = '  Open questions: 2, left for later unless the next step waits on one; say so to have them now: Q1 ¿Cómo se cobra el envío? · Q2 ¿Va [31m en rojo?'
+
+test('report: a session that resumes a handoff with a `yes` shows in the transcript the questions left for later', { options: AND_ALONE }, async ($, on) => {
+  expect(await resumed(reportWorld(on, $))).toEqual([LEFT])
+})
+
+test('report: with a `no` no question is left for later', { options: AND_ALONE }, async ($, on) => {
+  expect(await resumed(reportWorld(on, $), 'no (Q1)')).toEqual([])
+})
+
+test('report: without going on alone no question is left for later', REPORTS, async ($, on) => {
+  expect(await resumed(reportWorld(on, $))).toEqual([])
+})
+
+test('report: with `showReport` off, nor are the questions left for later shown', { options: { ...AND_ALONE, showReport: false } }, async ($, on) => {
+  const w = reportWorld(on, $)
+  w.files[CLAIMED] = withQuestions('yes')
+  await w.open()
+  await w.respond(34_000, part(1, 11))
+  expect([await w.respond(136_200), await w.end(137_000), w.told].flat()).toEqual([])
+})
+
+test('report: with two handoffs, the questions left for later are of those with a `yes`', { options: AND_ALONE }, async ($, on) => {
+  const [second, third] = ['cccccccc', 'dddddddd'].map(id => CLAIMED.replace('aaaaaaaa', id))
+  const files = { [second!]: withQuestions('no'), [third!]: withQuestions('yes').replace('¿Cómo se cobra', '¿Quién paga') }
+  const w = reportWorld(on, $, { files })
+  w.files[CLAIMED] = withQuestions('yes')
+  await w.open()
+  await w.respond(34_000, part(1, 11), part(1, 11, second), part(1, 11, third))
+  expect(row(await w.respond(136_200), 'Open')).toBe(LEFT.trim().replace('2,', '4,') + ' · Q1 ¿Quién paga el envío? · Q2 ¿Va [31m en rojo?')
+})
+
+for (const [what, maxAutoSessions, mode, reason, left] of [
+  ['a stop for the person to check in, no question is', 0, 'yes', '0 session(s) in a row without you', []],
+  ['any other stop, the questions are', 10, 'no (Q1)', 'waiting for you: Q1.', [LEFT]]
+] as const) {
+  test(`report: after ${what} left for later`, { options: { ...AND_ALONE, maxAutoSessions } }, async ($, on) => {
+    const w = reportWorld(on, $)
+    on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
+    on('session.state', (_, e) => ({ status: e.status }))
+    on('turn.start', (_, e) => ({ turnId: e.turnId }))
+    on('turn.complete', (_, e) => ({ text: e.answer }))
+    await w.begin('startup', 'eeeeeeee-0000')
+    w.write(HANDOFF.replace('yes', mode))
+    await turn($)
+    expect((await w.end(30_000)).some(line => line.includes(reason))).toBe(true)
+    await w.begin('clear', 'bbbbbbbb-0000')
+    expect(await resumed(w)).toEqual([...left, '  The session before it: 30.0k to 30.0k tokens in 0s'])
+  })
+}
 
 test('report: a fork goes on with the start and the steps of its conversation', REPORTS, async ($, on) => {
   const w = reportWorld(on, $)

@@ -15,17 +15,26 @@
 #
 # Open Claude Code sessions re-read the login from disk, so a switch moves
 # every open session to the new account (each loses its prompt cache).
+#
+# Renewing a login spends its old copy, so only the newest one is good. 'save'
+# and 'use' store a login only in the folder of the account that it is of (the
+# server says it or, when it cannot, the files prove it), and replace none
+# before its newest copy is stored. If they cannot tell, they change nothing
+# and say what to do. After a switch that was cut, the next one repairs the
+# files. They run one at a time, and wait for claude-usage to renew a login.
+#
 # jq programs are single-quoted on purpose: their $names are jq variables.
 # shellcheck disable=SC2016
 set -euo pipefail
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 CREDS="$CLAUDE_DIR/.credentials.json"
 STATE="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}"
 STATE="${STATE:-$HOME/.claude.json}"
 STORE="${CLAUDE_ACCOUNTS_DIR:-$HOME/.local/share/claude-accounts}"
+USAGE_DIR="${CLAUDE_USAGE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-usage}"
 API="https://api.anthropic.com/api/oauth"
 
 # Keys of ~/.claude.json that belong to the account (identity + caches).
@@ -50,7 +59,7 @@ set -- "${ARGS[@]+"${ARGS[@]}"}"
 open_sessions() {
   local n=""
   command -v claude-sessions >/dev/null \
-    && n=$(claude-sessions --json --offline 2>/dev/null | jq '.sessions | length' 2>/dev/null)
+    && n=$(unlocked claude-sessions --json --offline 2>/dev/null | jq '.sessions | length' 2>/dev/null)
   [[ $n =~ ^[0-9]+$ ]] || n=$(pgrep -u "$(id -u)" -x claude | wc -l)
   echo "$n"
 }
@@ -62,32 +71,204 @@ valid_name() {
 
 current_email() { jq -r '.oauthAccount.emailAddress // empty' "$STATE"; }
 
-# Atomic rewrite of $1 with jq filter $2 (+ extra jq args), mode 600.
-jq_rewrite() {
-  local file=$1 filter=$2; shift 2
-  local tmp; tmp=$(mktemp "$file.XXXXXX")
-  jq "$@" "$filter" "$file" >"$tmp" && chmod 600 "$tmp" && mv "$tmp" "$file"
+# --- Locks (fd 7 is that of this tool, 8 and 9 those of claude-usage) and files ---
+
+# Run a command that may take long without the locks, which end with this script.
+unlocked() { "$@" 7>&- 8>&- 9>&-; }
+
+lock() { # lock <fd> <seconds> <who has it>
+  flock -n "$1" && return 0
+  echo "claude-account: $3; waiting" >&2
+  flock -w "$2" "$1" || die "$3, and did not finish in $2 s; nothing changed, try again later"
+}
+
+# Start of an order that writes.
+begin() {
+  need flock
+  umask 077
+  mkdir -p "$STORE"; chmod 700 "$STORE"
+  exec 7>"$STORE/.lock"
+  lock 7 60 "another claude-account is running"
+  DRAFTS=()
+  trap 'rm -f -- "${DRAFTS[@]}"' EXIT
+  rm -f -- "$CREDS".ca-?????? "$STATE".ca-?????? "$STORE"/*/*.ca-??????   # of an order that was killed
+  SYNC=:; sync "$STORE/.lock" 2>/dev/null && SYNC=sync   # an old 'sync' takes no file
+  return 0
+}
+
+# claude-usage renews a saved login in a container and then writes it in its
+# folder. Hold its lock for the accounts $1 and $2, which may be empty. Fails if
+# it was not held yet, because what was read before may be old.
+HELD="|"
+lock_logins() {
+  local a=$1 b=$2
+  [[ -d $USAGE_DIR/$a ]] || a=""
+  [[ -d $USAGE_DIR/$b && $b != "$a" ]] || b=""
+  [[ $a > $b ]] && { a=$b; b=$1; }
+  [[ $HELD == "$a|$b" ]] && return 0
+  exec 8>&- 9>&-
+  HELD="$a|$b"
+  [[ -z $a ]] || { exec 8>"$USAGE_DIR/$a/sandbox.lock"; lock 8 240 "claude-usage is renewing the login of '$a'" 7>&-; }
+  [[ -z $b ]] || { exec 9>"$USAGE_DIR/$b/sandbox.lock"; lock 9 240 "claude-usage is renewing the login of '$b'" 7>&- 8>&-; }
+  return 1
+}
+
+# DRAFT is a new file beside $1, on the disk and of mode 600, with what jq
+# makes of the standard input. The exit removes it if it is not used.
+draft() { # draft <file> <jq arguments>
+  local file=$1; shift
+  DRAFT=$(mktemp "$file.ca-XXXXXX") || return 1
+  DRAFTS+=("$DRAFT")
+  jq "$@" >"$DRAFT" && [[ -s $DRAFT ]] && "$SYNC" "$DRAFT"
+}
+
+# Replace $1 with a draft, whole or not at all.
+put() { draft "$@" && mv -f "$DRAFT" "$1"; }
+
+# --- The login in use, and whose it is ---
+
+# Status in API_CODE (000 = no answer) and text in API_BODY.
+api() { # api <token> <endpoint>
+  local out
+  out=$(unlocked curl -s -m 10 -w '\n%{http_code}' "$API/$2" \
+    -H "Authorization: Bearer $1" -H "anthropic-beta: oauth-2025-04-20") || out=$'\n000'
+  API_CODE=${out##*$'\n'} API_BODY=${out%$'\n'*}
+}
+
+# SAYS is the e-mail that the server gives for an access token. When it gives
+# none, WHY says the reason and THEN what to do. It is asked once for each token.
+ASKED="" SAYS="" WHY="" THEN=""
+ask_server() {
+  [[ $1 == "$ASKED" ]] && return 0
+  api "$1" profile
+  ASKED=$1 SAYS="" WHY="it answered HTTP $API_CODE" THEN="repeat this in a while"
+  case $API_CODE in
+    200) SAYS=$(jq -r '.account.email // empty' <<<"$API_BODY" 2>/dev/null) || SAYS="" ;;
+    401) WHY="its access token expired or was rejected"
+         THEN="send any prompt in Claude Code, so that it renews it, and repeat this" ;;
+    000) WHY="no answer" THEN="repeat this with network" ;;
+  esac
+}
+
+# A line of JSON for each saved login. One with a damaged oauth.json has no refresh token.
+saved_logins() {
+  local d line id='{name: $n, email: .[0].oauthAccount.emailAddress,
+    uuid: .[0].oauthAccount.accountUuid, refresh: .[1].refreshToken}'
+  for d in "$STORE"/*/; do
+    d=${d%/}
+    [[ -f $d/account.json ]] || continue
+    line=$(jq -cs --arg n "${d##*/}" "$id" "$d/account.json" "$d/oauth.json" 2>/dev/null) \
+      || line=$(jq -cs --arg n "${d##*/}" "$id" "$d/account.json" 2>/dev/null) || continue
+    echo "$line"
+  done
+}
+
+# Input: the login in use, the account of ~/.claude.json, the saved logins.
+# Output: "<e-mail of its owner>|<name it is saved as>|<e-mail of ~/.claude.json>".
+# The server decides; when it cannot, the files do, if all that they prove is the
+# same account: only one has that refresh token, or the login says its account.
+OWNER_OF='
+  def only: unique | if length == 1 then . else [] end;
+  .[0] as $me | .[1] as $state | .[2:] as $saved
+  | (if $says != "" then $says else
+      ([$saved[] | select(.refresh != null and .refresh == $me.refreshToken).email] | only)
+      + [$state, $saved[] | select(.uuid != null and .uuid == $me.accountUuid).email]
+      | only[0] // "" end) as $owner
+  | "\($owner)|\([$saved[] | select(.email == $owner).name] | sort_by(. != $want)[0] // "")|\($state.email // "")"'
+
+# Read the files and find out: RAW, .credentials.json as it is now; LIVE, its
+# login, empty when logged out, and REFRESH, its refresh token; OWNER, the e-mail
+# it is of, empty when nothing proves it; DOUBT, why the server did not confirm
+# it, if so; CUR, the name that account is saved as ($1 if there are two); NAMED,
+# the e-mail in ~/.claude.json. Fails if a file is not valid (BAD).
+look() {
+  local state out token says=""
+  RAW="" OWNER="" DOUBT="" CUR="" NAMED="" BAD=""
+  [[ -f $CREDS ]] && RAW=$(<"$CREDS")
+  out=$(jq -cerS '.claudeAiOauth // {} | if (.refreshToken // .accessToken // "") == "" then "" else . end
+      | ., (.accessToken? // ""), (.refreshToken? // "")' <<<"$RAW" 2>/dev/null) || { BAD=$CREDS; return 1; }
+  { read -r LIVE; read -r token; read -r REFRESH; } <<<"$out" || true
+  state=$(jq -ce '{email: .oauthAccount.emailAddress, uuid: .oauthAccount.accountUuid}' "$STATE" 2>/dev/null) \
+    || { BAD=$STATE; state='{}'; }
+  SAVED=$(saved_logins)
+  if [[ -n $LIVE ]]; then
+    ask_server "$token"
+    says=$SAYS; [[ -n $says ]] || DOUBT=$WHY
+  fi
+  out=$(jq -rs --arg says "$says" --arg want "$1" "$OWNER_OF" <<<"${LIVE:-null}$state$SAVED") || return 1
+  IFS='|' read -r OWNER CUR NAMED <<<"$out"
+  [[ -z $BAD ]]
+}
+
+# With the locks held, make the two files agree about whose the login is.
+# $1: the saved login that the order is about, if any. A session or a cut switch
+# can leave the tokens of one account with the name of another; then the tokens
+# are right, and only the name is written.
+settle() {
+  local was
+  [[ -f $CREDS && -f $STATE ]] || die "no Claude Code login found"
+  look "$1" || die "$BAD is not valid JSON; it was left as it is"
+  until lock_logins "$CUR" "$1"; do
+    look "$1" || die "$BAD is not valid JSON; it was left as it is"
+  done
+  [[ -n $LIVE ]] || return 0
+  [[ -n $REFRESH ]] || die "not logged in"
+  [[ -n $OWNER ]] || die "cannot tell whose the login in use is: ~/.claude.json says ${NAMED:-nothing}, but the server did not confirm it ($DOUBT) and the saved logins do not prove it. The files were left as they are; to go on, $THEN"
+  [[ $OWNER != "$NAMED" ]] || return 0
+  [[ -n $CUR ]] || die "the login in use is of $OWNER, which is not saved, but ~/.claude.json says ${NAMED:-nothing}. The files were left as they are; log in as $OWNER with /login and run 'claude-account save <name>'"
+  was=$NAMED
+  trap '' INT TERM HUP
+  write_name "$CUR" || die "cannot write $STATE; it was left as it is"
+  trap - INT TERM HUP
+  NAMED=$OWNER
+  echo "repaired: the login in use is '$CUR' ($OWNER), but ~/.claude.json said ${was:-nothing}"
+}
+
+# The copy saved as $1, against the login in use: 'same', 'other' or 'newer'.
+# Newer is one that claude-usage renewed while the files did not agree about
+# which was active: the one in use is spent.
+saved_copy() {
+  jq -rs '.[0] as $live | .[1] | if .refreshToken == $live.refreshToken then "same"
+      elif .accountUuid != null and .accountUuid == $live.accountUuid
+        and (.expiresAt // 0) > ($live.expiresAt // 0) then "newer" else "other" end' \
+    <(printf '%s' "$LIVE") "$STORE/$1/oauth.json" 2>/dev/null
+}
+
+# Store the login in use, which is of OWNER, as $1. The one that was there
+# stays a generation, as oauth.previous.json.
+store_login() {
+  local dir="$STORE/$1"
+  mkdir -p "$dir" || return 1
+  # The account goes first: a folder never has tokens without saying whose.
+  put "$dir/account.json" --arg e "$OWNER" --argjson k "$ACCOUNT_KEYS" \
+    'select(.oauthAccount.emailAddress == $e) | with_entries(select(.key as $x | $k | index($x)))' <"$STATE" \
+    || [[ -f $dir/account.json ]] || return 1
+  case $(saved_copy "$1") in
+    same) ;;
+    newer)
+      put "$dir/oauth.previous.json" . <<<"$LIVE" || return 1
+      echo "note: the login saved as '$1' was renewed after the one in use; kept, and the other is its oauth.previous.json"
+      return 0 ;;
+    *) [[ ! -f $dir/oauth.json ]] || install -m 600 "$dir/oauth.json" "$dir/oauth.previous.json" || return 1 ;;
+  esac
+  put "$dir/oauth.json" . <<<"$LIVE" && "$SYNC" "$dir" || return 1
+  date -Is >"$dir/saved-at" || return 1
+  echo "saved '$1' ($OWNER)"
+  [[ -z $DOUBT ]] || echo "note: the server could not confirm that it is of $OWNER ($DOUBT); the files on this machine say so"
 }
 
 do_save() {
-  local name=$1; valid_name "$name"
-  [[ -f $CREDS && -f $STATE ]] || die "no Claude Code login found"
-  jq -e '.claudeAiOauth.refreshToken' "$CREDS" >/dev/null || die "not logged in"
-  local dir="$STORE/$name"
-  mkdir -p "$dir"; chmod 700 "$STORE" "$dir"
-  local email old
-  email=$(current_email)
-  if [[ -f $dir/account.json ]]; then
-    old=$(jq -r '.oauthAccount.emailAddress // empty' "$dir/account.json")
-    [[ -n $old && $old != "$email" ]] && die "'$name' holds $old, but the active login is $email"
-  fi
-  umask 077
-  jq '.claudeAiOauth' "$CREDS" >"$dir/oauth.json.tmp" && mv "$dir/oauth.json.tmp" "$dir/oauth.json"
-  jq --argjson k "$ACCOUNT_KEYS" 'with_entries(select(.key as $x | $k | index($x)))' \
-    "$STATE" >"$dir/account.json.tmp" && mv "$dir/account.json.tmp" "$dir/account.json"
-  date -Is >"$dir/saved-at"
-  echo "saved '$name' ($email)"
+  local name=$1 holds=""; valid_name "$name"
+  begin
+  settle "$name"
+  [[ -n $LIVE ]] || die "not logged in"
+  [[ ! -f $STORE/$name/account.json ]] || holds=$(saved_email "$name") || die "$STORE/$name/account.json is not valid JSON"
+  [[ -z $holds || $holds == "$OWNER" ]] || die "'$name' holds $holds, but the active login is $OWNER"
+  trap '' INT TERM HUP
+  store_login "$name" || die "could not write in $STORE/$name"
 }
+
+saved_email() { jq -r '.oauthAccount.emailAddress // empty' "$STORE/$1/account.json"; }
 
 # Name of the saved login whose e-mail matches the active login.
 active_name() {
@@ -100,51 +281,142 @@ active_name() {
   done
 }
 
-do_use() {
-  local name=$1
-  if [[ $name == auto ]]; then name=$(pick_auto); [[ -n $name ]] || die "no saved login has usage data"; fi
-  valid_name "$name"
-  local dir="$STORE/$name"
-  [[ -f $dir/oauth.json && -f $dir/account.json ]] || die "no saved login '$name'"
+# --- The switch ---
 
-  local cur; cur=$(active_name)
-  if [[ -n $cur ]]; then
-    [[ $cur == "$name" ]] && { echo "'$name' is already active"; return 0; }
-    do_save "$cur"   # keep the freshest (possibly rotated) tokens
-  elif [[ -n $(current_email) ]]; then
-    die "active login $(current_email) is not saved; run 'claude-account save <name>' first"
+# Read into TARGET the login saved as $1, which has to be of WANT, and stop if it is of another account.
+read_target() {
+  local out token="" other="" says="" first=""
+  out=$(jq -cerS 'select(.refreshToken) | ., if (.expiresAt // 0) > now * 1000 then .accessToken // "" else "" end' \
+    "$STORE/$1/oauth.json" 2>/dev/null) || out=""
+  [[ -n $out && -n $WANT ]] || die "the files of the login saved as '$1' are damaged; nothing changed"
+  { read -r TARGET; read -r token; } <<<"$out" || true
+  [[ -z $token ]] || { ask_server "$token"; says=$SAYS; }   # an expired one is normal
+  if [[ -n $says ]]; then
+    [[ $says == "$WANT" ]] || other=$says
+  else
+    other=$(jq -rs --arg name "$1" --arg want "$WANT" --arg owner "$OWNER" '
+      .[0] as $me | .[1] as $live | .[2:] as $saved
+      | ($saved[] | select(.name == $name).uuid) as $uuid
+      | if $me.refreshToken == $live.refreshToken and $owner != $want then $owner
+        elif $me.accountUuid != null and $uuid != null then
+          if $me.accountUuid == $uuid then "" else
+            [$saved[] | select(.uuid == $me.accountUuid).email][0] // "another account" end
+        else [$saved[] | select(.refresh == $me.refreshToken and .email != $want).email][0] // "" end' \
+      <<<"$TARGET${LIVE:-null}$SAVED")
   fi
-
-  mkdir -p "$STORE/.backup"; chmod 700 "$STORE/.backup"
-  cp -p "$CREDS" "$STORE/.backup/credentials.json"
-  cp -p "$STATE" "$STORE/.backup/claude.json"
-
-  jq_rewrite "$CREDS" '.claudeAiOauth = $o[0]' --slurpfile o "$dir/oauth.json"
-  jq_rewrite "$STATE" '($a[0]) as $a | reduce ($k[]) as $x (.;
-      if $a | has($x) then .[$x] = $a[$x] else del(.[$x]) end)' \
-    --slurpfile a "$dir/account.json" --argjson k "$ACCOUNT_KEYS"
-  echo "now using '$name' ($(current_email)); previous files in $STORE/.backup/"
-
-  local n; n=$(open_sessions)
-  (( n > 0 )) && echo "note: $n open Claude Code session(s) now use '$name'; their next prompt resends the whole context (no cache)"
-  verify_switch "$(jq -r '.oauthAccount.emailAddress' "$dir/account.json")"
+  [[ -n $other ]] || return 0
+  # /login writes over the login in use, so that one has to be stored first.
+  [[ -z $CUR ]] || first="run 'claude-account save $CUR' to keep the login in use, "
+  die "the login saved as '$1' belongs to $other, not to $WANT; nothing changed. To repair it, ${first}log in as $WANT with /login and run 'claude-account save $1'"
 }
 
-# After a switch, ask the server whose token is on disk.
-verify_switch() {
-  local want=$1 tok server
-  sleep 1   # let an open session that was writing its files finish
-  tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$CREDS")
-  server=$(api "$tok" profile | jq -r '.account.email // empty' 2>/dev/null || true)
-  if [[ $(current_email) != "$want" ]]; then
-    die "MISMATCH: ~/.claude.json says $(current_email), expected $want; run 'use' again"
-  elif [[ -z $server ]]; then
-    echo "verify: token expired, the server can't confirm yet; Claude Code renews it on the next prompt, then run 'claude-account whoami'"
-  elif [[ $server != "$want" ]]; then
-    die "MISMATCH: the token on disk is $server, expected $want; run 'use' again"
-  else
-    echo "verify: server confirms $server"
+# Put TARGET, saved as $1, in the place of the login in use, which is stored
+# first. An open session can renew that one at any moment, so what is replaced
+# is only what was read and stored: if the file is another one by then, again.
+replace_login() {
+  local prev=$CUR
+  for _ in 1 2 3; do
+    if [[ -n $LIVE ]]; then store_login "$CUR" || return 1; fi
+    install -m 600 "$CREDS" "$STORE/.backup/credentials.json" || return 1
+    draft "$CREDS" --slurpfile o <(printf '%s' "$TARGET") '.claudeAiOauth = $o[0]' <<<"$RAW" || return 1
+    if [[ $(<"$CREDS") == "$RAW" ]]; then mv -f "$DRAFT" "$CREDS"; return; fi
+    if ! look "$1" || [[ $CUR != "$prev" ]]; then return 1; fi
+  done
+  echo "claude-account: open sessions keep writing $CREDS" >&2
+  return 1
+}
+
+# STATE_DRAFT is ~/.claude.json with the account keys of the saved login $1.
+STATE_DRAFT="" STATE_WAS=""
+draft_name() {
+  STATE_WAS=$(<"$STATE")
+  draft "$STATE" --slurpfile a "$STORE/$1/account.json" --argjson k "$ACCOUNT_KEYS" \
+    '($a[0]) as $a | reduce ($k[]) as $x (.;
+      if $a | has($x) then .[$x] = $a[$x] else del(.[$x]) end)' <<<"$STATE_WAS" || return 1
+  STATE_DRAFT=$DRAFT
+}
+
+# Write that name. If a session has written the file meanwhile, on its new content.
+write_name() {
+  local made
+  for _ in 1 2 3 4 5; do
+    [[ -n $STATE_DRAFT ]] || draft_name "$1" || return 1
+    made=$STATE_DRAFT STATE_DRAFT=""
+    if [[ $(<"$STATE") == "$STATE_WAS" ]]; then mv -f "$made" "$STATE"; return; fi
+  done
+  return 1
+}
+
+# ~/.claude.json could not be written after the tokens: put the login of $1 back.
+undo_switch() {
+  local now; now=$(<"$CREDS")
+  if [[ $(jq -cS .claudeAiOauth <<<"$now") == "$TARGET" ]] \
+      && put "$CREDS" --slurpfile o "$STORE/.backup/credentials.json" '.claudeAiOauth = $o[0].claudeAiOauth' <<<"$now"; then
+    die "cannot write $STATE; the switch was undone, and the login in use is '${1:-none}'"
   fi
+  look "" || true
+  die "cannot write $STATE, which says ${NAMED:-nothing}; the login in use is of ${OWNER:-an account that cannot be told}. The next 'use' or 'save' repairs it"
+}
+
+do_use() {
+  local name=$1 prev n
+  [[ $name == auto ]] || valid_name "$name"
+  begin
+  if [[ $name == auto ]]; then
+    settle ""   # the pick believes ~/.claude.json
+    name=$(pick_auto); [[ -n $name ]] || die "no saved login has usage data"
+  fi
+  [[ -f $STORE/$name/oauth.json && -f $STORE/$name/account.json ]] || die "no saved login '$name'"
+  settle "$name"
+  WANT=$(saved_email "$name" 2>/dev/null) || WANT=""
+  if [[ -n $LIVE ]]; then
+    [[ -n $CUR ]] || die "active login $OWNER is not saved; run 'claude-account save <name>' first"
+    if [[ $OWNER == "$WANT" && $(saved_copy "$name") != newer ]]; then echo "'$name' is already active"; return 0; fi
+  fi
+  read_target "$name"
+
+  prev=$CUR
+  trap '' INT TERM HUP
+  # Both files are made before the first one is replaced: a full disk shows here.
+  if ! mkdir -p "$STORE/.backup" || ! install -m 600 "$STATE" "$STORE/.backup/claude.json" \
+      || ! draft_name "$name" || ! replace_login "$name"; then
+    die "the switch was not made; the login in use is as it was"
+  fi
+  write_name "$name" || undo_switch "$prev"
+  trap - INT TERM HUP
+  echo "now using '$name' ($WANT); previous files in $STORE/.backup/"
+
+  n=$(open_sessions)
+  (( n > 0 )) && echo "note: $n open Claude Code session(s) now use '$name'; their next prompt resends the whole context (no cache)"
+  verify_switch "$name" "$prev"
+}
+
+# After a switch to $1 from $2, see that the files and the server say so, and
+# repair what an open session wrote over it meanwhile, 3 times at most.
+verify_switch() {
+  local name=$1 prev=$2 round ours
+  for round in 0 1 2 3; do
+    unlocked sleep 1   # let an open session that was writing its files finish
+    ASKED="" ours=""
+    look "$name" || continue
+    [[ $OWNER != "$WANT" && ( -z $DOUBT || $LIVE != "$TARGET" ) ]] || ours=1
+    if [[ -n $ours && $NAMED == "$WANT" ]]; then
+      if [[ -z $DOUBT ]]; then echo "verify: server confirms $OWNER"
+      else echo "verify: token expired, the server can't confirm yet; Claude Code renews it on the next prompt, then run 'claude-account whoami'"; fi
+      return 0
+    fi
+    [[ -n $ours || -n $OWNER ]] || continue                      # maybe the server can tell the next time
+    [[ -n $ours || ( -n $prev && $CUR == "$prev" ) ]] || break   # of a third account
+    (( round < 3 )) || break
+    echo "note: an open session wrote '$prev' over it; writing '$name' again"
+    trap '' INT TERM HUP
+    if [[ -n $ours ]]; then TARGET=$LIVE; else replace_login "$name" || break; fi
+    write_name "$name" || break
+    trap - INT TERM HUP
+  done
+  trap - INT TERM HUP
+  settle "$name"
+  die "the switch to '$name' did not hold, something else writes the login; the one in use is ${CUR:+'$CUR' }(${OWNER:-none})"
 }
 
 # Access token of a saved login (the live one if it is active).
@@ -159,8 +431,9 @@ pick_auto() {
   for d in "$STORE"/*/; do
     [[ -f $d/oauth.json ]] || continue
     n=$(basename "$d")
-    u=$(api "$(profile_token "$n")" usage \
-        | jq -r 'select(.five_hour) | [.five_hour.utilization, .seven_day.utilization] | map(. // 0) | max | floor' 2>/dev/null || true)
+    api "$(profile_token "$n")" usage
+    u=$(jq -r 'select(.five_hour) | [.five_hour.utilization, .seven_day.utilization] | map(. // 0) | max | floor' \
+      <<<"$API_BODY" 2>/dev/null) || u=""
     if [[ ! $u =~ ^[0-9]+$ ]]; then echo "auto: '$n' skipped (token expired, no usage data)" >&2; continue; fi
     echo "auto: '$n' at ${u}%" >&2
     (( u < best_u )) && { best=$n; best_u=$u; }
@@ -168,9 +441,7 @@ pick_auto() {
   echo "$best"
 }
 
-api() { # api <token> <endpoint>
-  curl -s -m 10 "$API/$2" -H "Authorization: Bearer $1" -H "anthropic-beta: oauth-2025-04-20"
-}
+# --- These only read: no lock, no repair ---
 
 token_state() { # token_state <oauth.json-file-or-creds> <jq path>
   local exp now; exp=$(jq -r "$2.expiresAt // 0" "$1"); now=$(( $(date +%s) * 1000 ))
@@ -213,14 +484,16 @@ do_whoami() {
   echo "~/.claude.json  : $(current_email)  (what /status shows)"
   echo "saved as        : $(active_name)"
   echo "access token    : $(token_state "$CREDS" '.claudeAiOauth')"
-  server=$(api "$tok" profile | jq -r '.account.email // empty' 2>/dev/null || true)
+  api "$tok" profile
+  server=$(jq -r '.account.email // empty' <<<"$API_BODY" 2>/dev/null || true)
   echo "server (token)  : ${server:-unknown: token expired or rejected}"
-  [[ -n $server && $server != "$(current_email)" ]] && echo "MISMATCH: token and ~/.claude.json are different accounts" >&2
+  [[ -n $server && $server != "$(current_email)" ]] \
+    && echo "MISMATCH: token and ~/.claude.json are different accounts; the next 'use' or 'save' repairs it" >&2
   return 0
 }
 
 show_usage() { # show_usage <label> <token>
-  local u; u=$(api "$2" usage)
+  local u; api "$2" usage; u=$API_BODY
   if jq -e '.five_hour' >/dev/null 2>&1 <<<"$u"; then
     jq -r --arg l "$1" '"\($l): 5h \(.five_hour.utilization)% (reset \(.five_hour.resets_at[0:16])), 7d \(.seven_day.utilization)% (reset \(.seven_day.resets_at[0:16]))"' <<<"$u"
   else echo "$1: no data (token expired; start Claude Code with this login to renew it)"; fi

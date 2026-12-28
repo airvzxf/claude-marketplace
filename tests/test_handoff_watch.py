@@ -313,9 +313,10 @@ class Cancelled(Case):
     EXITED = ("Automatic continue cancelled · Claude Code exited during the wait, so the task will not resume on its own "
               "when the usage limit resets (send a prompt after the reset to continue)")
     TOLD = "will not go on by itself: "
-    NEW_LOGIN = (f"{TOLD}the login changed while it waited for its usage limit. It can go on now, with the new account (3 min)\n"
-                 "  in its terminal:\n    Go on where you left off.\n")
+    NEW_LOGIN = (f"{TOLD}the login changed or ended while it waited for its usage limit. It can go on now, with the login in use "
+                 "(3 min)\n  in its terminal:\n    Go on where you left off.\n")
     RESTARTED = f"{TOLD}Claude Code restarted while it waited for its usage limit (3 min)\n  in its terminal, once the usage limit resets"
+    OTHER = f"{TOLD}Claude Code cancelled its wait for the usage limit (3 min)\n  in its terminal, once the usage limit resets:\n"
 
     def setUp(self):
         super().setUp()
@@ -338,7 +339,9 @@ class Cancelled(Case):
         for who, start in self.starts.items():
             for line, told in ((self.LOGIN, self.NEW_LOGIN), (self.RELAUNCHED, f"{self.RESTARTED} at 1:20pm:\n"),
                                (self.EXITED, f"{self.RESTARTED} at 1:20pm:\n"),
-                               ("Automatic continue is new here", f"{self.RESTARTED} at 1:20pm:\n")):
+                               ("Automatic continue stopped · the usage limit now resets more than 24 hours out, so this task will not "
+                                "resume on its own (/rate-limit-options to wait anyway)", self.OTHER),
+                               ("Automatic continue is new here", self.OTHER)):
                 with self.subTest(who, line=line):
                     self.live("idle", 30 * MIN)
                     self.transcript(*start, *self.wait(), self.said(1 * MIN, line))
@@ -410,7 +413,7 @@ class Cancelled(Case):
         evil = "\x1b[2J evil\n  in a new terminal:\n    rm -rf ~"
         for who, start in self.starts.items():
             for line, told in ((self.LOGIN + evil, self.NEW_LOGIN), (self.EXITED + evil, self.RESTARTED),
-                               ("Automatic continue " + evil, self.RESTARTED)):
+                               ("Automatic continue " + evil, self.OTHER)):
                 with self.subTest(who, line=line):
                     self.live("idle", 30 * MIN)
                     self.transcript(*start, *self.wait(hour="3pm" + evil), self.said(3 * MIN, line))
@@ -424,6 +427,48 @@ class Cancelled(Case):
                     self.assertQuiet()
                     self.live("idle", 3 * MIN)
                     self.assertFault(self.NEW_LOGIN)
+
+    def test_one_that_its_person_cancelled_is_not_told_as_cancelled(self):
+        for line in ("Automatic continue cancelled · /rate-limit-options to wait again",
+                     "Automatic continue at the usage-limit reset was cancelled.",
+                     "The automatic continue at the usage-limit reset was cancelled (/rate-limit-options to wait again)."):
+            for who, start in self.starts.items():
+                for name, before in {"wait": [], "cancelled before": [self.said(20 * MIN, self.LOGIN)]}.items():
+                    with self.subTest(who, line=line, after=name):
+                        self.transcript(*start, *self.wait(), *before, self.said(10 * MIN, line))
+                        if who == "alone":
+                            self.assertFault("ended its turn without a handoff: You've hit your 5-hour limit")
+                            self.assertNotIn(self.TOLD, self.run_it())
+                        else:
+                            self.assertQuiet()
+
+    def test_a_handoff_from_before_its_last_prompt_does_not_silence_it(self):
+        lines = [*self.wait(), self.said(3 * MIN, self.LOGIN)]
+        prompts = {kind: self.user(60, "Go on where you left off.", origin={"kind": kind}) for kind in ("human", "bridge", "channel", "plugin")}
+        for who, start in self.starts.items():
+            for kind, prompt in prompts.items():
+                with self.subTest(who, prompt=kind):
+                    self.transcript(*start, prompt, *lines)
+                    path = self.handoff("no (waits for Q1)", 100 * MIN)
+                    self.assertFault(self.NEW_LOGIN)
+                    self.handoff("yes", 100 * MIN)
+                    self.assertFault("left its next task ready, but did not go on")
+                    self.assertNotIn(self.TOLD, self.run_it())
+                    path.unlink()
+                    path = self.handoff("yes", 100 * MIN, "archive/20261221-110000-aaaaaaaa.claimed-cccccccc.md")
+                    self.assertFault(self.NEW_LOGIN)
+                    path.unlink()
+
+    def test_a_handoff_from_after_its_last_prompt_still_does(self):
+        """Also when the transcript has no prompt, or only what is not one."""
+        self.handoff("no (waits for Q1)", 100 * MIN)
+        lines = [self.user(60, "<task-notification>done</task-notification>", origin={"kind": "task-notification"}),
+                 self.user(60, "<command-name>/reload-plugins</command-name>"), *self.wait(), self.said(3 * MIN, self.LOGIN)]
+        for who, start in {**self.starts, "no prompt": [self.rule(200 * MIN)]}.items():
+            with self.subTest(who):
+                self.transcript(*start, *lines)
+                self.assertQuiet()
+                self.assertNotIn(self.TOLD, self.run_it())
 
     def test_one_with_a_handoff_stays_as_it_was(self):
         lines = [*self.wait(), self.said(10 * MIN, self.LOGIN)]

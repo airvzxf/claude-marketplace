@@ -23,9 +23,10 @@ for a usage limit: 5 minutes after the reset it named, or 12 hours after it said
 that it waits only for another account). For any session of a box of the agent-box
 plugin, whoever started it: it has waited for your answer or permission for 2
 minutes. For any open session, also one you wrote in: Claude Code said that it
-would continue it by itself after a usage limit, then cancelled that, and 2 minutes
-later nobody has written in it. And for any session at all: its transcript cannot
-be read, so nothing watches it.
+would continue it by itself after a usage limit, then cancelled that without you (a
+change of login or a restart, for example), and 2 minutes later nobody has written
+in it. And for any session at all: its transcript cannot be read, so nothing
+watches it.
 
 The sessions in Claude Code's temporary folder are left out, except those of a
 box: they are throwaway tests, of a plugin for example, that nobody will resume.
@@ -106,7 +107,10 @@ SAFE_MODES = ("acceptEdits", "auto", "dontAsk")   # worth repeating in a command
 ALONE_RULE = "the plugin clears the session and resumes it by itself"
 WAITS_FOR_YOU = "handoff: Handoff ready, waiting for you: "
 WAITS_FOR_USAGE = "handoff: Handoff ready. "
-LOGIN_CHANGED = "Automatic continue stopped · your login changed"
+# Why Claude Code will not go on by itself after a usage limit, by the kind of line that says so.
+CANCELLED = {"login": "the login changed or ended while it waited for its usage limit. It can go on now, with the login in use",
+             "restart": "Claude Code restarted while it waited for its usage limit",
+             "other": "Claude Code cancelled its wait for the usage limit"}
 MENU = "dialog open"          # what a session waits for while its person has a menu open, such as /model
 
 # Both names end up in a command, and a box can choose them: nothing in them may read as something else.
@@ -116,6 +120,8 @@ RESUMED = re.compile(r"<command-args>resume (/.+)/[^/]+\.md unattended</command-
 BOX_PID = re.compile(r" \(box [a-z]+-(\d+)\)$")   # how agent-box ends the name of a session: the pid of its agent-box
 CONTINUE_ALONE = re.compile(r"^- Continue alone:(.*)$", re.M)
 RESET = re.compile(r"when it resets, [^()]*\(([0-9T:.+Z-]+)\)")
+CANCELLED_BY_PERSON = re.compile(r"Automatic continue cancelled · /rate-limit-options "
+                                 r"|(?:The a|A)utomatic continue at the usage-limit reset was cancelled")
 RESET_HOUR = re.compile(r" set to continue automatically at ((?:1[0-2]|[1-9])(?::[0-5][0-9])?[ap]m)\Z")
 
 
@@ -165,8 +171,9 @@ class Session:
     folder: Path | None = None # where the plugin found the handoff it started this session on
     resumes: bool = False      # it waits for a usage limit to reset, then goes on
     reset_hour: str = ""       # when that limit resets, such as 1:20pm
-    cancelled: str = ""        # what ended that wait, so it will not go on: login or restart
+    cancelled: str = ""        # what ended that wait, so it will not go on: a key of CANCELLED
     cancelled_at: float = 0
+    prompted_at: float = 0     # the last prompt of a person or a program
     handoffs: list[Handoff] = field(default_factory=list)
 
     @property
@@ -330,15 +337,19 @@ def read_entry(x: dict, s: Session) -> None:
             s.reset_hour = hour[1] if hour else ""
         elif said.startswith("Usage limit reset"):
             s.resumes, s.cancelled = False, ""
+        elif CANCELLED_BY_PERSON.match(said):          # that person is there, and knows it
+            s.resumes, s.cancelled = False, ""
         elif said.startswith("Automatic continue "):
             s.resumes, s.cancelled_at = False, seconds(x.get("timestamp"))
-            s.cancelled = "login" if said.startswith(LOGIN_CHANGED) else "restart"
+            is_restart = "relaunched during the wait" in said or "exited during the wait" in said
+            s.cancelled = "login" if "your login changed or ended" in said else "restart" if is_restart else "other"
     elif kind == "user" and not x.get("isMeta"):
         origin = x.get("origin") if isinstance(x.get("origin"), dict) else {}
         said = text_of(x.get("message"))
         if origin.get("kind") in ("plugin", "human", "bridge", "channel"):
             s.notice, s.held_until, s.resumes = "", 0, False     # of an earlier turn
             s.cancelled = s.reset_hour = ""
+            s.prompted_at = seconds(x.get("timestamp"))
         if origin.get("kind") == "plugin" and origin.get("name") == "handoff":
             resumed = RESUMED.search(said)
             s.alone = resumed is not None
@@ -487,7 +498,8 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
     # A box is there to work with nobody looking, even when a person typed its task.
     is_stuck = s.box and s.status == "waiting" and s.waiting_for != MENU
     # Claude Code had said that it would go on by itself, so a person who wrote in it does not look at it either.
-    is_cancelled = s.cancelled and s.live and s.status == "idle" and not h
+    # A handoff from before its last prompt is not of the work that waited.
+    is_cancelled = s.cancelled and s.live and s.status == "idle" and not (h and h.written >= s.prompted_at)
     if s.replaced or not (s.alone or is_stuck or is_cancelled):
         return None
     if is_cancelled:
@@ -495,12 +507,10 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
             since = s.cancelled_at
         if now - since < GRACE:
             return None
-        what, where = "Claude Code restarted while it waited for its usage limit", f"{here}, once the usage limit resets"
-        if s.cancelled == "login":
-            what, where = "the login changed while it waited for its usage limit. It can go on now, with the new account", here
-        elif s.reset_hour:
+        where = here if s.cancelled == "login" else f"{here}, once the usage limit resets"
+        if s.cancelled == "restart" and s.reset_hour:  # another line may say that it now resets later
             where += f" at {s.reset_hour}"
-        return Problem(f"cancelled:{s.sid}:{since:.0f}", f"will not go on by itself: {what}", [(where, GO_ON)], since)
+        return Problem(f"cancelled:{s.sid}:{since:.0f}", f"will not go on by itself: {CANCELLED[s.cancelled]}", [(where, GO_ON)], since)
     if h and not is_working and s.status != "waiting":
         if h.is_open and not h.alone:
             return Problem(f"ready:{h.path.name}", f"stopped and waits for you: {h.why or s.notice or 'see its handoff'}",

@@ -70,5 +70,45 @@ class PickTheHandoff(unittest.TestCase):
         self.assertEqual(set(re.findall(r"(\d+) days", self.point)), {str(self.days)})
 
 
+class OpenQuestions(unittest.TestCase):
+    """Mode 1, point 5: `fillSkill`, in guard.ts, writes when the open questions come first. Its tests cannot read the skill."""
+
+    def setUp(self):
+        self.skill = (PLUGIN / "skills/handoff/SKILL.md").read_text(encoding="utf-8")
+        self.guard = (PLUGIN / "hooks/guard.ts").read_text(encoding="utf-8")
+        self.point = self.skill.split("\n5. ")[1].split("\n6. ")[0]
+
+    def rule(self, name):
+        text = re.search(rf"\bconst {name} = (['`])((?:(?!\1)[^\\]|\\.)*)\1", self.guard)[2]
+        self.assertNotIn("${", text)
+        return re.sub(r"\\(.)", r"\1", text)
+
+    def filled(self, name):
+        self.assertEqual(self.point.count("@HANDOFF_QUESTIONS@"), 1)
+        return self.point.replace("@HANDOFF_QUESTIONS@", self.rule(name))
+
+    def test_every_placeholder_is_filled_in(self):
+        names = dict(re.findall(r"\bconst (\w+_PLACEHOLDER) = '(@\w+@)'", self.guard))
+        filled = {names[name] for name in re.findall(r"\.replaceAll\((\w+_PLACEHOLDER),", self.guard)}
+        self.assertEqual(set(re.findall(r"@HANDOFF_\w+?@", self.skill)), filled)
+
+    def test_both_texts(self):
+        off, on = self.filled("QUESTIONS_FIRST_RULE"), self.filled("QUESTIONS_LATER_RULE")
+        first = ('\n\n   Without it, open questions come before any work. If "Open questions" lists\n'
+                 "   anything other than `None`:\n")
+        self.assertEqual(off.count(first), 1)
+        unattended, ask = off.split(first)
+        self.assertTrue(unattended.startswith("With `unattended`, "))
+        self.assertTrue(unattended.endswith("when point 3 found a mismatch you cannot explain."))
+        self.assertTrue(ask.startswith("   - Ask every question with options "))
+        # Only what is between the part of `unattended` and that sentence changes.
+        self.assertTrue(on.startswith(unattended + "\n\n   Without it, look at `Continue alone` in the header of the handoff. A `yes`\n"))
+        self.assertTrue(on.endswith("\n\n   With a `no`, without that line in the header, or when the user asks for the\n"
+                                    "   questions when resuming," + first.removeprefix("\n\n   Without it,") + ask))
+
+    def test_readable_where_nobody_fills_it_in(self):
+        self.assertIn('\n\n   @HANDOFF_QUESTIONS@ open questions come before any work. If "Open questions" lists\n', self.point)
+
+
 if __name__ == "__main__":
     unittest.main()

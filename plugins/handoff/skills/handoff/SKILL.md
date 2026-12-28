@@ -117,7 +117,7 @@ work:
      handoff with the question and `Continue alone: no`. Do the same, before
      any work, when point 3 found a mismatch you cannot explain.
 
-   Without it, open questions come before any work. If "Open questions" lists
+   @HANDOFF_QUESTIONS@ open questions come before any work. If "Open questions" lists
    anything other than `None`:
    - Ask every question with options through the AskUserQuestion tool, in
      the same order and with the same options (recommended one first),
@@ -287,8 +287,10 @@ Rules for the content:
   These are not reasons for `no`: "one task per session" or "only task 1 now"
   (the next session is the next task's turn), an open question that blocks
   only a later task, not having asked "shall I start task 2?", a usage limit
-  (the plugin waits by itself for the reset or for another account), or a CI
-  run that a [quota-guard] note told you not to wait for.
+  (the plugin waits by itself for the reset or for another account), the user
+  saying that they will switch accounts (the next session goes on with the new
+  one) unless they also ask to stop, or a CI run that a [quota-guard] note told
+  you not to wait for.
 - Write what remains as concrete tasks, not "continue the work".
 - Every question for the user goes under "Open questions", never only
   in "Status" or "Next step"; those only point to it

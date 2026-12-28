@@ -26,7 +26,11 @@ export type Facts = {
 
 export type Decision =
   | { action: 'none' }
-  | { action: 'stop'; path: string; reason: string }
+  /**
+   * `isCheckIn`: the person is expected to look at the work, as it reached the sessions that it may do without them, whatever
+   * stopped the last one, or as its next step is the same as before.
+   */
+  | { action: 'stop'; path: string; reason: string; isCheckIn: boolean }
   | { action: 'hold'; path: string; quota: Quota }
   | { action: 'rotate'; path: string; step: string }
 
@@ -55,7 +59,7 @@ export function decide (f: Facts): Decision {
   const { handoff, turn } = f
   // A handoff older than the last prompt belongs to a turn already left behind: the person went on here.
   if (!handoff || !turn || handoff.mtimeMs < turn.startedAt || turn.reason === 'aborted') return { action: 'none' }
-  const stop = (reason: string): Decision => ({ action: 'stop', path: handoff.path, reason })
+  const stop = (reason: string, isCheckIn = f.rotations >= f.maxRotations): Decision => ({ action: 'stop', path: handoff.path, reason, isCheckIn })
   if (turn.reason !== 'answer') return stop(`the turn ended with: ${turn.reason ?? 'no answer'}`)
   const alone = continueAlone(handoff.text)
   if (!alone) return stop('the handoff does not say whether the work can continue alone')
@@ -69,7 +73,7 @@ export function decide (f: Facts): Decision {
   if (f.background > 0) return stop(`${f.background} background task(s) still running`)
   const isSpent = f.quota?.level === 2
   // A session that had to close for the usage may have done nothing of its step: that is no loop.
-  if (step === f.previousStep && !isSpent) return stop('the next step is the same as in the previous handoff')
+  if (step === f.previousStep && !isSpent) return stop('the next step is the same as in the previous handoff', true)
   if (f.rotations >= f.maxRotations) return stop(`${f.rotations} session(s) in a row without you`)
   if (f.draft.trim()) return stop('there is text in the prompt box')
   if (f.quota && isSpent) {

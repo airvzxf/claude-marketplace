@@ -15,8 +15,8 @@ import {
   paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
 } from './quota'
 import {
-  closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, reportIn, seenAt, type Shown, startOf, startRows, statsOf,
-  stepAt, stepName, type Steps
+  closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
+  statsOf, stepAt, stepName, type Steps
 } from './report'
 import { type Decision, decide, isPerson } from './rotate'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
@@ -35,7 +35,8 @@ import type { Report, Start } from '../types'
 // step needs, and a book beside it (`facts/`) has them all; `book.ts` holds the rules. The mod hands over the others before the
 // first action that touches their topic, and `gate.ts` holds the rules of that. With `autoContinue`
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
-// the session and resumes the handoff in the new one; `rotate.ts` holds the rules. With `useAgentBox` on, the skill's
+// the session and resumes the handoff in the new one; `rotate.ts` holds the rules. Resumed by hand, such a handoff does not
+// start with its open questions, unless it stopped for the person to check in. With `useAgentBox` on, the skill's
 // text also says when the resumed step goes to a box of the `agent-box` plugin.
 //
 // The usage guard, at the same moments: it reads what is used of the account's 5-hour and weekly limits, tells the model and
@@ -145,8 +146,16 @@ export type Alone = {
   previousStep?: string
   /** The handoff a rotation or a notice was already made for in this turn. */
   handled?: string
+  /** Whether the last thing decided about a handoff was a stop for the person to check in. */
+  isCheckIn?: boolean
   hold?: Hold
 }
+
+/**
+ * Whether the open questions of a handoff that says `yes` wait when a person resumes it. Without going on alone, or after a stop
+ * for the person to check in, that pause is for them, and the questions come first.
+ */
+const areQuestionsLater = ({ enabled, isCheckIn }: Alone) => enabled && !isCheckIn
 
 /** The skill's name as a slash command. */
 const COMMAND = 'handoff:handoff'
@@ -282,7 +291,7 @@ export const register: Register = (on, options) => {
     }
     await report($, guard, async reports => {
       await noteLook($, reports, e, usage, m)
-      await showStart($, reports, e, usage, m, true)
+      await showStart($, reports, alone, e, usage, m, true)
       await showEnd($, guard, reports, quota, e, usage, m)
     })
     return result
@@ -311,7 +320,7 @@ export const register: Register = (on, options) => {
     if (e.source === 'startup' || e.source === 'clear') {
       const folder = await sessionFolder($, e.cwd)
       const found = folder ? await openHandoffs($, folder) : undefined
-      const notice = found && handoffNotice(found.recent, previous, found.old)
+      const notice = found && handoffNotice(found.recent, previous, found.old, areQuestionsLater(alone))
       if (notice) notes.push(notice)
     }
     return { ...result, additionalContext: [...(result.additionalContext ?? []), notes.join('\n\n')] }
@@ -364,7 +373,7 @@ export const register: Register = (on, options) => {
     const boxes = useBoxes && !(await $.env.get('AGENT_BOX'))
     const usage = await usageRule($, quota, resumeWords(result.text))
     await report($, guard, reports => noteSkill($, reports, isResumeRun(result.text)))
-    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage, useBook) }
+    return { text: fillSkill(result.text, await sessionFolder($), alone.enabled, boxes, usage, useBook, areQuestionsLater(alone)) }
   })
 }
 
@@ -449,7 +458,7 @@ async function notesForModel (
   await report($, guard, async reports => {
     if (!isAfterResponse && usage.context.tokens === undefined) return noteFirst($, reports, quota, e.session_id, usage)
     await noteLook($, reports, e, usage, m, { isPrompt: !isAfterResponse, written })
-    await showStart($, reports, e, usage, m, false)
+    await showStart($, reports, alone, e, usage, m, false)
   })
   const seen = await look($, quota, e.session_id, usage.rateLimits, isAfterResponse).catch(() => undefined)
   if (quota.forced.has(e.session_id)) return notes
@@ -605,7 +614,7 @@ async function noteSkill ($: EngineInterface, reports: Reports, isResume: boolea
  * the session may have done all of its work: of its start only the first response and what the reading added are known.
  */
 async function showStart (
-  $: EngineInterface, reports: Reports, e: Look, { context, startedAt, rateLimits }: SessionUsage, m: Measure | undefined, isEnd: boolean
+  $: EngineInterface, reports: Reports, alone: Alone, e: Look, { context, startedAt, rateLimits }: SessionUsage, m: Measure | undefined, isEnd: boolean
 ) {
   const start = m?.kept
   if (!start || start.open !== undefined) return
@@ -618,7 +627,8 @@ async function showStart (
   const folder = await sessionFolder($)
   if (!folder) return
   const names = (await readerOf($, folder)).claimedBy(e.session_id.slice(0, 8))
-  const claimed = await Promise.all(names.map(async name => statsOf(name, await $.fs.read(`${folder}/archive/${name}`))))
+  const texts = await Promise.all(names.map(name => $.fs.read(`${folder}/archive/${name}`)))
+  const claimed = texts.map((text, i) => statsOf(names[i]!, text))
   const isWhole = isAllRead(claimed, start)
   if (!claimed.length || !(isWhole || isEnd)) return
   const at = await $.clock.now()
@@ -629,7 +639,7 @@ async function showStart (
   await keepReport($, now => ({ ...now, started })) // first: twice is worse than never
   await show($, startRows({
     tokens, limits, claimed, isWhole, at, window: context.window, report: kept, read: wasRead ? start.added : undefined, ms: at - startedAt,
-    windows: windowsOf(rateLimits), before: reports.before, others: reports.steps.others
+    windows: windowsOf(rateLimits), before: reports.before, others: reports.steps.others, questions: areQuestionsLater(alone) ? questionsForLater(texts) : []
   }))
 }
 
@@ -977,6 +987,7 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   const first = await decision($, alone, quota)
   if (first.action === 'none' || alone.handled === first.path || alone.moves !== moves) return
   alone.handled = first.path
+  alone.isCheckIn = first.action === 'stop' && first.isCheckIn
   if (first.action === 'stop') return tell($, alone, first)
   if (first.action === 'hold') return hold($, alone, quota, moves, first)
   const seconds = Math.round(alone.delayMs / 1000)
@@ -990,6 +1001,7 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
 async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, moves: number): Promise<void> {
   const now = await decision($, alone, quota)
   if (now.action === 'none' || alone.moves !== moves) return // a prompt or a turn came in between
+  alone.isCheckIn = now.action === 'stop' && now.isCheckIn
   if (now.action === 'stop') return tell($, alone, now)
   if (now.action === 'hold') return hold($, alone, quota, moves, now)
   const loaded = await $.session.load({ messages: [] })

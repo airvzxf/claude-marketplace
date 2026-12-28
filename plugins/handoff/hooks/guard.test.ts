@@ -26,6 +26,37 @@ test('the rule of the boxes is in the skill only when they are on', async () => 
   expect(on).not.toContain('@HANDOFF')
 })
 
+const POINT_5 = `mismatch you cannot explain.
+
+   @HANDOFF_QUESTIONS@ open questions come before any work. If "Open questions" lists
+   anything other than \`None\`:
+   - Ask every question`
+
+test('the open questions of a resumed handoff come first, word for word as always, also when the plugin goes on alone', async () => {
+  const today = `mismatch you cannot explain.
+
+   Without it, open questions come before any work. If "Open questions" lists
+   anything other than \`None\`:
+   - Ask every question`
+  for (const alone of [false, true]) expect(fillSkill(POINT_5, '/x', alone, true, 'Usage.', true)).toBe(today)
+})
+
+test('with the questions for later, only those that matter to the next step come first in a handoff with a `yes`, word for word', async () => {
+  expect(fillSkill(POINT_5, '/x', true, false, '', false, true)).toBe(`mismatch you cannot explain.
+
+   Without it, look at \`Continue alone\` in the header of the handoff. A \`yes\`
+   says that the work was going on by itself: what stopped it (the usage, a
+   restart) was not a question, and the user who resumes it by hand has not
+   asked for them. So ask now, as below, only those that the next step waits
+   on or whose answer would change what it does. Carry the rest unchanged to
+   the next handoff, while nobody answers them, and go to point 6.
+
+   With a \`no\`, without that line in the header, or when the user asks for the
+   questions when resuming, open questions come before any work. If "Open questions" lists
+   anything other than \`None\`:
+   - Ask every question`)
+})
+
 test('the rule of the usage takes no room when there is none', async () => {
   const text = '## Mode 1\n\n@HANDOFF_QUOTA@When the first argument'
   expect(fillSkill(text, '/x', true)).toBe('## Mode 1\n\nWhen the first argument')
@@ -332,6 +363,20 @@ test('with recent handoffs, the old ones only add a last line to the notice', as
     expect(notice).toContain(found[0].path)
     expect(handoffNotice(found, previous, old)).toBe(`${notice}\n${THREE_OLD}`)
   }
+})
+
+test('with the questions for later, the notice says that a handoff with a `yes` does not start with them, and nothing else changes', async () => {
+  const later = 'Do not read any handoff unless the user asks to continue. When resuming one, ask its open questions before doing any ' +
+    'work, unless its header says `Continue alone: yes`: then, only those that its next step waits on or whose answer would change ' +
+    'it, and the rest if the user asks for them. Talk to the user in the language the handoff is written in.'
+  const mine = { path: '/h/20261205-100000-aaaaaaaa.md', title: 'Mine', ageMs: 12 * 60_000 }
+  for (const [found, old] of [[[mine], undefined], [[], { count: 3, newest: newestOld }], [[mine], { count: 3, newest: newestOld }]] as const) {
+    const first = handoffNotice(found, 'aaaaaaaa-1111', old, false) ?? ''
+    expect(first.split('\n')).toContain(NO_READ)
+    expect(handoffNotice(found, 'aaaaaaaa-1111', old)).toBe(first)
+    expect(handoffNotice(found, 'aaaaaaaa-1111', old, true)).toBe(first.replace(NO_READ, () => later))
+  }
+  expect(handoffNotice([], undefined, undefined, true)).toBe(undefined)
 })
 
 test('a section ends at the next heading, and is empty when missing', async () => {

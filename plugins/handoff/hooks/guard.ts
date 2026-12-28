@@ -26,6 +26,8 @@ export const BOX_PLACEHOLDER = '@HANDOFF_BOX@'
 
 /** The end of the point that says where the work stands: with boxes on, the session says there who does the step. */
 export const WHO_PLACEHOLDER = '@HANDOFF_BOX_WHO@'
+/** Before "open questions come before any work": when that is so. The sentence reads well also when nobody fills it in. */
+export const QUESTIONS_PLACEHOLDER = '@HANDOFF_QUESTIONS@'
 /** Before the first step of a resume: what the usage left allows, or nothing. */
 export const QUOTA_PLACEHOLDER = '@HANDOFF_QUOTA@'
 /** After what the lasting facts of a resumed handoff are: with books, that they are not all there. */
@@ -37,6 +39,18 @@ export const MARKS_PLACEHOLDER = '@HANDOFF_BOOK_MARKS@'
 const WHO_RULE = `
    Say there too who writes the next step, a box or this session, and the
    condition of the list in point 6 that decides it.`
+/** When every pause is for the user, the open questions of a resumed handoff come first. */
+const QUESTIONS_FIRST_RULE = 'Without it,'
+/** When a `yes` stopped for something else, such as the usage or a restart, they do so only in the other cases. */
+const QUESTIONS_LATER_RULE = `Without it, look at \`Continue alone\` in the header of the handoff. A \`yes\`
+   says that the work was going on by itself: what stopped it (the usage, a
+   restart) was not a question, and the user who resumes it by hand has not
+   asked for them. So ask now, as below, only those that the next step waits
+   on or whose answer would change what it does. Carry the rest unchanged to
+   the next handoff, while nobody answers them, and go to point 6.
+
+   With a \`no\`, without that line in the header, or when the user asks for the
+   questions when resuming,`
 /** When a session that resumed a handoff gives the step to a box. How is in the skill of the `agent-box` plugin. */
 const BOX_RULE = `
 
@@ -93,13 +107,16 @@ the facts of every topic that it names.`
 
 /**
  * The skill's text with the session's folder, quoted for single quotes in a shell, its mode, the rule of the boxes
- * when they are on, the one of the usage left, and those of the fact book when it is on; without a folder, its
- * placeholder stays.
+ * when they are on, the one of the usage left, those of the fact book when it is on, and the one of the open questions,
+ * which with `questionsLater` do not come first in a handoff that could go on alone; without a folder, its placeholder stays.
  */
-export const fillSkill = (text: string, folder: string | undefined, alone: boolean, boxes = false, quota = '', book = false) =>
+export const fillSkill = (
+  text: string, folder: string | undefined, alone: boolean, boxes = false, quota = '', book = false, questionsLater = false
+) =>
   text.replaceAll(FOLDER_PLACEHOLDER, () => folder?.replaceAll("'", "'\\''") ?? FOLDER_PLACEHOLDER)
     .replaceAll(ALONE_PLACEHOLDER, alone ? 'on' : 'off')
     .replaceAll(WHO_PLACEHOLDER, boxes ? WHO_RULE : '')
+    .replaceAll(QUESTIONS_PLACEHOLDER, questionsLater ? QUESTIONS_LATER_RULE : QUESTIONS_FIRST_RULE)
     .replaceAll(BOX_PLACEHOLDER, () => boxes ? BOX_RULE : '')
     .replaceAll(QUOTA_PLACEHOLDER, () => quota)
     .replaceAll(BOOK_PLACEHOLDER, () => book ? BOOK_RULE : '')
@@ -296,10 +313,11 @@ function oldLine ({ count, newest }: OldHandoffs): string {
 /**
  * The notice about the open handoffs of this folder: the recent ones (`found`), newest first, pointing at the
  * one the previous session of this Claude Code process left when it is among them, and the old ones in a last
- * line; undefined when there are none of either.
+ * line; undefined when there are none of either. With `questionsLater`, a handoff that could go on alone does not
+ * start with its questions.
  */
 export function handoffNotice (
-  found: readonly Handoff[], previousSessionId: string | undefined, old?: OldHandoffs
+  found: readonly Handoff[], previousSessionId: string | undefined, old?: OldHandoffs, questionsLater = false
 ): string | undefined {
   if (!found.length && !old) return undefined
   const sorted = [...found].sort((a, b) => a.ageMs - b.ageMs)
@@ -321,8 +339,11 @@ export function handoffNotice (
       lines.push(`- ${h.path} ("${h.title}", ${Math.floor(h.ageMs / 3_600_000)} h ago)`)
     }
   }
-  lines.push('Do not read any handoff unless the user asks to continue. When resuming one, ask its open ' +
-    'questions before doing any work, and talk to the user in the language the handoff is written in.')
+  lines.push('Do not read any handoff unless the user asks to continue. When resuming one, ask its open questions before ' +
+    'doing any work' + (questionsLater
+      ? ', unless its header says `Continue alone: yes`: then, only those that its next step waits on or whose answer would ' +
+        'change it, and the rest if the user asks for them. Talk'
+      : ', and talk') + ' to the user in the language the handoff is written in.')
   if (old) lines.push(oldLine(old))
   return lines.join('\n')
 }

@@ -1,8 +1,8 @@
 import type { SessionContextBreakdown } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import {
-  closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_REPORT, NO_STEPS, reportIn, seenAt, sizeText, startOf, startRows, type Stats,
-  statsOf, stepAt, stepName, type Steps, timeText, windowText
+  closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_REPORT, NO_STEPS, questionsForLater, reportIn, seenAt, sizeText, startOf, startRows,
+  type Stats, statsOf, stepAt, stepName, type Steps, timeText, windowText
 } from './report'
 import type { Loaded, Report } from '../types'
 
@@ -23,7 +23,7 @@ const LIMITS = { warn: 200_000, hard: 250_000, largeWarn: 350_000, largeHard: 40
 /** The start report of the README, with other figures. */
 const startWith = (over: Partial<Parameters<typeof startRows>[0]> = {}) => startRows({
   tokens: 136_200, window: 1_000_000, limits: LIMITS, report: { loaded: LOADED, skillTokens: 8228 }, claimed: [CLAIMED], read: 96_100, others: 0, isWhole: true,
-  ms: 100_000, at: NOW, windows: windowsAt(16.9, 80), ...over
+  ms: 100_000, at: NOW, windows: windowsAt(16.9, 80), questions: [], ...over
 })
 const START = [
   'Session start: 136.2k tokens, 14% of the 1M window; 63.8k left before the first context notice (200k)',
@@ -74,6 +74,47 @@ test('report: the start report counts to the lowest limit that is on', async () 
   expect(head({ warn: 0 })).toBe('113.8k left before the first context notice (250k)')
   expect(head({ warn: 0, hard: 0, largeWarn: 0, largeHard: 0 })).toBe(undefined)
   expect([head({}, 199_999), head({}, 200_000)]).toEqual(['0.0k left before the first context notice (200k)', 'past the first context notice (200k)'])
+})
+
+/** A handoff with these open questions, each one with a line of its own below it. */
+const asking = (alone: string | undefined, ...questions: string[]) => ['# Go on', '', ...alone === undefined ? [] : [`- Continue alone: ${alone}`], '',
+  '## Open questions', ...questions.length ? questions.flatMap((text, i) => [`- **Q${i + 1}** (blocks: nothing): ${text}`, '  - Options: A) sí · B) no']) : ['None'],
+  '', '## Next step', 'Task 2.'].join('\n')
+const LOGO = ['¿Cómo se cobra el envío?', '¿En qué inglés va el menú?', 'Qué estilo quiere la dueña para el logo.']
+const later = (...handoffs: string[]) => questionsForLater(handoffs).map(({ id, text }) => `${id} ${text}`)
+
+test('report: the questions left for later are the open ones of the handoffs that could go on alone', async () => {
+  const all = LOGO.map((text, i) => `Q${i + 1} ${text}`)
+  expect(later(asking('yes', ...LOGO))).toEqual(all)
+  expect(later(asking('**yes** (task 2 was asked for)', ...LOGO))).toEqual(all)
+  expect([asking('no (Q1)', ...LOGO), asking('yes | no (<why>)', ...LOGO), asking(undefined, ...LOGO), asking('yes')].flatMap(text => later(text))).toEqual([])
+  expect(later(asking('yes', ...LOGO).replace('B) no', 'B) no\n  → Answer: A'))).toEqual(all.slice(1))
+  expect(later(asking('yes', LOGO[0]!).replace('B) no', 'B) no\n  → Respuesta: A'))).toEqual([])
+  // Several handoffs, one after another, each one with its own `yes` or `no`.
+  expect(later(asking('yes', ...LOGO), asking('no', 'Not this one?'), asking('yes', 'The last one?'))).toEqual([...all, 'Q1 The last one?'])
+})
+
+test('report: the row of the questions left for later comes after the time, and only when there are some', async () => {
+  const row = '  Open questions: 3, left for later unless the next step waits on one; say so to have them now: Q1 ¿Cómo se cobra el envío? · ' +
+    'Q2 ¿En qué inglés va el menú? · Q3 Qué estilo quiere la dueña para el logo.'
+  const questions = questionsForLater([asking('yes', ...LOGO)])
+  expect(startWith({ questions })).toEqual([...START, row])
+  const before = { session: 'x', start: 132_100, tokens: 274_400, ms: 2_590_000 }
+  expect(startWith({ questions, before })).toEqual([...START, row, '  The session before it: 132.1k to 274.4k tokens in 43m 10s'])
+})
+
+test('report: six questions left for later are told at most, each one cut, and none controls the terminal', async () => {
+  const list = (...questions: string[]) => startWith({ questions: questionsForLater([asking('yes', ...questions)]) }).at(-1)!
+  const many = (count: number) => list(...Array.from({ length: count }, (_, i) => `n${i + 1}?`))
+  const six = 'Q1 n1? · Q2 n2? · Q3 n3? · Q4 n4? · Q5 n5? · Q6 n6?'
+  expect(many(1)).toBe('  Open questions: 1, left for later unless the next step waits on one; say so to have them now: Q1 n1?')
+  expect(many(6)).toBe(`  Open questions: 6, left for later unless the next step waits on one; say so to have them now: ${six}`)
+  expect(many(8)).toBe(`  Open questions: 8, left for later unless the next step waits on one; say so to have them now: ${six} · and 2 more`)
+  expect(list('é'.repeat(60), '🙂'.repeat(61))).toContain(`: Q1 ${'é'.repeat(60)} · Q2 ${'🙂'.repeat(59)}…`)
+  // Cut after the characters of control are out: they take no room, and none is left.
+  const wild = list(`\u001b[31mRed\u001b[0m\u0007 or\tblue? ${'x'.repeat(60)}`)
+  expect(wild).toContain(`: Q1 ${'[31mRed [0m or blue? '.padEnd(59, 'x')}…`)
+  expect(/\p{Cc}/u.test(wild)).toBe(false)
 })
 
 const STEPS: Steps = {

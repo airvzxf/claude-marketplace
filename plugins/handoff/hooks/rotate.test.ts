@@ -76,6 +76,25 @@ test('loops stop: too many sessions alone, or the same next step twice', () => {
   expect(reason(facts({ previousStep: 'Task 3: add slugify.' }))).toContain('same as in the previous handoff')
 })
 
+test('every stop asks the person to check in once the sessions without them reach the limit, and below it only the same next step', () => {
+  const spent: Quota = { window: { kind: 'five_hour', percent: 86.4 }, level: 2, closeAt: 85, pace: 1, sessions: 5, at: 300 }
+  const areCheckIns = (over: Partial<Facts>) => ([
+    [{ turn: { startedAt: 100, reason: 'error' } }], [{}, text('no (Q1)')], [{}, text().replace(/- Continue.*\n/, '')],
+    [{}, text().replace('- Continue', '- Next step serves: nothing\n- Continue')], [{}, text('yes', '')], [{}, text('yes', 'After Q1: publish.')],
+    [{ lastEditAt: 201 }], [{ background: 2 }], [{ draft: 'wait' }], [{ quota: spent }]
+  ] as [Partial<Facts>, string?][]).map(([more, handoff]) => {
+    const d = decide(facts({ ...more, ...over }, handoff))
+    return d.action === 'stop' ? d.isCheckIn : d.action
+  })
+  expect(areCheckIns({ rotations: 9 })).toEqual(Array(10).fill(false))
+  expect(areCheckIns({ rotations: 10 })).toEqual(Array(10).fill(true))
+  expect(areCheckIns({ maxRotations: 0 })).toEqual(Array(10).fill(true))
+  expect(decide(facts({ previousStep: 'Task 3: add slugify.' }))).toMatchObject({ action: 'stop', isCheckIn: true })
+  // With no usage left either, it is the stop for the limit, and not a wait.
+  const quota = { ...spent, window: { ...spent.window, resetsAt: 900 } }
+  expect(decide(facts({ rotations: 10, quota }))).toEqual({ action: 'stop', path: '/h/1-aaaaaaaa.md', reason: '10 session(s) in a row without you', isCheckIn: true })
+})
+
 test('with no usage left it holds, after every other reason to stop', () => {
   const quota: Quota = { window: { kind: 'five_hour', percent: 86.4, resetsAt: 900 }, level: 2, closeAt: 85, pace: 1, sessions: 5, at: 300 }
   expect(decide(facts({ quota }))).toEqual({ action: 'hold', path: '/h/1-aaaaaaaa.md', quota })

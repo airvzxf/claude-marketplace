@@ -1,6 +1,6 @@
 {
   "name": "handoff",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "/handoff: write a brief at every task boundary so the work goes on after /clear in a fresh session, and resume it there; the facts that outlive a task are carried from one brief to the next; it can go on by itself from task to task (off by default); a context guard warns the model and you as the context grows, and a usage guard closes the session before the 5-hour or weekly limit cuts it.",
   "author": { "name": "Israel Roldan", "url": "https://github.com/airvzxf" },
   "homepage": "https://github.com/airvzxf/claude-marketplace",
@@ -54,7 +54,7 @@
     "autoContinue": {
       "type": "boolean",
       "title": "Continue alone after a handoff",
-      "description": "When a handoff says the next step needs nothing from you, clear the session and resume the work in a new one. Terminal only.",
+      "description": "When a handoff says the next step needs nothing from you, clear the session and resume the work in a new one. Terminal only. Such a handoff, resumed by hand, does not start with its open questions either.",
       "default": false
     },
     "maxAutoSessions": {

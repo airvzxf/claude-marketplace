@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="2.1.0"
+readonly VERSION="2.1.1"
 readonly BASE_DIR="${CLAUDE_USAGE_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/claude-usage}"
 readonly CONF_FILE="${CLAUDE_USAGE_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/claude-usage/accounts}"
 readonly ACCOUNTS_STORE="${CLAUDE_ACCOUNTS_DIR:-${HOME}/.local/share/claude-accounts}"
@@ -227,13 +227,17 @@ claude_token() {
   fi
 }
 
+claude_run_active() {
+  (cd "${RUN_DIR}" && timeout 120 claude "$@" </dev/null 2>>"${CLAUDE_ERR}")
+}
+
 # Run claude with "$@" for the account: on the host if it is the active one, else in Podman
 # with the sandbox as HOME. stdout = claude's output; stderr goes to $CLAUDE_ERR.
 claude_run() {
   local bin rc=0
   if claude_is_active; then
-    (cd "${RUN_DIR}" && timeout 120 claude "$@" </dev/null 2>>"${CLAUDE_ERR}") || rc=$?
-    return "${rc}"
+    claude_run_active "$@"
+    return
   fi
   require_cmd podman
   bin=$(readlink -f "$(command -v claude)")
@@ -241,6 +245,13 @@ claude_run() {
   # One process per sandbox: two renewals at once would invalidate the refresh token.
   exec 8>"${DATA_DIR}/sandbox.lock"
   flock -w 300 8 || die "sandbox of '${ACCT}' is busy" 7
+  # A 'claude-account use' of this account may have held the lock: it is the active one now,
+  # and renewing it in the container would spend the refresh token of the open sessions.
+  if claude_is_active; then
+    exec 8>&-
+    claude_run_active "$@"
+    return
+  fi
   sandbox_sync_in
   timeout 180 podman run --rm --pull=missing --log-driver=none \
       -e HOME=/root -e DISABLE_AUTOUPDATER=1 -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \

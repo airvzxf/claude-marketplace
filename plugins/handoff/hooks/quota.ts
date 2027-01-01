@@ -21,8 +21,10 @@ export type Quota = {
   /** When this was worked out. */
   at: number
 }
-/** What a session was told about a window, and the closing point it reached there. */
-export type Mark = { session: string; account: string; window: Window; model: Level; person: boolean; closeAt?: number }
+/** A window, and how much of it was used at a time: what a wait needs of it. */
+export type Limit = Pick<Quota, 'window' | 'at'>
+/** What a session was told about a window, and the closing point it reached there; `isTold` stays, whatever takes `model` back. */
+export type Mark = { session: string; account: string; window: Window; model: Level; person: boolean; isTold?: true; closeAt?: number }
 
 /** Points of the 5-hour limit that closing a session takes. */
 export const DEFAULT_POINTS = 3
@@ -113,6 +115,19 @@ export function markOf (marks: Mark[], session: string, account: string, window:
   return mark
 }
 
+/**
+ * The window that a session was told about and that still counts at `now`, when it is of that account: not past its reset, nor
+ * followed by another of its kind. Of several, the one that resets later. Its level does not matter, as it falls by itself when
+ * other sessions stop.
+ */
+export function toldOf (marks: readonly Mark[], session: string, account: string, now: number): Limit | undefined {
+  const own = marks.filter(mark => mark.session === session && mark.account === account)
+  const [window] = own.filter(({ isTold, window: { kind, resetsAt = Infinity } }, i) =>
+    isTold && resetsAt > now && !own.slice(i + 1).some(later => later.window.kind === kind))
+    .map(mark => mark.window).sort((a, b) => (b.resetsAt ?? 0) - (a.resetsAt ?? 0))
+  return window && { window, at: now }
+}
+
 /** Level 2 stays for that session and window once reached, with the closing point of then. */
 export function kept (quota: Quota, mark: Mark): Quota & { mark: Mark } {
   if (quota.level === 2) mark.closeAt ??= quota.closeAt
@@ -121,7 +136,7 @@ export function kept (quota: Quota, mark: Mark): Quota & { mark: Mark } {
 
 const nameOf = (window: Window) => window.kind === WEEK ? 'weekly limit' : '5-hour limit'
 /** `5-hour limit is 86% used`: rounded down, so it never shows more than there is. */
-export const usedOf = ({ window }: Quota) => `${nameOf(window)} is ${Math.floor(window.percent)}% used`
+export const usedOf = ({ window }: Limit) => `${nameOf(window)} is ${Math.floor(window.percent)}% used`
 const openOf = ({ sessions }: Quota) => `${sessions} session${sessions === 1 ? '' : 's'} open here`
 
 /** `9 min`, `2 h 5 min` or `3 d 4 h`. */
@@ -132,7 +147,7 @@ function spell (ms: number): string {
   return hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`
 }
 /** `in 2 h 5 min (<ISO>)`; undefined without a reset time. */
-const resetOf = ({ window: { resetsAt }, at }: Quota) =>
+const resetOf = ({ window: { resetsAt }, at }: Limit) =>
   resetsAt === undefined ? undefined : `in ${spell(resetsAt - at)} (${new Date(resetsAt).toISOString()})`
 
 /** Until when: `At 85% (in ~9 min)`; rounded up, so it is never the percentage used. */
@@ -203,10 +218,10 @@ export const FORCED_RULE = 'Usage: the user chose to go on whatever the usage (`
   'finished step at once, when the user allows commits: the limit may cut this session at any moment.\n\n'
 
 /** Whether a hold can wait for the reset of the window, or it is too far: a look a minute after it still has to come in time. */
-const waitsForReset = ({ window: { resetsAt }, at }: Quota) => resetsAt !== undefined && resetsAt + 2 * MINUTE_MS < at + HOLD_MS
+const waitsForReset = ({ window: { resetsAt }, at }: Limit) => resetsAt !== undefined && resetsAt + 2 * MINUTE_MS < at + HOLD_MS
 
 /** The line that says that the next session waits; `handoff-watch` reads its start, and the time of the reset. */
-export const holdNote = (quota: Quota, path: string) =>
+export const holdNote = (quota: Limit, path: string) =>
   `Handoff ready. The ${usedOf(quota)}: the next session starts by itself ` +
   (waitsForReset(quota)
     ? `when it resets, ${resetOf(quota)}, or when you change account. `

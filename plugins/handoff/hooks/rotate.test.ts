@@ -253,16 +253,20 @@ test('work done in the turn of a notice stops, unless that turn wrote the handof
   expect(reason(facts({ turn: notice(150, { reason: 'error' }) }))).toBe('the turn ended with: error')
 })
 
-test('the same step again is no loop after the session was told of the usage: near a limit it waits, and else goes on', () => {
+test('the same step again is no loop after the session was told of the usage: it waits for that window, whatever its level now, and else goes on', () => {
   const quota: Quota = { window: { kind: 'five_hour', percent: 88, resetsAt: 900 }, level: 1, closeAt: 95, pace: 1, sessions: 1, at: 300 }
+  const told = { window: { kind: 'five_hour', percent: 87, resetsAt: 800 }, at: 300 }
   const same = (over: Partial<Facts>) => decide(facts({ previousStep: 'Task 3: add slugify.', ...over }))
-  expect(same({ quota, isWarned: true })).toEqual({ action: 'hold', path: '/h/1-aaaaaaaa.md', quota })
-  expect(same({ quota: { ...quota, level: 2 }, isWarned: true }).action).toBe('hold')
-  expect(same({ quota: { ...quota, level: 0 }, isWarned: true }).action).toBe('rotate')
-  expect(same({ isWarned: true }).action).toBe('rotate')
-  for (const level of [0, 1] as const) expect(same({ quota: { ...quota, level } })).toMatchObject({ action: 'stop', isCheckIn: true })
-  expect(same({ quota: { ...quota, window: { kind: 'five_hour', percent: 88 } }, isWarned: true })).toMatchObject({ action: 'stop', reason: 'the 5-hour limit is 88% used' })
-  expect(same({ quota, isWarned: true, draft: 'wait' })).toMatchObject({ action: 'stop', reason: 'there is text in the prompt box' })
-  // With another step it goes on near the limit, told or not.
-  for (const isWarned of [true, false]) expect(decide(facts({ quota, isWarned })).action).toBe('rotate')
+  for (const now of [undefined, { ...quota, level: 0 as const }, quota]) {
+    expect(same({ quota: now, isWarned: true, told })).toEqual({ action: 'hold', path: '/h/1-aaaaaaaa.md', quota: told })
+    expect(same({ quota: now, isWarned: true }).action).toBe('rotate')
+    expect(same({ quota: now })).toMatchObject({ action: 'stop', isCheckIn: true })
+    expect(same({ quota: now, isWarned: true, told: { ...told, window: { kind: 'five_hour', percent: 87 } } }))
+      .toMatchObject({ action: 'stop', reason: 'the 5-hour limit is 87% used' })
+    // With another step it goes on, told or not.
+    for (const isWarned of [true, false]) expect(decide(facts({ quota: now, isWarned, told })).action).toBe('rotate')
+  }
+  const spent = { ...quota, level: 2 as const }
+  for (const over of [{}, { isWarned: true }, { isWarned: true, told }]) expect(same({ quota: spent, ...over })).toMatchObject({ action: 'hold', quota: spent })
+  expect(same({ isWarned: true, told, draft: 'wait' })).toMatchObject({ action: 'stop', reason: 'there is text in the prompt box' })
 })

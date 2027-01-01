@@ -2,7 +2,7 @@
 // so it can be tested alone. Every doubt ends in "stop": the person then goes on by hand, as without this.
 
 import { section } from './guard'
-import { type Quota, usedOf } from './quota'
+import { type Limit, type Quota, usedOf } from './quota'
 
 /** A turn of the main loop: when its prompt entered, and how it ended. */
 export type Turn = {
@@ -33,8 +33,10 @@ export type Facts = {
   previousStep?: string
   /** How close the account is to a usage limit; undefined when it is not known. */
   quota?: Quota
-  /** Whether the session was told that it was close to one. */
+  /** Whether the session was told that it was close to a limit, whichever. */
   isWarned?: boolean
+  /** That limit, until it is reset or the login is of another account. */
+  told?: Limit
 }
 
 export type Decision =
@@ -44,7 +46,7 @@ export type Decision =
    * that it may do without them, whatever stopped the last one, or as its next step is the same as before.
    */
   | { action: 'stop'; path: string; reason: string; isCheckIn: boolean }
-  | { action: 'hold'; path: string; quota: Quota }
+  | { action: 'hold'; path: string; quota: Limit }
   | { action: 'rotate'; path: string; step: string }
 
 /** The header line `- Continue alone: yes | no (<why>)`; undefined when missing. */
@@ -151,10 +153,9 @@ export function decide (f: Facts): Decision {
   if (isSame && !isSpent && !f.isWarned) return stop('the next step is the same as in the previous handoff', true)
   if (f.rotations >= f.maxRotations) return stop(`${f.rotations} session(s) in a row without you`)
   if (f.draft.trim()) return stop('there is text in the prompt box')
-  // Near the limit, one more session on that step would not have room for it either.
-  if (f.quota && (isSpent || (isSame && f.quota.level === 1))) {
-    return f.quota.window.resetsAt === undefined ? stop(`the ${usedOf(f.quota)}`) : { action: 'hold', path: handoff.path, quota: f.quota }
-  }
+  // One more session on that step would be told the same, and each start costs.
+  const limit = isSpent ? f.quota : isSame ? f.told : undefined
+  if (limit) return limit.window.resetsAt === undefined ? stop(`the ${usedOf(limit)}`) : { action: 'hold', path: handoff.path, quota: limit }
   return { action: 'rotate', path: handoff.path, step }
 }
 

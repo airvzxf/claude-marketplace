@@ -11,8 +11,8 @@ import {
 } from './guard'
 import { droppedNote, droppedQuestions } from './questions'
 import {
-  type Account, CHANGED_NOTE, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Mark, markOf, MINUTE_MS,
-  paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, windowsOf
+  type Account, CHANGED_NOTE, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Limit, type Mark, markOf,
+  MINUTE_MS, paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule, sharesResets, toldOf, windowsOf
 } from './quota'
 import {
   closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
@@ -126,13 +126,11 @@ type QuotaGuard = {
   marks: Mark[]
   /** The sessions told to go on whatever the usage. */
   forced: Set<string>
-  /** The sessions told of a limit, by a note or by the text of the skill. */
-  warned: Set<string>
 }
 /** A handoff that waits for usage: for the reset of `quota`, unless `until` comes first. */
 type Hold = {
   path: string
-  quota: Quota
+  quota: Limit
   /** The last turn when its line was said: after another one, it is said again. */
   turn?: Turn
   account: string
@@ -212,8 +210,7 @@ export const register: Register = (on, options) => {
     looks: 0,
     recorded: 0,
     marks: [],
-    forced: new Set(),
-    warned: new Set()
+    forced: new Set()
   }
   const useBoxes = options?.useAgentBox === true
   const useBook = options?.factBook === true
@@ -505,8 +502,7 @@ async function notesForModel (
   const outdated = quota.marks.filter(mark => mark.session === e.session_id && mark.model > 0 && mark.account !== quota.login.id)
   for (const mark of outdated) Object.assign(mark, { model: 0, person: false }) // told again if the login goes back
   if (near) {
-    near.mark.model = near.level
-    quota.warned.add(e.session_id)
+    Object.assign(near.mark, { model: near.level, isTold: true })
     notes.push(quotaNote(near, Boolean(await $.env.get('AGENT_BOX')), alone.rotations > 0))
   } else if (outdated.length) notes.push(CHANGED_NOTE)
   return notes
@@ -797,9 +793,8 @@ async function usageRule ($: EngineInterface, quota: QuotaGuard, words: readonly
   const seen = await lookNow($, quota)
   const isUnattended = words.includes('unattended')
   if (seen?.level === 2 && !isUnattended) seen.mark.model = 2 // the refusal tells it
-  const rule = resumeRule(seen, isUnattended)
-  if (rule) quota.warned.add(id) // and not in the mark: the note of that level is still to come
-  return rule
+  if (seen?.level) seen.mark.isTold = true // and not its `model`: the note of that level is still to come
+  return resumeRule(seen, isUnattended)
 }
 
 /**
@@ -1019,8 +1014,8 @@ async function decision ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     .sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
   if (!mine) return { action: 'none' }
   const path = `${folder}/${mine.name}`
-  const seen = await lookNow($, quota)
-  const held = alone.hold?.quota
+  const now = await lookNow($, quota)
+  const marks = quota.forced.has(session) ? [] : quota.marks
   return decide({
     handoff: { path, mtimeMs: mine.mtimeMs, text: await $.fs.read(path) },
     turn: alone.turn,
@@ -1030,9 +1025,9 @@ async function decision ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     rotations: alone.rotations,
     maxRotations: alone.max,
     previousStep: alone.previousStep,
-    // A lower level ends no wait: see `hold`.
-    quota: held && seen && seen.level < held.level ? { ...held, at: seen.at } : seen,
-    isWarned: quota.warned.has(session) && !quota.forced.has(session)
+    quota: now,
+    isWarned: marks.some(mark => mark.session === session && mark.isTold),
+    told: toldOf(marks, session, await readLogin($, quota), await $.clock.now())
   })
 }
 
@@ -1090,7 +1085,7 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
  * Says that the next session waits for usage, and looks once a minute whether it still has to. Not at the level: with the
  * sessions stopped the pace falls and the closing point goes up, so all of them would start again right away.
  */
-async function hold ($: EngineInterface, alone: Alone, quota: QuotaGuard, what: { path: string; quota: Quota }): Promise<void> {
+async function hold ($: EngineInterface, alone: Alone, quota: QuotaGuard, what: { path: string; quota: Limit }): Promise<void> {
   const held: Hold = { path: what.path, quota: what.quota, turn: alone.turn, account: quota.login.id, until: what.quota.at + HOLD_MS }
   alone.hold = held
   held.timer = $.clock.every(MINUTE_MS, () => {
@@ -1112,12 +1107,13 @@ async function lookAtHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
   held.account ||= account // it could not be read before
   // First: a machine that slept past it has nobody waiting for this.
   if (now >= held.until) return tell($, alone, { path: held.path, reason: `it waited ${HOLD_MS / 3_600_000} h for the usage limit` })
-  const { resetsAt } = held.quota.window
-  if (account !== held.account || (resetsAt !== undefined && now >= resetsAt + MINUTE_MS)) {
+  const { resetsAt = Infinity } = held.quota.window
+  const isSaidAgain = alone.turn !== held.turn
+  if (account !== held.account || now >= resetsAt + (isSaidAgain ? 0 : MINUTE_MS)) { // past its reset there is no line to say
     endHold(alone)
     alone.previousStep = undefined // the session closed for the usage: the same step again is no loop
     alone.idle.isDecided = false
-  } else if (alone.turn === held.turn) return
+  } else if (!isSaidAgain) return
   await consider($, alone, quota)
 }
 

@@ -1370,7 +1370,7 @@ function byHand (options: Record<string, unknown>, clock?: MockClock) {
   register(((event: string, ...rest: unknown[]) => { (hooks[event] ??= []).push(rest.at(-1) as Hook) }) as never, options as never)
   const files: Record<string, string> = { [LOGIN]: login('a-1'), [PATH]: HANDOFF }
   const env: Record<string, string> = { HOME: '/home/me', XDG_STATE_HOME: '/state' }
-  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50), pause: () => {}, loading: async () => {} }
+  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50) as SessionRateLimit[], pause: () => {}, loading: async () => {} }
   const [runs, logs]: [string[], string[]] = [[], []]
   /** When each file was last written, and the answers of the next runs of a command that fail. */
   const [times, refusals]: [Record<string, number>, Error[]] = [{}, []]
@@ -2360,10 +2360,13 @@ function chain (on: On, options: Record<string, unknown> = {}) {
   const clock = mock.clock(on, { now: NOW })
   const h = byHand({ ...alone.options, showReport: false, ...options }, clock)
   let resetsAt = ''
-  const reach = async (percent: number, minutes = 125) => {
-    resetsAt = new Date(clock.now() + minutes * MIN).toISOString()
-    h.world.rateLimits = used(percent, resetsAt)
+  const read = async (limits: SessionRateLimit[]) => {
+    h.world.rateLimits = limits
     await h.fire('session.measure', { changed: ['rateLimits'] })
+  }
+  const reach = (percent: number, minutes = 125) => {
+    resetsAt = new Date(clock.now() + minutes * MIN).toISOString()
+    return read(used(percent, resetsAt))
   }
   const note = async () => (await h.fire('classic.PostToolUse', { tool_name: 'Read', tool_input: {}, session_id: h.world.id })).additionalContext ?? []
   const skill = async (args: string) => {
@@ -2406,7 +2409,19 @@ function chain (on: On, options: Record<string, unknown> = {}) {
     h.files[LOGIN] = login(id)
     h.times[LOGIN] = (h.times[LOGIN] ?? NOW) + 1 // it is read again only when it changed
   }
-  return { ...h, clock, reach, note, skill, writes, notice, ends, begin, signIn, resetsAt: () => resetsAt }
+  /** Five more sessions are open until the function that it answers closes them: the level falls by itself to none. */
+  const crowd = () => {
+    const paths = [11, 12, 13, 14, 15].map(pid => {
+      open(h.files, pid)
+      return `/home/me/.claude/sessions/${pid}.json`
+    })
+    return async () => {
+      for (const path of paths) delete h.files[path]
+      await clock.advance(2 * MIN) // they are counted once a minute
+      expect(await skill(' /h/1.md unattended')).not.toContain('% used')
+    }
+  }
+  return { ...h, clock, read, reach, note, skill, writes, notice, ends, begin, signIn, crowd, resetsAt: () => resetsAt }
 }
 const SAME = 'the next step is the same as in the previous handoff'
 
@@ -2453,18 +2468,124 @@ test('usage: that wait ends with another account, whatever that one has left', a
   expect(w.runs.length).toBe(2)
 })
 
-test('usage: what a session was told counts for all of it, whatever the account and the window of then', async (_, on) => {
+for (const how of ['by the note', 'by the skill']) {
+  test(`usage: a session told of it ${how} waits for that reset, or for another account, also when the level fell by itself before it closed`, async (_, on) => {
+    for (const ending of ['the reset', 'another account']) {
+      const w = chain(on)
+      const leave = w.crowd()
+      await w.begin()
+      await w.reach(70)
+      if (how === 'by the note') expect((await w.note())[0]).toContain('70% used')
+      else expect(await w.skill(' /h/1.md unattended')).toContain('70% used')
+      await leave()
+      await w.ends('Task 2.')
+      await w.clock.advance(20_000)
+      const line = `Handoff ready. The 5-hour limit is 70% used: the next session starts by itself when it resets, in 2 h 3 min (${w.resetsAt()}), or when you change account.`
+      expect([ending, w.runs.length, ...w.logs]).toEqual([ending, 1, expect.stringContaining(line)])
+      if (ending === 'the reset') {
+        await w.clock.set(Date.parse(w.resetsAt()) + 50_000)
+        expect(w.runs.length).toBe(1)
+      } else w.signIn('b-2')
+      await w.clock.advance(MIN + 10_000)
+      expect([ending, w.runs.length, w.logs.length]).toEqual([ending, 2, 1])
+    }
+  })
+}
+
+test('usage: it waits for the window that the session was told about, also when another one is closer to its limit, or when that one left the reading', async (_, on) => {
+  for (const isThere of [true, false]) {
+    const w = chain(on)
+    await w.begin()
+    await w.reach(91)
+    await w.note()
+    await w.read([...isThere ? used(91, w.resetsAt()) : [], ...weekly(98)])
+    await w.ends('Task 2.')
+    await w.clock.advance(20_000)
+    expect([isThere, w.runs.length, ...w.logs]).toEqual([isThere, 1, expect.stringContaining('The 5-hour limit is 91% used: the next session starts by itself when it resets')])
+    await w.clock.set(Date.parse(w.resetsAt()) + 2 * MIN)
+    expect([isThere, w.runs.length]).toEqual([isThere, 2])
+  }
+})
+
+test('usage: of two windows that it was told about, the one that resets later counts', async (_, on) => {
+  const w = chain(on)
+  await w.begin()
+  await w.reach(91)
+  await w.note()
+  await w.read([...used(91, w.resetsAt()), ...weekly(98)])
+  expect((await w.note())[0]).toContain('weekly limit is 98% used')
+  await w.ends('Task 2.')
+  expect(w.logs).toEqual([expect.stringContaining('The weekly limit is 98% used: the next session starts by itself only if you change account')])
+})
+
+test('usage: a window that is told without the time of its reset stops, also when the level fell by itself', async (_, on) => {
+  const w = chain(on)
+  const leave = w.crowd()
+  await w.begin()
+  await w.read([{ kind: 'five_hour', percentUsed: 70 }])
+  expect((await w.note())[0]).toContain('70% used')
+  await leave()
+  await w.ends('Task 2.')
+  await w.clock.advance(20_000)
+  expect([w.runs.length, ...w.logs]).toEqual([1, expect.stringContaining('waiting for you: the 5-hour limit is 70% used.')])
+})
+
+test('usage: what a session was told counts for that account, and with one that it was not told about it goes on at once', async (_, on) => {
+  for (const [last, isTold, waits] of [['b-2', false, undefined], ['b-2', true, '92%'], ['a-1', true, '91%']] as const) {
+    const w = chain(on)
+    await w.begin()
+    await w.reach(91)
+    await w.note()
+    const before = w.world.rateLimits
+    w.signIn('b-2')
+    await w.clock.advance(1000)
+    await w.reach(92, 200)
+    if (isTold) expect((await w.note())[0]).toContain('92% used')
+    if (last === 'a-1') {
+      w.signIn('a-1')
+      await w.read(before)
+    }
+    await w.ends('Task 2.')
+    await w.clock.advance(20_000)
+    expect([last, isTold, w.runs.length, ...w.logs]).toEqual([last, isTold, waits ? 1 : 2, ...waits ? [expect.stringContaining(`Handoff ready. The 5-hour limit is ${waits} used`)] : []])
+  }
+})
+
+test('usage: with the login of another account and no reading of it, nor of the one before, it goes on at once', async (_, on) => {
   const w = chain(on)
   await w.begin()
   await w.reach(91)
   await w.note()
   w.signIn('b-2')
-  await w.clock.advance(1000)
-  await w.reach(92, 200)
+  w.world.rateLimits = []
   await w.ends('Task 2.')
-  await w.clock.advance(20_000)
-  expect(w.runs.length).toBe(1)
-  expect(w.logs).toEqual([expect.stringContaining('Handoff ready. The 5-hour limit is 92% used')])
+  await w.clock.advance(5000)
+  expect([w.runs.length, ...w.logs]).toEqual([2])
+})
+
+test('usage: with the window that it was told about over, and nothing known of the next one, it goes on at once', async (_, on) => {
+  const w = chain(on)
+  await w.begin()
+  await w.reach(91, 30)
+  await w.note()
+  await w.clock.advance(30 * MIN)
+  await w.ends('Task 2.')
+  await w.clock.advance(5000)
+  expect([w.runs.length, ...w.logs]).toEqual([2])
+})
+
+test('notice: a wait whose window is over when its turn ends is no loop, also in a session that was told nothing', async (_, on) => {
+  const w = chain(on)
+  await w.begin()
+  await w.skill(' /h/1.md --forced')
+  await w.reach(96)
+  await w.ends('Task 2.')
+  expect(w.logs).toEqual([expect.stringContaining('Handoff ready. The 5-hour limit is 96% used')])
+  await w.clock.set(Date.parse(w.resetsAt()) + 20_000)
+  await w.notice()
+  await w.clock.advance(2 * MIN)
+  expect(w.runs.length).toBe(2)
+  expect(w.logs.filter(line => line.includes('waiting for you'))).toEqual([])
 })
 
 test('usage: with the limit reset, or another account, by the time it closes, it goes on at once, and then the same step is a loop', async (_, on) => {

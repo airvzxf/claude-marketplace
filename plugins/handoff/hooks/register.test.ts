@@ -59,7 +59,7 @@ function world (
     return { value: files?.[e.path] ?? '# Ship the guard\n\n- Date: today\n' }
   })
   // No settings hook beneath: each classic event answers nothing of its own.
-  for (const event of ['PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'Stop', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
+  for (const event of ['PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'Stop', 'StopFailure', 'SessionStart'] as const) on(`classic.${event}`, () => ({}))
   on('skill.prompt', (_, e) => ({ text: e.text }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
   return logs
@@ -1371,7 +1371,7 @@ function byHand (options: Record<string, unknown>, clock?: MockClock) {
   const files: Record<string, string> = { [LOGIN]: login('a-1'), [PATH]: HANDOFF }
   const env: Record<string, string> = { HOME: '/home/me', XDG_STATE_HOME: '/state' }
   const world = { id: 'aaaaaaaa-0000', rateLimits: used(50) as SessionRateLimit[], pause: () => {}, loading: async () => {}, reading: async () => {} }
-  const [runs, logs]: [string[], string[]] = [[], []]
+  const [runs, logs, toasts]: [string[], string[], string[]] = [[], [], []]
   /** When each file was last written, and the answers of the next runs of a command that fail. */
   const [times, refusals]: [Record<string, number>, Error[]] = [{}, []]
   let answer = (_: string) => {}
@@ -1416,7 +1416,7 @@ function byHand (options: Record<string, unknown>, clock?: MockClock) {
         answer(text)
       },
       notify: async () => {},
-      toast: () => {}
+      toast: (text: string) => { toasts.push(text) }
     }
   }
   const fire = (event: string, e: object = {}, below: object = {}): Promise<any> =>
@@ -1426,7 +1426,7 @@ function byHand (options: Record<string, unknown>, clock?: MockClock) {
     await fire('prompt.submit', { origin: { kind } })
     return (await fire('classic.UserPromptSubmit', { prompt: 'go', session_id: world.id })).additionalContext ?? []
   }
-  return { world, files, opened, fire, enter, runs, logs, times, refusals, timers }
+  return { world, files, opened, fire, enter, runs, logs, toasts, times, refusals, timers }
 }
 /** The timers of the engine, on the clock of a test; `alive` has those that did not end. */
 function timersOf (clock: MockClock, alive = new Set<object>()) {
@@ -1841,17 +1841,18 @@ const ID = 'aaaaaaaa-0000'
 const said = (w: Idle) => w.logs.filter(line => line.startsWith('Handoff ready'))
 const waitsForYou = (why: string, path = PATH) => `Handoff ready, waiting for you: ${why}. ${path}`
 const DONE_AFTER = waitsForYou('work was done after the handoff was written')
-/** The last response used that much of the 5-hour limit, which resets 125 minutes later. */
-const spend = (w: Idle, percent: number) => { w.context.rateLimits = used(percent, new Date(w.clock.now() + 125 * MIN).toISOString()) }
+/** The last response used that much of the 5-hour limit, which resets that many minutes later. */
+const spend = (w: Idle, percent: number, minutes = 125) => { w.context.rateLimits = used(percent, new Date(w.clock.now() + minutes * MIN).toISOString()) }
 /** The session writes its handoff now, in that file. */
 function write (w: Idle, path = PATH, text = HANDOFF) {
   w.files[path] = text
   w.ages[path.slice(FOLDER.length + 1)] = NOW - w.clock.now()
 }
-/** A turn ends, with that much background work alive; after an answer alone do the Stop hooks run. */
-async function endTurn ($: any, { turnId = 't1', reason = 'answer', background = 0, isIdle = true } = {}) {
+/** A turn ends, with that much background work alive; after an answer alone do the Stop hooks run, and after an API `error` those of a failure. */
+async function endTurn ($: any, { turnId = 't1', reason = 'answer', error = '', background = 0, isIdle = true } = {}) {
   await arrive($)
   if (reason === 'answer') await $.classic.Stop({ stop_hook_active: false, session_id: ID, background_tasks: Array(background).fill({}) })
+  if (error) await $.classic.StopFailure({ error, session_id: ID })
   await $.turn.complete({ turnId, answer: 'done', durationMs: 1, isAborted: reason === 'aborted', reason })
   if (isIdle) await $.session.state({ status: 'idle' })
 }
@@ -1911,7 +1912,7 @@ for (const [kind, isMeta] of [['task-notification', false], ['peer', false], ['p
   })
 }
 
-for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'scheduled-trigger', 'auto-continuation', 'coordinator', 'slack-ping', 'projects-relay', 'unclassified', 'none']) {
+for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'scheduled-trigger', 'coordinator', 'slack-ping', 'projects-relay', 'unclassified', 'none']) {
   test(`notice: ${kind === 'none' ? 'a turn without a prompt' : `a prompt of kind ${kind}${kind === 'unclassified' ? ' without `isMeta`' : ''}`} is no notice, and stops both`, alone, async ($, on) => {
     const w = idleWorld(on)
     for (const [percent, hasTurn] of MOMENTS) {
@@ -2357,6 +2358,255 @@ test('notice: in another session of the terminal it starts nothing with an old h
   expect(w.calls).toEqual([])
 })
 
+/** How a turn ends that a usage limit cuts. */
+const CUT = { reason: 'error', error: 'rate_limit' }
+/**
+ * Claude Code goes on by itself with this conversation, as there is usage again: what the engine tells, in its order, and whether the
+ * prompt entered. Without `isBusy`, as a burst of states may be told as its last one, nothing but the prompt is.
+ */
+async function goesOn ($: any, w: Idle, { isBusy = true, turnId = undefined as string | undefined } = {}): Promise<'dropped' | 'entered'> {
+  if (isBusy) await $.session.state({ status: 'busy' })
+  const { drop } = await $.prompt.submit(message('auto-continuation', true, turnId))
+  if (drop !== undefined) expect(drop).toContain('the next session')
+  else if (!turnId) {
+    await $.turn.start({ text: 'x', turnId: 'c1' })
+    await w.clock.advance(500)
+    await endTurn($, { turnId: 'c1' })
+  }
+  if (isBusy && !turnId) await $.session.state({ status: 'idle' })
+  return drop === undefined ? 'entered' : 'dropped'
+}
+/** The line of a wait for the 5-hour limit. */
+const WAITS = expect.stringMatching(/^Handoff ready\. The 5-hour limit is 96% used: the next session starts by itself when it resets, in \d+ min \(/)
+
+for (const [what, end] of [['after its turn ended', {}], ['whose turn that limit cut after it was written', CUT]] as const) {
+  test(`reset: a handoff ${what} waits, and once Claude Code says that there is usage it goes on, right then and once, and the old conversation does not`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    for (const isBusy of [true, false]) {
+      w.calls.length = w.logs.length = 0
+      spend(w, 96, 10)
+      const reset = w.clock.now() + 10 * MIN
+      await works($, w, end)
+      expect([isBusy, ...said(w)]).toEqual([isBusy, WAITS])
+      await w.clock.set(reset + 20_000)
+      expect([isBusy, ...w.calls]).toEqual([isBusy])
+      expect([isBusy, await goesOn($, w, { isBusy })]).toEqual([isBusy, 'dropped'])
+      await w.clock.advance(2900)
+      expect([isBusy, ...w.calls]).toEqual([isBusy])
+      await w.clock.advance(200)
+      expect([isBusy, ...w.calls]).toEqual([isBusy, 'load'])
+      await w.clock.advance(20 * MIN)
+      expect([isBusy, ...w.calls]).toEqual([isBusy, 'load'])
+    }
+  })
+}
+
+test('reset: a handoff whose turn a usage limit cut goes on by itself too, a minute after the reset or with another account', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn })
+  for (const ending of ['the reset', 'another account']) {
+    w.calls.length = w.logs.length = 0
+    w.files[LOGIN] = login('a-1')
+    spend(w, 96, 10)
+    const reset = w.clock.now() + 10 * MIN
+    await works($, w, CUT)
+    expect([ending, ...said(w)]).toEqual([ending, WAITS])
+    if (ending === 'the reset') await w.clock.set(reset + 50_000)
+    else {
+      await w.clock.advance(5 * MIN)
+      w.files[LOGIN] = login('b-2')
+    }
+    expect([ending, ...w.calls]).toEqual([ending])
+    await w.clock.advance(MIN + 10_000)
+    expect([ending, ...w.calls]).toEqual([ending, 'load'])
+  }
+})
+
+test('reset: any other error, or the limit of a subagent, stops as ever', alone, async ($, on) => {
+  const w = idleWorld(on)
+  spend(w, 96, 10)
+  const stops = waitsForYou('the turn ended with: error')
+  for (const error of ['', 'overloaded', 'server_error', 'unknown', 'billing_error']) {
+    w.logs.length = 0
+    await works($, w, { reason: 'error', error })
+    expect([error, ...said(w)]).toEqual([error, stops])
+  }
+  w.logs.length = 0
+  await works($, w, { isIdle: false })
+  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1' })
+  await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'error' })
+  await $.session.state({ status: 'idle' })
+  expect(said(w)).toEqual([stops])
+  // Nobody goes on from there, and Claude Code neither.
+  w.logs.length = 0
+  await w.clock.advance(11 * MIN)
+  expect(await goesOn($, w)).toBe('dropped')
+  await w.clock.advance(20_000)
+  expect([...w.calls, ...said(w)]).toEqual([])
+})
+
+test('reset: a turn that did something after the handoff and was then cut did not close: the person hears it, and the old conversation goes on', alone, async ($, on) => {
+  const w = idleWorld(on)
+  /** The turn goes on for a second after the handoff with a call of that tool. */
+  const acts = async (tool: string, file_path = '/work/app/a.py') => {
+    w.logs.length = w.calls.length = 0
+    spend(w, 96, 10)
+    await $.prompt.submit(message('composer'))
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await w.clock.advance(1000)
+    write(w)
+    await w.clock.advance(1000)
+    await $.tool.call({ tool, command: 'ls', file_path } as never)
+    await endTurn($, CUT)
+    const lines = said(w)
+    await w.clock.advance(10 * MIN)
+    const how = await goesOn($, w)
+    await w.clock.advance(20_000)
+    return [...lines, how, ...w.calls]
+  }
+  for (const tool of ['Bash', 'Edit', 'SendMessage']) expect([tool, ...await acts(tool)]).toEqual([tool, DONE_AFTER, 'entered'])
+  // It only read, or it was still at its handoff.
+  expect(await acts('Read')).toEqual([WAITS, 'dropped', 'load'])
+  expect(await acts('Write', PATH)).toEqual([WAITS, 'dropped', 'load'])
+})
+
+for (const [why, { text = HANDOFF, draft = '', background = 0 }] of [
+  ['Q1: the license', { text: HANDOFF.replace('yes', 'no (Q1: the license)') }],
+  ['you look first at what was finished: "the intro", ~/intro.mp4', { text: looking('at "the intro", ~/intro.mp4') }],
+  ['the next step depends on an open question', { text: HANDOFF.replace('Task 2.', 'After Q1: publish.') }],
+  ['the next step is not part of what you asked for', { text: HANDOFF.replace('- Continue', '- Next step serves: nothing\n- Continue') }],
+  ['there is text in the prompt box', { draft: 'wait' }],
+  ['2 background task(s) still running', { background: 2 }]
+] as [string, { text?: string; draft?: string; background?: number }][]) {
+  test(`reset: a handoff that waits for the person waits, and neither it nor the old conversation goes on: ${why}`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    for (const end of background ? [{ background }] : [{}, CUT]) {
+      w.logs.length = 0
+      spend(w, 96, 10)
+      w.now.draft = draft
+      await works($, w, { ...end, text })
+      expect(said(w)).toEqual([waitsForYou(why)])
+      w.now.draft = ''
+      await w.clock.advance(11 * MIN)
+      for (const isBusy of [true, false]) expect(await goesOn($, w, { isBusy })).toBe('dropped')
+      await w.clock.advance(20 * MIN)
+      expect([...w.calls, ...said(w)]).toEqual([waitsForYou(why)])
+    }
+  })
+}
+
+test('reset: after the last session that it may start alone, neither the handoff nor the old conversation goes on', { options: { ...alone.options, maxAutoSessions: 0 } }, async ($, on) => {
+  const w = idleWorld(on)
+  spend(w, 96, 10)
+  await works($, w)
+  await w.clock.advance(11 * MIN)
+  expect(await goesOn($, w)).toBe('dropped')
+  await w.clock.advance(20 * MIN)
+  expect([...w.calls, ...said(w)]).toEqual([waitsForYou('0 session(s) in a row without you')])
+})
+
+test('reset: without a handoff to go on from, or with one that was left behind, the old conversation goes on as ever', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const claimed = PATH.replace(FOLDER, `${FOLDER}/archive`).replace('.md', '.claimed-bbbbbbbb.md')
+  for (const [what, run] of [
+    ['none was written', async () => { delete w.files[PATH] }],
+    ['another session claimed it', async () => { delete w.files[PATH]; w.files[claimed] = HANDOFF }],
+    ['a file was edited', () => after($, 'Edit', { tool_input: { file_path: '/work/app/a.py' } })],
+    ['a notice had it do something', () => notice($, w, { during: () => act($, 'Bash') })],
+    ['the person interrupted a notice', () => notice($, w, { reason: 'aborted' })],
+    ['the person wrote', () => $.prompt.submit(message('composer'))],
+    ['the person went on', async () => {
+      await $.prompt.submit(message('composer'))
+      await $.turn.start({ text: 'go', turnId: 't2' })
+      await endTurn($, { turnId: 't2', ...CUT })
+    }],
+    ['a turn that nobody knows who opened went on', async () => {
+      await $.turn.start({ text: '', turnId: 't2' })
+      await endTurn($, { turnId: 't2', ...CUT })
+    }]
+  ] as [string, () => Promise<unknown>][]) {
+    w.calls.length = 0
+    spend(w, 96, 10)
+    await works($, w)
+    await w.clock.advance(1000)
+    await run()
+    await w.clock.advance(10 * MIN - 62_000)
+    expect([what, await goesOn($, w)]).toEqual([what, 'entered'])
+    await w.clock.advance(20 * MIN)
+    expect([what, ...w.calls]).toEqual([what])
+  }
+  // Nor did a turn close that the person interrupted, or that still goes on.
+  await works($, w, { reason: 'aborted' })
+  expect(await goesOn($, w)).toBe('entered')
+  await works($, w, { isIdle: false })
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  write(w)
+  expect(await goesOn($, w, { turnId: 't2' })).toBe('entered')
+})
+
+test('reset: off by default, the old conversation goes on', async ($, on) => {
+  const w = idleWorld(on)
+  spend(w, 96, 10)
+  await works($, w)
+  await w.clock.advance(11 * MIN)
+  expect(await goesOn($, w)).toBe('entered')
+  await w.clock.advance(20 * MIN)
+  expect([...w.calls, ...said(w)]).toEqual([])
+})
+
+test('reset: what a person writes enters before, during and after it, and keeps the session', alone, async ($, on) => {
+  const w = idleWorld(on)
+  for (const kind of ['composer', 'bridge', 'channel']) {
+    const person = async () => expect((await $.prompt.submit(message(kind))).drop).toBeUndefined()
+    for (const [when, how, run] of [
+      ['before', 'entered', async () => { await person(); return goesOn($, w) }],
+      ['while it is decided on', 'entered', async () => {
+        w.now.reading = async () => {
+          w.now.reading = async () => {}
+          await person()
+        }
+        return goesOn($, w)
+      }],
+      ['in the pause', 'dropped', async () => {
+        const how = await goesOn($, w)
+        await w.clock.advance(2000)
+        await person()
+        return how
+      }]
+    ] as const) {
+      spend(w, 96, 10)
+      await works($, w)
+      await w.clock.advance(10 * MIN - 50_000)
+      expect([kind, when, await run()]).toEqual([kind, when, how])
+      await w.clock.advance(20 * MIN)
+      expect([kind, when, ...w.calls]).toEqual([kind, when])
+    }
+  }
+})
+
+test('reset: in the turn of a notice it does not enter either, and the handoff goes on when that turn ends, unless it did something', alone, async ($, on) => {
+  const w = idleWorld(on)
+  for (const turnId of ['n1', undefined]) {
+    for (const hasActed of [false, true]) {
+      w.calls.length = w.logs.length = 0
+      spend(w, 96, 10)
+      const reset = w.clock.now() + 10 * MIN
+      await works($, w, CUT)
+      await w.clock.set(reset - 10_000)
+      await notice($, w, { ms: 20_000, during: async () => {
+        expect((await $.prompt.submit(message('auto-continuation', true, turnId))).drop).toContain('the next session')
+        await w.clock.advance(5000)
+        if (hasActed) await act($, 'Bash')
+      } })
+      expect([turnId, hasActed, ...w.calls]).toEqual([turnId, hasActed])
+      await w.clock.advance(3100)
+      expect([turnId, hasActed, ...w.calls]).toEqual([turnId, hasActed, ...hasActed ? [] : ['load']])
+      await w.clock.advance(20 * MIN)
+      expect([turnId, hasActed, ...w.calls]).toEqual([turnId, hasActed, ...hasActed ? [] : ['load']])
+      if (hasActed) expect(said(w)).toEqual([WAITS, DONE_AFTER])
+    }
+  }
+})
+
 /**
  * Sessions that go on one after another, on the clock of the test: `ends` is the turn in which the open one writes its handoff, with
  * that next step, at that much of the 5-hour limit; `tell` says to it how much that is before, as a note or as the text of the skill.
@@ -2394,14 +2644,23 @@ function chain (on: On, options: Record<string, unknown> = {}) {
     await h.fire('session.state', { status: 'idle' })
     await clock.settle()
   }
-  const ends = async (step: string) => {
+  const ends = async (step: string, { reason = 'answer', error = '' } = {}) => {
     await h.fire('turn.start', { turnId: 't' })
     await clock.advance(1000)
     writes(step)
     await clock.advance(1000)
-    await h.fire('turn.complete', { reason: 'answer' })
+    if (error) await h.fire('classic.StopFailure', { error })
+    await h.fire('turn.complete', { reason })
     await h.fire('session.state', { status: 'idle' })
     await clock.settle()
+  }
+  /** Claude Code goes on by itself with this conversation, as in `goesOn`: whether the prompt entered. */
+  const continues = async (isBusy = true): Promise<'dropped' | 'entered'> => {
+    if (isBusy) await h.fire('session.state', { status: 'busy' })
+    const { drop } = await h.fire('prompt.submit', message('auto-continuation', true))
+    if (isBusy) await h.fire('session.state', { status: 'idle' })
+    await clock.settle()
+    return drop === undefined ? 'entered' : 'dropped'
   }
   /** The first session goes on to the second one, which has the same next step; what that one uses says nothing of the pace of the first. */
   const begin = async () => {
@@ -2439,7 +2698,7 @@ function chain (on: On, options: Record<string, unknown> = {}) {
     })
     return { reached, free: async () => { free(); await clock.settle() } }
   }
-  return { ...h, clock, read, reach, note, skill, writes, notice, ends, begin, signIn, crowd, halt, resetsAt: () => resetsAt }
+  return { ...h, clock, read, reach, note, skill, writes, notice, ends, continues, begin, signIn, crowd, halt, resetsAt: () => resetsAt }
 }
 const SAME = 'the next step is the same as in the previous handoff'
 
@@ -2786,6 +3045,216 @@ for (const isSpent of [true, false]) {
     expect([w.runs.length, w.timers.size, ...w.logs]).toEqual([0, 0, ...lines])
   })
 }
+
+for (const end of [{}, CUT]) {
+  const what = end === CUT ? 'cut by the limit' : 'that ended'
+  test(`reset: after a turn ${what}, one next session opens, whatever was going on when Claude Code went on by itself`, async (_, on) => {
+    for (const isBusy of [true, false]) {
+      for (const [when, run] of [
+        ['the handoff was being decided on', async w => {
+          const look = w.halt()
+          const turn = w.ends('Task 2.', end)
+          await look.reached
+          const how = await w.continues(isBusy)
+          await look.free()
+          await turn
+          return how
+        }],
+        ['the minute look was on its way', async w => {
+          await w.ends('Task 2.', end)
+          await w.clock.set(Date.parse(w.resetsAt()) + 50_000)
+          const look = w.halt()
+          await w.clock.advance(MIN)
+          await look.reached
+          const how = await w.continues(isBusy)
+          await look.free()
+          return how
+        }],
+        ['the pause had begun', async w => {
+          await w.ends('Task 2.', end)
+          await w.clock.set(Date.parse(w.resetsAt()) + MIN)
+          while (w.timers.size && !w.toasts.length) await w.clock.advance(1000)
+          await w.clock.advance(1000)
+          return w.continues(isBusy)
+        }],
+        ['the pause had ended, and the session was about to be cleared', async w => {
+          await w.ends('Task 2.', end)
+          await w.clock.set(Date.parse(w.resetsAt()) + MIN)
+          while (!w.toasts.length) await w.clock.advance(1000)
+          const look = w.halt()
+          await w.clock.advance(3000)
+          await look.reached
+          const how = await w.continues(isBusy)
+          await look.free()
+          return how
+        }],
+        ['it had done so a second before', async w => {
+          await w.ends('Task 2.', end)
+          await w.clock.set(Date.parse(w.resetsAt()) + 20_000)
+          await w.continues(isBusy)
+          await w.clock.advance(1000)
+          return w.continues(isBusy)
+        }],
+        ['it did so twice at once', async w => {
+          await w.ends('Task 2.', end)
+          await w.clock.set(Date.parse(w.resetsAt()) + 20_000)
+          const both = await Promise.all([w.continues(isBusy), w.continues(isBusy)])
+          return both[0] === both[1] ? both[0] : 'entered'
+        }]
+      ] as [string, (w: ReturnType<typeof chain>) => Promise<string>][]) {
+        const at = `${when}, ${isBusy ? 'with' : 'without'} its states`
+        const w = chain(on)
+        await w.reach(96, 10)
+        expect([at, await run(w), w.timers.size]).toEqual([at, 'dropped', 1])
+        await w.clock.advance(3100)
+        expect([at, w.runs.length, w.timers.size]).toEqual([at, 1, 0])
+        await w.clock.advance(20 * MIN)
+        expect([at, w.runs.length, w.timers.size, ...w.logs.filter(line => line.includes('waiting for you'))]).toEqual([at, 1, 0])
+      }
+    }
+  })
+}
+
+test('reset: a change of account at the same time opens one next session too, whatever that account had left', async (_, on) => {
+  for (const isBusy of [true, false]) {
+    const w = chain(on)
+    w.signIn('b-2')
+    await w.reach(97, 30)
+    w.signIn('a-1')
+    await w.clock.advance(1000)
+    await w.reach(96, 10)
+    await w.ends('Task 2.')
+    await w.clock.advance(10 * MIN + 30_000)
+    w.signIn('b-2')
+    expect([isBusy, await w.continues(isBusy)]).toEqual([isBusy, 'dropped'])
+    await w.clock.advance(3100)
+    expect([isBusy, w.runs.length, w.logs.length]).toEqual([isBusy, 1, 1])
+    await w.clock.advance(20 * MIN)
+    expect([isBusy, w.runs.length, w.timers.size, w.logs.length]).toEqual([isBusy, 1, 0, 1])
+  }
+})
+
+test('reset: usage that is back before the reset counts at once, and the next session is not told of the one before', async (_, on) => {
+  for (const end of [{}, CUT]) {
+    const w = chain(on)
+    await w.reach(100, 30)
+    expect(await w.skill(' /h/1.md unattended')).toContain('100% used')
+    await w.ends('Task 2.', end)
+    await w.clock.advance(10 * MIN + 30_000)
+    expect(await w.continues()).toBe('dropped')
+    await w.clock.advance(3100)
+    expect([w.runs.length, w.logs.length]).toEqual([1, 1])
+    expect(await w.skill(' /h/1.md unattended')).not.toContain('% used')
+    // What comes from then on counts.
+    await w.reach(97, 60)
+    expect(await w.skill(' /h/1.md unattended')).toContain('97% used')
+  }
+})
+
+test('reset: with another window that leaves nothing to start with, the next session still waits for that one', async (_, on) => {
+  const w = chain(on)
+  const reset = new Date(w.clock.now() + 10 * MIN).toISOString()
+  await w.read([...used(100, reset), ...weekly(99)])
+  await w.ends('Task 2.', CUT)
+  await w.clock.set(Date.parse(reset) + 20_000)
+  expect(await w.continues()).toBe('dropped')
+  await w.clock.advance(20 * MIN)
+  expect([w.runs.length, w.timers.size, ...w.logs]).toEqual([0, 1, ...Array(2).fill(expect.stringContaining('The weekly limit is 99% used: the next session starts by itself only if you change account'))])
+  w.signIn('b-2')
+  await w.clock.advance(MIN + 5000)
+  expect([w.runs.length, w.timers.size, w.logs.length]).toEqual([1, 0, 2])
+})
+
+for (const [why, options, prepare, end] of [
+  ['the turn ended with: error', { sessionPoints: 0 }, () => {}, CUT],
+  ['the 5-hour limit is 96% used', {}, w => w.read([{ kind: 'five_hour', percentUsed: 96 }]), {}],
+  ['the 5-hour limit is 96% used', {}, w => w.read([{ kind: 'five_hour', percentUsed: 96 }]), CUT],
+  ['it waited 12 h for the usage limit', {}, w => w.read(weekly(99)), {}]
+] as [string, Record<string, unknown>, (w: ReturnType<typeof chain>) => unknown, object][]) {
+  test(`reset: a handoff that only a limit stopped, as the person was told, goes on once there is usage${end === CUT ? ', also one of a turn that it cut' : ''}: ${why}`, async (_, on) => {
+    for (const isPersonBack of [false, true]) {
+      const w = chain(on, options)
+      await prepare(w)
+      await w.ends('Task 2.', end)
+      await w.clock.advance(13 * 60 * MIN)
+      // Until then it is of the person, as any other.
+      await w.notice()
+      await w.clock.advance(20_000)
+      const told = expect.stringContaining(`waiting for you: ${why}.`)
+      expect([w.runs.length, ...w.logs.slice(-1)]).toEqual([0, told])
+      const lines = w.logs.length
+      if (isPersonBack) await w.fire('prompt.submit', message('composer'))
+      expect(await w.continues()).toBe(isPersonBack ? 'entered' : 'dropped')
+      await w.clock.advance(20_000)
+      expect([isPersonBack, w.runs.length, w.logs.length, w.timers.size]).toEqual([isPersonBack, isPersonBack ? 0 : 1, lines, 0])
+    }
+  })
+}
+
+test('reset: the same step again is no loop in a session that a limit closed', async (_, on) => {
+  for (const [options, end, line] of [
+    [{}, {}, 'Handoff ready. The 5-hour limit is 96% used'], [{}, CUT, 'Handoff ready. The 5-hour limit is 96% used'],
+    [{ sessionPoints: 0 }, CUT, 'waiting for you: the turn ended with: error']
+  ] as const) {
+    const w = chain(on, options)
+    await w.begin()
+    await w.reach(96, 10)
+    await w.ends('Task 2.', end)
+    expect(w.logs).toEqual([expect.stringContaining(line)])
+    await w.clock.set(Date.parse(w.resetsAt()) + 20_000)
+    expect(await w.continues()).toBe('dropped')
+    await w.clock.advance(3100)
+    expect([w.runs.length, w.logs.length]).toEqual([2, 1])
+  }
+})
+
+test('reset: a prompt for the old conversation does not enter the next session, which opened meanwhile; one for that session does', async (_, on) => {
+  const w = chain(on)
+  await w.fire('classic.SessionStart', { source: 'startup', session_id: w.world.id })
+  await w.reach(50)
+  let old: Promise<{ drop?: string }> | undefined
+  let look: ReturnType<typeof w.halt> | undefined
+  w.world.loading = async () => {
+    w.world.loading = async () => {}
+    look = w.halt()
+    old = w.fire('prompt.submit', message('auto-continuation', true))
+    await look.reached
+  }
+  await w.ends('Task 2.')
+  await w.clock.advance(3100)
+  expect(w.runs.length).toBe(1)
+  await w.fire('classic.SessionStart', { source: 'clear', session_id: w.world.id })
+  await w.fire('prompt.submit', message('plugin'))
+  await w.fire('turn.start', { turnId: 't' })
+  await look?.free()
+  expect((await old)?.drop).toContain('the next session')
+  // That limit cuts the new session too, before it wrote a handoff.
+  await w.fire('classic.StopFailure', CUT)
+  await w.fire('turn.complete', CUT)
+  await w.fire('session.state', { status: 'idle' })
+  expect(await w.continues()).toBe('entered')
+  await w.clock.advance(20 * MIN)
+  expect([w.runs.length, ...w.logs]).toEqual([1])
+})
+
+test('reset: an error of the plugin does not hide the old conversation, or is told', async (_, on) => {
+  const fail = (w: ReturnType<typeof chain>, skip: number) => {
+    let reads = 0
+    w.world.reading = async () => { if (++reads > skip) throw new Error('EIO') }
+  }
+  for (const [skip, how, lines] of [[0, 'entered', []], [1, 'dropped', [expect.stringContaining('waiting for you: Error: EIO')]]] as const) {
+    const w = chain(on)
+    await w.reach(96, 10)
+    await w.ends('Task 2.')
+    await w.clock.set(Date.parse(w.resetsAt()) + 20_000)
+    fail(w, skip)
+    expect(await w.continues(false)).toBe(how)
+    expect(w.logs.slice(1)).toEqual([...lines])
+    w.world.reading = async () => {}
+    await w.clock.advance(20 * MIN)
+    expect([skip, w.runs.length, w.timers.size]).toEqual([skip, 0, 0])
+  }
+})
 
 test('notice: in the new session, before it resumes the handoff, it is not that session going on, nor the person', async (_, on) => {
   for (const [what, prompt, reason, resumes] of [

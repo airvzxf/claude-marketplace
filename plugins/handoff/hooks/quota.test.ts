@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  type Account, highest, holdNote, judge, kept, type Mark, markOf, paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule,
+  type Account, highest, holdNote, judge, kept, type Mark, markOf, paceOf, type Quota, quotaNote, quotaPersonNote, record, released, resumeRule,
   type Sample, sharesResets, toldOf, type Window, windowsOf
 } from './quota'
 
@@ -208,4 +208,15 @@ test('the window that a session was told about counts until its reset, or a newe
   expect(told()).toBeUndefined()
   // Why its level says nothing: the same percentage, as the other sessions stop.
   expect(([[1.5, 6], [1.5, 3], [0.3, 1]] as const).map(([pace, sessions]) => judge([first], pace, sessions, 3, NOW)[0]?.level)).toEqual([2, 1, 0])
+})
+
+test('once there is usage again the window most used no longer counts, and the others do', () => {
+  const left = (...windows: Window[]) => released({ windows, samples: [{ at: NOW, percent: 1 }] })
+  expect(left(five(100), week(98))).toEqual({ windows: [week(98)], samples: [{ at: NOW, percent: 1 }] })
+  expect(left(week(100), five(40)).windows).toEqual([five(40)])
+  // Of two alike, the one that resets later.
+  expect(left(five(100), week(100)).windows).toEqual([five(100)])
+  expect(left(week(100), five(100)).windows).toEqual([five(100)])
+  expect(left(five(97)).windows).toEqual([])
+  expect(left().windows).toEqual([])
 })

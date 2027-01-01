@@ -197,5 +197,13 @@ export const isPerson = (kind: string) => kind === 'composer' || kind === 'bridg
 export const isNotice = (kind: string, isMeta = false) =>
   kind === 'task-notification' || kind === 'peer' || kind === 'peer-send-message' || (kind === 'unclassified' && isMeta)
 
+/**
+ * Whether a prompt is the one with which Claude Code goes on by itself after a usage limit. Of its kind are also those that follow an
+ * action of the person, such as a command that they allowed once the turn had ended, so the text tells: from its first word, as a
+ * command may hold any. Should a later version change that text, the old conversation would go on beside the handoff, which is milder
+ * than to drop what a person did.
+ */
+export const isAfterLimit = (kind: string, text: string) => kind === 'auto-continuation' && text.startsWith('Your claude.ai usage')
+
 /** The tools whose call counts as something done after a handoff: all but those that only read. A command may only read too, but nobody knows. */
 export const ACTS = /^(?!(?:Read|Grep|Glob|ToolSearch|ListAgents)$)/

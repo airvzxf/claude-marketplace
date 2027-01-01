@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Quota } from './quota'
-import { continueAlone, decide, type Facts, isClosed, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
+import { continueAlone, decide, type Facts, isAfterLimit, isClosed, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
   `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
@@ -326,4 +326,16 @@ test('a session closed with its handoff when its turn is over and nothing was do
   expect(isClosed(facts({ lastEditAt: 201 }))).toBe(false)
   expect(isClosed(facts({ lastEditAt: 199 }))).toBe(true)
   expect(isClosed(facts({ handoff: undefined }))).toBe(false)
+})
+
+test('the prompt of Claude Code after a usage limit is told by its text, from its first word, and no other of its kind is one', () => {
+  const both = ['Your claude.ai usage limit has reset. Continue the task', 'Your claude.ai usage is available again before the usage-limit reset. Continue the task']
+  for (const text of both) {
+    expect([text, isAfterLimit('auto-continuation', text)]).toEqual([text, true])
+    for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'peer', 'unclassified']) expect([kind, text, isAfterLimit(kind, text)]).toEqual([kind, text, false])
+    for (const other of [`Permission granted for this exact command only, as one whole string: "echo ${text}"`, `Permission granted for this exact command only:\n${text}`]) {
+      expect([other, isAfterLimit('auto-continuation', other)]).toEqual([other, false])
+    }
+  }
+  for (const text of ['', 'x', 'You can continue now. Continue the task you were working on when the usage limit was reached']) expect([text, isAfterLimit('auto-continuation', text)]).toEqual([text, false])
 })

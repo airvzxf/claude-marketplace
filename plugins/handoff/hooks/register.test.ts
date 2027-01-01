@@ -1867,8 +1867,8 @@ async function works ($: any, w: Idle, end: Parameters<typeof endTurn>[1] & { te
   await endTurn($, end)
 }
 /** A prompt as the engine tells of it: an idle notice of another session, unless another `kind` is given. */
-const message = (kind = 'unclassified', isMeta = false, turnId?: string) =>
-  ({ text: 'x', wait: false, origin: { kind }, ...isMeta ? { isMeta } : {}, ...turnId ? { turnId } : {} }) as never
+const message = (kind = 'unclassified', isMeta = false, turnId?: string, text = 'x') =>
+  ({ text, wait: false, origin: { kind }, ...isMeta ? { isMeta } : {}, ...turnId ? { turnId } : {} }) as never
 type Notice = Parameters<typeof endTurn>[1] & { prompt?: object; ms?: number; during?: () => unknown }
 /** The whole turn that an automatic message opens, in the order of the engine; `during` it, the session does something. */
 async function notice ($: any, w: Idle, { prompt = message('unclassified', true), ms = 500, during, ...end }: Notice = {}) {
@@ -1912,8 +1912,9 @@ for (const [kind, isMeta] of [['task-notification', false], ['peer', false], ['p
   })
 }
 
-for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'scheduled-trigger', 'coordinator', 'slack-ping', 'projects-relay', 'unclassified', 'none']) {
-  test(`notice: ${kind === 'none' ? 'a turn without a prompt' : `a prompt of kind ${kind}${kind === 'unclassified' ? ' without `isMeta`' : ''}`} is no notice, and stops both`, alone, async ($, on) => {
+for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'scheduled-trigger', 'auto-continuation', 'coordinator', 'slack-ping', 'projects-relay', 'unclassified', 'none']) {
+  const but = { unclassified: ' without `isMeta`', 'auto-continuation': ' that is not of a usage limit' }[kind] ?? ''
+  test(`notice: ${kind === 'none' ? 'a turn without a prompt' : `a prompt of kind ${kind}${but}`} is no notice, and stops both`, alone, async ($, on) => {
     const w = idleWorld(on)
     for (const [percent, hasTurn] of MOMENTS) {
       if (kind === 'none' && !hasTurn) continue
@@ -2358,15 +2359,25 @@ test('notice: in another session of the terminal it starts nothing with an old h
   expect(w.calls).toEqual([])
 })
 
+const GO_ON = 'Continue the task you were working on when the limit was reached; do not repeat work that is already complete.'
+/** The two prompts with which Claude Code goes on by itself after a usage limit. */
+const AFTER_LIMIT = [`Your claude.ai usage limit has reset. ${GO_ON}`, `Your claude.ai usage is available again before the usage-limit reset. ${GO_ON}`] as const
+const afterLimit = (turnId?: string, text: string = AFTER_LIMIT[0]) => message('auto-continuation', true, turnId, text)
+/** Others of that kind, which follow an action of the person: the first ones, a command that they allowed after the turn had ended. */
+const ALLOWED = [
+  'Permission granted for this exact command only, as one whole string: "gh pr merge 48 --squash --delete-branch"',
+  'Permission granted for these exact commands only, each as one whole string: "git push", "echo \'Your claude.ai usage limit has reset.\'"',
+  'You can continue now. Continue the task you were working on when the usage limit was reached; do not repeat work that is already complete.'
+]
 /** How a turn ends that a usage limit cuts. */
 const CUT = { reason: 'error', error: 'rate_limit' }
 /**
  * Claude Code goes on by itself with this conversation, as there is usage again: what the engine tells, in its order, and whether the
  * prompt entered. Without `isBusy`, as a burst of states may be told as its last one, nothing but the prompt is.
  */
-async function goesOn ($: any, w: Idle, { isBusy = true, turnId = undefined as string | undefined } = {}): Promise<'dropped' | 'entered'> {
+async function goesOn ($: any, w: Idle, { isBusy = true, turnId = undefined as string | undefined, text = '' } = {}): Promise<'dropped' | 'entered'> {
   if (isBusy) await $.session.state({ status: 'busy' })
-  const { drop } = await $.prompt.submit(message('auto-continuation', true, turnId))
+  const { drop } = await $.prompt.submit(afterLimit(turnId, text || undefined))
   if (drop !== undefined) expect(drop).toContain('the next session')
   else if (!turnId) {
     await $.turn.start({ text: 'x', turnId: 'c1' })
@@ -2390,7 +2401,7 @@ for (const [what, end] of [['after its turn ended', {}], ['whose turn that limit
       expect([isBusy, ...said(w)]).toEqual([isBusy, WAITS])
       await w.clock.set(reset + 20_000)
       expect([isBusy, ...w.calls]).toEqual([isBusy])
-      expect([isBusy, await goesOn($, w, { isBusy })]).toEqual([isBusy, 'dropped'])
+      expect([isBusy, await goesOn($, w, { isBusy, text: AFTER_LIMIT[isBusy ? 0 : 1] })]).toEqual([isBusy, 'dropped'])
       await w.clock.advance(2900)
       expect([isBusy, ...w.calls]).toEqual([isBusy])
       await w.clock.advance(200)
@@ -2400,6 +2411,93 @@ for (const [what, end] of [['after its turn ended', {}], ['whose turn that limit
     }
   })
 }
+
+for (const [when, percent, text] of [
+  ['in the pause of its handoff', 50, HANDOFF], ['while its handoff waits for usage', 96, HANDOFF], ['once its handoff waits for them', 50, HANDOFF.replace('yes', 'no (Q1)')]
+] as const) {
+  test(`reset: what the person allows after the session closed is done, ${when}, and leaves that handoff behind until it is written again`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    for (const allowed of ALLOWED) {
+      for (const isWritten of [false, true]) {
+        const at = `${allowed.slice(0, 40)}, ${isWritten ? 'written' : 'not written'} again`
+        w.calls.length = w.logs.length = 0
+        spend(w, percent, 10)
+        await works($, w, { text })
+        const lines = said(w)
+        expect([at, lines.length]).toEqual([at, percent === 50 && text === HANDOFF ? 0 : 1])
+        await w.clock.advance(2000)
+        await $.session.state({ status: 'busy' })
+        expect([at, (await $.prompt.submit(message('auto-continuation', true, undefined, allowed))).drop]).toEqual([at, undefined])
+        await $.turn.start({ text: allowed, turnId: 'c1' })
+        await act($, 'Bash')
+        await w.clock.advance(5000)
+        if (isWritten) write(w)
+        await endTurn($, { turnId: 'c1' })
+        await w.clock.advance(20 * MIN)
+        expect([at, ...w.calls]).toEqual([at, ...isWritten ? ['load'] : []])
+        if (!isWritten) expect([at, ...said(w)]).toEqual([at, ...lines])
+      }
+    }
+  })
+}
+
+for (const [what, prompt] of [['a person', message('composer')], ['a notice', message('peer')]] as const) {
+  test(`reset: the prompt of Claude Code that enters behind one of ${what}, which came while it was decided on, leaves the turn of that one as it is`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    spend(w, 96, 10)
+    await works($, w)
+    // A notice alone does not keep the session from closing; a file edited since does.
+    if (what === 'a notice') await after($, 'Edit', { tool_input: { file_path: '/work/app/a.py' } })
+    await w.clock.advance(11 * MIN)
+    w.calls.length = w.logs.length = 0
+    w.now.reading = async () => {
+      w.now.reading = async () => {}
+      await $.prompt.submit(prompt)
+      await $.turn.start({ text: 'go', turnId: 't2' })
+    }
+    await $.session.state({ status: 'busy' })
+    expect((await $.prompt.submit(afterLimit())).drop).toBeUndefined()
+    await w.clock.advance(1000)
+    write(w)
+    await w.clock.advance(1000)
+    await endTurn($, { turnId: 't2' })
+    await w.clock.advance(3100)
+    expect(w.calls).toEqual(['load'])
+  })
+}
+
+test('reset: of a prompt of a person and that of Claude Code, each while the other enters, only the one of the person brings facts', { options: { factBook: true, autoContinue: true } }, async ($, on) => {
+  let during = async () => {}
+  await talk($, on, { listed: async path => {
+    const run = during
+    if (path === FOLDER) during = async () => {}
+    if (path === FOLDER) await run()
+  } })
+  const heard = async (prompt: string) => ((await $.classic.UserPromptSubmit({ prompt } as never)).additionalContext ?? []).length
+  // The person writes while the other one is decided on.
+  during = async () => {
+    await $.prompt.submit(message('composer'))
+    expect(await heard('x')).toBe(1)
+  }
+  await $.prompt.submit(afterLimit())
+  expect(await heard(AFTER_LIMIT[0])).toBe(0)
+  // The other one comes while that of the person enters.
+  let free = () => {}
+  const freed = new Promise<void>(resolve => { free = resolve })
+  const reached = new Promise<void>(resolve => {
+    during = async () => {
+      resolve()
+      await freed
+    }
+  })
+  await $.prompt.submit(message('composer'))
+  const other = $.prompt.submit(afterLimit())
+  await reached
+  expect(await heard('x')).toBe(1)
+  free()
+  await other
+  expect(await heard(AFTER_LIMIT[0])).toBe(0)
+})
 
 test('reset: a handoff whose turn a usage limit cut goes on by itself too, a minute after the reset or with another account', alone, async ($, on) => {
   const w = idleWorld(on, { files: signedIn })
@@ -2593,7 +2691,7 @@ test('reset: in the turn of a notice it does not enter either, and the handoff g
       await works($, w, CUT)
       await w.clock.set(reset - 10_000)
       await notice($, w, { ms: 20_000, during: async () => {
-        expect((await $.prompt.submit(message('auto-continuation', true, turnId))).drop).toContain('the next session')
+        expect((await $.prompt.submit(afterLimit(turnId))).drop).toContain('the next session')
         await w.clock.advance(5000)
         if (hasActed) await act($, 'Bash')
       } })
@@ -2655,9 +2753,9 @@ function chain (on: On, options: Record<string, unknown> = {}) {
     await clock.settle()
   }
   /** Claude Code goes on by itself with this conversation, as in `goesOn`: whether the prompt entered. */
-  const continues = async (isBusy = true): Promise<'dropped' | 'entered'> => {
+  const continues = async (isBusy = true, text?: string): Promise<'dropped' | 'entered'> => {
     if (isBusy) await h.fire('session.state', { status: 'busy' })
-    const { drop } = await h.fire('prompt.submit', message('auto-continuation', true))
+    const { drop } = await h.fire('prompt.submit', afterLimit(undefined, text))
     if (isBusy) await h.fire('session.state', { status: 'idle' })
     await clock.settle()
     return drop === undefined ? 'entered' : 'dropped'
@@ -3141,7 +3239,7 @@ test('reset: usage that is back before the reset counts at once, and the next se
     expect(await w.skill(' /h/1.md unattended')).toContain('100% used')
     await w.ends('Task 2.', end)
     await w.clock.advance(10 * MIN + 30_000)
-    expect(await w.continues()).toBe('dropped')
+    expect(await w.continues(true, AFTER_LIMIT[1])).toBe('dropped')
     await w.clock.advance(3100)
     expect([w.runs.length, w.logs.length]).toEqual([1, 1])
     expect(await w.skill(' /h/1.md unattended')).not.toContain('% used')
@@ -3217,7 +3315,7 @@ test('reset: a prompt for the old conversation does not enter the next session, 
   w.world.loading = async () => {
     w.world.loading = async () => {}
     look = w.halt()
-    old = w.fire('prompt.submit', message('auto-continuation', true))
+    old = w.fire('prompt.submit', afterLimit())
     await look.reached
   }
   await w.ends('Task 2.')

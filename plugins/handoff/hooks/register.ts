@@ -18,7 +18,7 @@ import {
   closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
   statsOf, stepAt, stepName, type Steps
 } from './report'
-import { ACTS, type Decision, decide, type Facts, isClosed, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
+import { ACTS, type Decision, decide, type Facts, isAfterLimit, isClosed, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
 import type { Report, Start } from '../types'
 
@@ -39,7 +39,7 @@ import type { Report, Start } from '../types'
 // start with its open questions, unless it stopped for the person to check in. One that would go on with nothing for the person
 // to look at first has the model decide that again, once, as soon as it is written. A notice, an automatic message of a background
 // task or of another session, stops none of this by itself: when its turn ends, the same handoff is decided on again. Claude Code
-// goes on by itself too, with the old conversation, once a usage limit is reset: in a session that closed with a handoff that prompt
+// goes on by itself too, with the old conversation, after a usage limit: in a session that closed with a handoff that prompt
 // does not enter, and the handoff is decided on right then, so that only one of the two goes on. With
 // `useAgentBox` on, the skill's text also says when the resumed step goes to a box of the `agent-box` plugin.
 //
@@ -368,8 +368,10 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    gate.isPerson = isPerson(e.origin.kind)
-    if (alone.enabled && e.origin.kind === 'auto-continuation' && await takeOver($, alone, quota)) return { drop: NOT_HERE }
+    const { turn } = alone
+    if (alone.enabled && isAfterLimit(e.origin.kind, e.text) && await takeOver($, alone, quota)) return { drop: NOT_HERE }
+    gate.isPerson = isPerson(e.origin.kind) // not before: another prompt may come while that is decided
+    if (alone.turn !== turn) return next(e) // one did, or its turn began: this one enters behind it, and takes nothing of it away
     if (isPerson(e.origin.kind)) {
       alone.rotations = 0
       alone.previousStep = undefined
@@ -1070,11 +1072,11 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   })
 }
 
-/** Why the prompt with which Claude Code goes on by itself did not enter; below it, Claude Code says that it did not run. */
+/** Why the prompt with which Claude Code goes on by itself after a usage limit did not enter; below it, Claude Code says that it did not run. */
 const NOT_HERE = 'nothing is lost: this session closed with a handoff, and it is the next session that goes on from it'
 
 /**
- * Claude Code is about to go on with this conversation, as there is usage again. When the session closed with a handoff, whoever
+ * Claude Code is about to go on by itself with this conversation after a usage limit. When the session closed with a handoff, whoever
  * goes on from it does so in its place: answers true, as that prompt must not enter, and the handoff is decided on right away, or as
  * soon as the session is idle again.
  */

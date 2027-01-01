@@ -62,6 +62,15 @@ class Case(unittest.TestCase):
     def said(self, ago, text):
         return self.entry(ago, type="system", subtype="informational", content=text)
 
+    def held(self, ago, reset=None):
+        """The line of the plugin when the next session waits for usage; `reset` in minutes from now."""
+        when = "only if you change account in the next 12 h: the reset is further away. "
+        if reset is not None:
+            stamp = datetime.fromtimestamp(self.now + reset * MIN, timezone.utc).isoformat(timespec="milliseconds")
+            when = f"when it resets, in 1 h 5 min ({stamp.replace('+00:00', 'Z')}), or when you change account. "
+        return self.said(ago * MIN, f"handoff: Handoff ready. The 5-hour limit is 86% used: the next session starts by itself {when}"
+                                    "Type anything to stay here, or /handoff resume --forced to go on now. /x/y.md")
+
     def api_error(self, ago, text):
         return self.entry(ago, type="assistant", isApiErrorMessage=True,
                           message={"content": [{"type": "text", "text": text}]})
@@ -86,11 +95,11 @@ class Case(unittest.TestCase):
         os.utime(path, (self.now - ago, self.now - ago))
         return path
 
-    def run_it(self, *args, code=0, cwd=None, **more):
+    def run_it(self, *args, code=0, cwd=None, script=SCRIPT, **more):
         """A variable that is None is not set. This HOME may be in the real temporary folder, so the script gets another."""
         env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C.UTF-8",
                "CLAUDE_CODE_TMPDIR": str(self.home / "tmp"), **more}
-        r = subprocess.run(["python3", "-B", str(SCRIPT), *args], env={k: v for k, v in env.items() if v is not None},
+        r = subprocess.run(["python3", "-B", str(script), *args], env={k: v for k, v in env.items() if v is not None},
                            cwd=cwd, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, code, r.stderr)
         self.stderr = r.stderr
@@ -186,15 +195,6 @@ class NotResumed(Case):
         self.live("shell", 31 * MIN)
         self.assertFault("left its next task ready, but did not go on")
 
-    def held(self, ago, reset=None):
-        """The line of the plugin when the next session waits for usage; `reset` in minutes from now."""
-        when = "only if you change account in the next 12 h: the reset is further away. "
-        if reset is not None:
-            stamp = datetime.fromtimestamp(self.now + reset * MIN, timezone.utc).isoformat(timespec="milliseconds")
-            when = f"when it resets, in 1 h 5 min ({stamp.replace('+00:00', 'Z')}), or when you change account. "
-        return self.said(ago * MIN, f"handoff: Handoff ready. The 5-hour limit is 86% used: the next session starts by itself {when}"
-                                    "Type anything to stay here, or /handoff resume --forced to go on now. /x/y.md")
-
     def test_one_that_waits_for_usage_gets_until_after_the_reset(self):
         self.handoff("yes", 800 * MIN)
         self.live("idle", 799 * MIN)
@@ -243,6 +243,131 @@ class NotResumed(Case):
         self.transcript(self.person(20 * MIN))   # autoContinue was off
         self.handoff("yes", 6 * MIN)
         self.assertQuiet()
+
+
+class TakenOver(Case):
+    """A /clear moved its terminal on to a session that gets to the handoff up to a minute later."""
+
+    NEW = "cccccccc-0000-4000-8000-000000000003"
+    LATE = "left its next task ready, but did not go on: The 5-hour limit is 86% used"
+
+    def setUp(self):
+        super().setUp()
+        self.start = [self.rule(300 * MIN), self.person(300 * MIN)]
+        self.transcript(*self.start, self.held(185, reset=-2), ago=185 * MIN)
+        self.path = self.handoff("yes", 186 * MIN)
+
+    def derived(self, *entries, ago, sid=NEW, **kw):
+        """The transcript of the new session, as Claude Code starts it: the line that names the old one has no time."""
+        return self.transcript({"type": "mode", "mode": "normal", "sessionId": sid},
+                               {"type": "derived-from", "v": 1, "sessionId": sid,
+                                "sessions": [{"type": "claude_code_session", "id": SID, "via": "clear"}]},
+                               *entries, sid=sid, ago=ago, **kw)
+
+    def assertNothing(self):
+        """Neither a notice nor a line in the list."""
+        self.assertQuiet()
+        self.assertEqual([x["session_id"] for x in json.loads(self.run_it("--json")) if x["needs_you"]], [])
+        self.assertNotIn(SID[:8], self.run_it())
+
+    def test_quiet_while_the_next_session_starts(self):
+        """The limit reset after a wait of 3 hours, and the plugin went on."""
+        for ago in (5, 61, 110):
+            with self.subTest(ago):
+                self.derived(self.rule(ago), self.unattended(ago), ago=0)
+                self.live("busy", ago, sid=self.NEW)
+                self.assertNothing()
+
+    def test_told_once_when_the_next_session_does_not_take_it(self):
+        self.derived(self.rule(130), self.unattended(130), ago=0)
+        self.live("busy", 130, sid=self.NEW)
+        self.assertFault(f"{self.LATE} (3 h 6 min)\n  in a new terminal:\n", f"resume {self.path}'")
+        self.run_it("--notify")
+        self.run_it("--notify")
+        self.assertEqual(len(self.sent()), 1)
+        told = json.loads((self.home / ".local/state/handoff-watch/told.json").read_text())["told"]
+        self.assertEqual(told, [f"not-resumed:{self.path.name}"])
+
+    def test_told_at_once_when_nobody_took_over(self):
+        self.assertFault(self.LATE, "in a new terminal")
+        self.live("busy", 5, sid=self.NEW)               # another one, which a /clear did not start
+        self.transcript(self.rule(5), self.person(5), sid=self.NEW, ago=0)
+        self.assertFault(self.LATE, "in a new terminal")
+
+    def test_by_hand_hours_later(self):
+        """With no usage limit: a person types /clear, and then the command that resumes the handoff."""
+        self.transcript(*self.start, ago=185 * MIN)
+        typed = f"<command-name>/handoff:handoff</command-name>\n<command-args>resume {self.path}</command-args>"
+        for ago in (5, 61):
+            with self.subTest(ago):
+                self.derived(self.rule(ago), self.person(ago, typed), ago=0)
+                self.live("busy", ago, sid=self.NEW)
+                self.assertNothing()
+
+    def test_one_already_told_is_not_told_again_after_a_clear(self):
+        """A person who knows about the handoff clears the session to do something else."""
+        self.run_it("--notify")
+        for ago in (5, 61, 130):
+            self.derived(self.rule(ago), self.person(ago), ago=0)
+            self.live("busy", ago, sid=self.NEW)
+            self.run_it("--notify")
+            self.assertEqual(len(self.sent()), 1)
+
+    def test_the_last_session_that_took_over_counts(self):
+        other = "eeeeeeee-0000-4000-8000-000000000005"   # read before or after the first one
+        for first, last in ((self.NEW, other), (other, self.NEW)):
+            with self.subTest(last):
+                both = [self.derived(self.rule(ago), self.person(ago), ago=ago, sid=sid) for sid, ago in ((first, 90 * MIN), (last, 5))]
+                self.assertEqual({*self.projects.glob("*.jsonl")}, {self.projects / f"{SID}.jsonl", *both})
+                self.assertEqual(len({*both}), 2)
+                self.assertNothing()
+
+    def test_a_transcript_of_another_folder_does_not_hold_it(self):
+        other = self.projects.parent / "-another-project"
+        other.mkdir()
+        self.derived(self.rule(5), self.person(5), ago=0, folder=other)
+        self.assertFault(self.LATE, "in a new terminal")
+
+    def test_a_time_to_come_does_not_hold_it(self):
+        for stamp in ("2999-01-01T00:00:00Z", self.rule(-60 * MIN)["timestamp"]):
+            with self.subTest(stamp):
+                self.derived({**self.rule(0), "timestamp": stamp}, self.person(0), ago=0)
+                self.assertFault(self.LATE, "in a new terminal")
+        self.derived(self.rule(-5), ago=0)               # it started while this was reading the others
+        self.assertNothing()
+
+    def test_with_no_time_it_can_read_the_one_of_the_file_counts(self):
+        odd = [{}, {"timestamp": None}, *({"timestamp": x} for x in (
+            "", "evil", 5, 1e400, True, [1], {"a": 1}, "0001-01-01T00:00:00", "0001-01-01T00:00:00Z", "1969-12-31T00:00:00Z",
+            "9999-12-31T24:00:00", "2026-13-45T99:99:99Z", "\ud800", "\0"))]
+        for entry in [*odd, [], 5, None, "timestamp"]:
+            with self.subTest(entry):
+                self.derived(entry, ago=5)
+                self.assertNothing()
+                self.derived(entry, ago=130)
+                self.assertFault(self.LATE, "in a new terminal")
+        self.derived(ago=-60 * MIN)                      # a box can choose that one too
+        self.assertFault(self.LATE, "in a new terminal")
+
+    def test_the_time_of_a_file_longer_than_its_head_does_not_count(self):
+        """Each entry changes it, so a session that works would hold the notice back for ever."""
+        for ago in (5, 130):
+            with self.subTest(ago):
+                path = self.derived({**self.rule(ago), "more": "x" * (256 << 10)}, self.person(ago), ago=0)
+                self.assertFault(self.LATE, "in a new terminal")
+                self.derived({"more": "x" * (255 << 10)}, ago=0)     # the whole file still fits
+                self.assertLess(path.stat().st_size, 256 << 10)
+                self.assertNothing()
+
+    def test_what_cannot_be_read_is_passed_over(self):
+        path = self.derived(ago=0)
+        head = path.read_text()
+        for name, line in (("cut", '{"timestamp":"20'), ("deep", '{"timestamp":' + "[" * 100_000), ("digits", "9" * 10_000),
+                           ("bytes", "\udcff"), ("odd", '{"timestamp":"evil"}')):
+            for ago, is_quiet in ((5, True), (130, False)):
+                with self.subTest(name, ago=ago):
+                    path.write_text(f"{head}{line}\n{json.dumps(self.rule(ago))}\n", errors="surrogateescape")
+                    self.assertNothing() if is_quiet else self.assertFault(self.LATE)
 
 
 class Live(Case):
@@ -908,6 +1033,50 @@ class Boxed(Case):
         self.assertQuiet()
         (self.home / ".local/state/agent-box/github.com/me/demo").rename(self.home / "more trash")
         self.assertQuiet()
+
+    def test_a_box_does_not_silence_a_session_outside_of_it(self):
+        """Its transcripts can say that a /clear moved any session on to one of its own."""
+        other = "cccccccc-0000-4000-8000-000000000003"
+        line = {"type": "derived-from", "v": 1, "sessionId": other, "sessions": [{"id": SID, "via": "clear"}]}
+        start = [self.rule(20 * MIN), self.unattended(20 * MIN)]
+        for name, cwd, folder, told in (("outside", self.outside, self.projects, True), ("its own", self.clone, self.boxed, False)):
+            for brief in (None, "yes"):
+                with self.subTest(name, brief=brief):
+                    self.cwd = cwd
+                    path = self.transcript(*start, folder=folder)
+                    handoff = self.handoff(brief, 6 * MIN, folder=self.folder.parent / folder.name) if brief else None
+                    self.transcript(line, self.person(5), sid=other, folder=self.boxed, ago=0)
+                    if told:
+                        self.assertFault(SID[:8], "left its next task ready" if brief else "closed before it wrote its handoff")
+                    else:
+                        self.assertQuiet()
+                    path.unlink()
+                    if handoff:
+                        handoff.unlink()
+
+    def test_a_box_does_not_take_the_place_of_a_session_outside_of_it(self):
+        """It has a transcript with the same id, and another one that says that it replaced it, whichever is read first."""
+        other = "cccccccc-0000-4000-8000-000000000003"
+        line = {"type": "derived-from", "v": 1, "sessionId": other, "sessions": [{"id": SID, "via": "clear"}]}
+        for cwd, folder in ((self.outside, self.projects), (self.clone, self.boxed)):
+            self.cwd = cwd
+            self.transcript(self.rule(20 * MIN), self.unattended(20 * MIN), folder=folder)
+        self.transcript(line, self.person(5), sid=other, folder=self.boxed, ago=0)
+        self.assertLess(self.boxed, self.projects)
+        script = self.home / "in order"
+        for brief, told in ((None, "closed before it wrote its handoff"), ("yes", "left its next task ready, but did not go on")):
+            if brief:
+                self.handoff(brief, 6 * MIN)
+            for read_last in ("outside", "box"):
+                with self.subTest(brief=brief, read_last=read_last):
+                    script.write_text(f"exec(open({str(SCRIPT)!r}).read().rpartition('\\nif __name__ ')[0])\n"
+                                      "glob = Path.glob\n"
+                                      f"Path.glob = lambda *a, **kw: sorted(glob(*a, **kw), reverse={read_last == 'box'})\n"
+                                      "main()\n")
+                    out = self.run_it(script=script)
+                    self.assertTrue(out.startswith(f"✗ my project · aaaaaaaa\n  {told}"), out)
+                    self.assertIn(f"cd '{self.outside}' && claude ", out)
+                    self.assertNotIn("agent-box open", out)
 
     def test_the_sessions_outside_are_told_first(self):
         for n in range(12):

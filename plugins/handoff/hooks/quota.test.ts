@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import {
   type Account, highest, holdNote, judge, kept, type Mark, markOf, paceOf, type Quota, quotaNote, quotaPersonNote, record, resumeRule,
-  type Sample, sharesResets, type Window, windowsOf
+  type Sample, sharesResets, toldOf, type Window, windowsOf
 } from './quota'
 
 const MIN = 60_000
@@ -190,4 +190,22 @@ test('what a resume says at each level', () => {
     '`/handoff resume --forced` to go on anyway, at their own risk.\n\n')
   // The plugin looked right before it started that one, and nobody is there to read a refusal.
   expect(resumeRule(spent, true)).toContain('take from the next step only what fits')
+})
+
+test('the window that a session was told about counts until its reset, or a newer one, for that session and account alone', () => {
+  const mark = (window: Window, over: Partial<Mark> = {}): Mark => ({ session: 's1', account: 'a', window, model: 0, person: false, isTold: true, ...over })
+  const [first, later] = [five(87, NOW + 60 * MIN), { ...week(98), resetsAt: NOW + 600 * MIN }]
+  const told = (...marks: Mark[]) => toldOf(marks, 's1', 'a', NOW)
+  expect(told(mark(first))).toEqual({ window: first, at: NOW })
+  expect(told(mark(first), mark(later))?.window).toBe(later)
+  expect(told(mark(later), mark(first))?.window).toBe(later)
+  expect(told(mark(first), mark(later, { isTold: undefined }))?.window).toBe(first)
+  expect(told(mark(first), mark(later, { session: 's2' }), mark(later, { account: 'b' }))?.window).toBe(first)
+  const unknown = { kind: 'five_hour', percent: 87 }
+  expect(told(mark(unknown))?.window).toBe(unknown)
+  expect(told(mark(five(87, NOW)))).toBeUndefined()
+  for (const before of [first, unknown]) expect(told(mark(before), mark(five(2, NOW + 300 * MIN), { isTold: undefined }))).toBeUndefined()
+  expect(told()).toBeUndefined()
+  // Why its level says nothing: the same percentage, as the other sessions stop.
+  expect(([[1.5, 6], [1.5, 3], [0.3, 1]] as const).map(([pace, sessions]) => judge([first], pace, sessions, 3, NOW)[0]?.level)).toEqual([2, 1, 0])
 })

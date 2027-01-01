@@ -20,7 +20,9 @@ What counts as a problem, for a session the plugin started and nobody wrote in:
 And for any session with `autoContinue` on: its handoff says the work can
 continue alone, and 2 minutes later nobody has resumed it (while the plugin waits
 for a usage limit: 5 minutes after the reset it named, or 12 hours after it said
-that it waits only for another account). For any session of a box of the agent-box
+that it waits only for another account; when a /clear moved its terminal on to
+another session: not before that one is 2 minutes old, because it takes a while to
+get to the handoff). For any session of a box of the agent-box
 plugin, whoever started it: it has waited for your answer or permission for 2
 minutes. For any open session, also one you wrote in: Claude Code said that it
 would continue it by itself after a usage limit, then cancelled that without you (a
@@ -73,7 +75,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION="1.6.0"  # no spaces: the release workflow reads this line
+VERSION="1.6.1"  # no spaces: the release workflow reads this line
 
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
@@ -86,7 +88,7 @@ TMP = os.environ.get("CLAUDE_CODE_TMPDIR")
 TEMPS = [os.path.realpath(f"{base}/claude-{os.getuid()}")
          for base in ([TMP] if TMP else [os.environ.get("TMPDIR") or "/tmp", "/tmp"])]
 
-GRACE = 2 * 60                # the plugin itself needs 10 to 20 s to go on
+GRACE = 2 * 60                # the plugin itself needs 10 to 20 s to go on, and the next session up to 1 min to take the handoff
 SILENT_BUSY = 30 * 60         # a foreground command ends within 10 min
 SILENT_SHELL = 2 * 3600       # a CI run watched in the background may take long
 LIMIT_RESETS = 6 * 3600       # a session that goes on when its 5-hour limit resets
@@ -165,6 +167,7 @@ class Session:
     alone_since: float = 0
     enabled: bool = False      # it had `autoContinue` on
     replaced: bool = False     # a /clear moved its terminal on to another session
+    replaced_at: float = 0     # when that other session started
     notice: str = ""           # why the plugin did not go on
     held_until: float = 0      # when it should have, while it waits for a usage limit
     error: str = ""            # the API error its last turn ended with
@@ -400,6 +403,19 @@ def last_news(transcript: Path) -> float:
     return max(times, default=0)
 
 
+def started_at(head: list[bytes], fallback: float) -> float:
+    """When a session started: the first time in the head of its transcript, or the fallback when it has none."""
+    for line in head:
+        try:
+            entry = json.loads(line)
+            at = seconds(entry.get("timestamp")) if isinstance(entry, dict) else 0
+        except Exception:             # cut, or planted by a box: it must not stop the watch of the others
+            continue
+        if at > 0:
+            return at
+    return fallback
+
+
 def collect(now: float) -> list[Session]:
     """Every live session, and those of the last days that worked alone or left an open handoff."""
     handoffs, boxes = read_handoffs(HANDOFFS.glob("*")), find_boxes()
@@ -409,33 +425,43 @@ def collect(now: float) -> list[Session]:
         if isinstance(r, dict) and r.get("sessionId") and is_running(int(r.get("pid") or 0), r.get("procStart")):
             records[r["sessionId"]] = r
 
-    paths, replaced = {}, set()
+    paths: dict[str, Path] = {}
+    replaced: dict[str, list[tuple[Path, float]]] = {}   # by whom: the folder of its transcript, and when it started
     for path in (CLAUDE_DIR / "projects").glob("*/*.jsonl"):
         sid, folder = path.stem, path.parent.name
         if not SESSION_ID.fullmatch(sid) or (folder.startswith(slug(f"{BOXES}/")) and folder not in boxes):
             continue                  # not a session, or one of a box that is gone
         is_waiting = any(h.is_open and h.alone for h in handoffs.get(sid[:8], []))
         try:
-            is_recent = now - path.stat().st_mtime < RECENT
-            if not (sid in records or is_waiting or is_recent):
+            changed = path.stat().st_mtime
+            if not (sid in records or is_waiting or now - changed < RECENT):
                 continue
             with open_plain(path, MAX_TRANSCRIPT) as f:
                 head = f.read(HEAD_BYTES)
         except OSError:
             continue
-        for line in head.splitlines():
-            if line.startswith(b'{"type":"derived-from"') and b'"via":"clear"' in line:
-                replaced.update(m.decode() for m in re.findall(rb'"id":"([0-9a-f-]{36})"', line))
-        if sid in records or is_waiting or b"unattended</command-args>" in head:
+        lines = head.splitlines()
+        cleared = {m.decode() for line in lines if line.startswith(b'{"type":"derived-from"') and b'"via":"clear"' in line
+                   for m in re.findall(rb'"id":"([0-9a-f-]{36})"', line)}
+        if cleared:
+            # The time of the file moves with each entry, so it counts only while the head holds the whole file: a new one.
+            start = started_at(lines, changed if len(head) < HEAD_BYTES else 0)
+            for old in cleared:
+                replaced.setdefault(old, []).append((path.parent, start))
+        # A box can give its transcript the id of a session outside of it: that one keeps its place.
+        if (sid in records or is_waiting or b"unattended</command-args>" in head) and (folder not in boxes or sid not in paths):
             paths[sid] = path
 
     sessions = []
     for sid in {*records, *paths}:
         r = records.get(sid, {})
+        mine, by = paths[sid].parent if sid in paths else None, replaced.get(sid, [])
         s = Session(sid, cwd=r.get("cwd") or "", name=r.get("name") or "", live=sid in records,
                     status=r.get("status") or "", since=(r.get("statusUpdatedAt") or 0) / 1000,
-                    waiting_for=str(r.get("waitingFor") or ""), replaced=sid in replaced,
-                    handoffs=handoffs.get(sid[:8], []))
+                    waiting_for=str(r.get("waitingFor") or ""), handoffs=handoffs.get(sid[:8], []),
+                    # A /clear keeps the folder. A box can say that it replaced any session, and name any time.
+                    replaced=any(folder == mine or folder.name not in boxes for folder, _ in by),
+                    replaced_at=max((at for folder, at in by if folder == mine and at < now + GRACE), default=0))
         if sid in paths:
             s.transcript, s.box = paths[sid], boxes.get(paths[sid].parent.name)
             try:
@@ -472,6 +498,15 @@ def resume_session(s: Session) -> str:
     return command(s, "--resume", s.sid, GO_ON)
 
 
+def is_being_taken(s: Session, now: float) -> bool:
+    """The session that a /clear put in its terminal has just started, and may not have got to the handoff yet."""
+    return now - s.replaced_at < GRACE
+
+
+def not_resumed(h: Handoff) -> str:
+    return f"not-resumed:{h.path.name}"
+
+
 def check(s: Session, now: float, awake: float = 0) -> Problem | None:
     """What this session needs from its person, if anything; awake is when the machine last woke up."""
     h = s.handoff
@@ -486,7 +521,7 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
                                                [("its transcript", str(s.transcript))], since or now)
     if h and h.is_open and h.alone and (s.enabled or s.alone) and s.status not in ("busy", "waiting"):
         # A background command wakes the session when it ends, so it may still go on.
-        if now - since < (SILENT_BUSY if s.status == "shell" else GRACE):
+        if now - since < (SILENT_BUSY if s.status == "shell" else GRACE) or is_being_taken(s, now):
             return None
         if s.live and now < s.held_until:             # one that closed waits for nothing
             return None
@@ -494,7 +529,7 @@ def check(s: Session, now: float, awake: float = 0) -> Problem | None:
         how = [(apart, resume_handoff(s, h.path))]
         if s.live:
             how.insert(0, (here, f"/clear, and then: {COMMAND} resume {h.path}"))
-        return Problem(f"not-resumed:{h.path.name}", f"left its next task ready, but did not go on: {why}", how, since)
+        return Problem(not_resumed(h), f"left its next task ready, but did not go on: {why}", how, since)
     # A box is there to work with nobody looking, even when a person typed its task.
     is_stuck = s.box and s.status == "waiting" and s.waiting_for != MENU
     # Claude Code had said that it would go on by itself, so a person who wrote in it does not look at it either.
@@ -563,11 +598,14 @@ def notify(title: str, body: str) -> None:
 
 
 def tell_new(problems: list[tuple[str, str, str]], state: dict, is_complete: bool = True) -> None:
-    """Notifies the (key, title, body) not told yet, and forgets the ones that are over when the list is complete."""
+    """Notifies the (key, title, body) not told yet, and forgets the ones that are over when the list is complete.
+
+    One with no body is not to be told now, nor again if it was.
+    """
     told = set(state.get("told") or [])
     kept = {key for key, _, _ in problems if key in told} if is_complete else set(told)
     try:
-        for key, title, body in [p for p in problems if p[0] not in told][:MAX_TOLD]:
+        for key, title, body in [p for p in problems if p[2] and p[0] not in told][:MAX_TOLD]:
             print(f"{title}: {body}".replace("\n", " | "), flush=True)
             notify(title, body)   # if it fails, the next run tries again
             kept.add(key)
@@ -592,6 +630,8 @@ def find_faults(now: float, awake: float, everything: bool) -> list[tuple[str, s
             if p and p.is_fault and (everything or not s.is_temporary):
                 how = "\n".join(f"{where[0].upper()}{where[1:]}:\n{what}" for where, what in p.how)
                 faults.append((p.key, title_of(s), f"The session {p.what}.\n{how}"))
+            elif not p and s.handoff and is_being_taken(s, now):
+                faults.append((not_resumed(s.handoff), title_of(s), ""))
     finally:
         signal.alarm(0)
     return faults

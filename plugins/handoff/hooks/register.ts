@@ -18,7 +18,7 @@ import {
   closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
   statsOf, stepAt, stepName, type Steps
 } from './report'
-import { type Decision, decide, isPerson, lookNote, skipsLook } from './rotate'
+import { ACTS, type Decision, decide, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
 import type { Report, Start } from '../types'
 
@@ -37,8 +37,9 @@ import type { Report, Start } from '../types'
 // on, when the session goes idle after a handoff that says the work can continue alone, the mod clears
 // the session and resumes the handoff in the new one; `rotate.ts` holds the rules. Resumed by hand, such a handoff does not
 // start with its open questions, unless it stopped for the person to check in. One that would go on with nothing for the person
-// to look at first has the model decide that again, once, as soon as it is written. With `useAgentBox` on, the skill's
-// text also says when the resumed step goes to a box of the `agent-box` plugin.
+// to look at first has the model decide that again, once, as soon as it is written. A notice, an automatic message of a background
+// task or of another session, stops none of this by itself: when its turn ends, the same handoff is decided on again. With
+// `useAgentBox` on, the skill's text also says when the resumed step goes to a box of the `agent-box` plugin.
 //
 // The usage guard, at the same moments: it reads what is used of the account's 5-hour and weekly limits, tells the model and
 // the person when this session has to close, and holds the next one until the window resets or the login on disk is another
@@ -125,15 +126,16 @@ type QuotaGuard = {
   marks: Mark[]
   /** The sessions told to go on whatever the usage. */
   forced: Set<string>
+  /** The sessions told of a limit, by a note or by the text of the skill. */
+  warned: Set<string>
 }
-/** A handoff that waits for usage. */
+/** A handoff that waits for usage: for the reset of `quota`, unless `until` comes first. */
 type Hold = {
   path: string
-  /** `Alone.moves` when it started. */
-  moves: number
+  quota: Quota
+  /** The last turn when its line was said: after another one, it is said again. */
+  turn?: Turn
   account: string
-  /** The reset it waits for, unless `until` comes first. */
-  resetsAt?: number
   until: number
   timer?: { cancel: () => void }
 }
@@ -142,15 +144,18 @@ export type Alone = {
   enabled: boolean
   max: number
   delayMs: number
-  /** Grows with every prompt and turn, so a pending rotation sees that the session moved on. */
+  /** Grows with every prompt and turn but those of a notice, so what opened a session sees that it moved on. */
   moves: number
-  turn?: { startedAt: number; reason?: string }
+  /** The last turn of the main loop; none once the person was told to come, as from then on the handoff is theirs. */
+  turn?: Turn
+  /** Whether the next turn is the one of a notice, which has just come. */
+  isNoticeNext?: boolean
+  /** Only while the session is idle, and a new one each time: whether its handoff was decided on, and the pause before it goes on. */
+  idle?: { isDecided?: boolean; pause?: { cancel: () => void } }
   lastEditAt?: number
   background: number
   rotations: number
   previousStep?: string
-  /** The handoff a rotation or a notice was already made for in this turn. */
-  handled?: string
   /** Whether the last thing decided about a handoff was a stop for the person to check in. */
   isCheckIn?: boolean
   hold?: Hold
@@ -207,7 +212,8 @@ export const register: Register = (on, options) => {
     looks: 0,
     recorded: 0,
     marks: [],
-    forced: new Set()
+    forced: new Set(),
+    warned: new Set()
   }
   const useBoxes = options?.useAgentBox === true
   const useBook = options?.factBook === true
@@ -238,6 +244,12 @@ export const register: Register = (on, options) => {
       return result
     })
   }
+
+  // Of every loop, and before it runs: a call that is refused or fails counts too.
+  on('tool.call', { tool: ACTS }, (_, e, next) => {
+    if (alone.turn) alone.turn.hasActed = true
+    return next(e)
+  })
 
   // A handoff is claimed with a command: it is looked for here and not after the tool's own event, which a command that claims
   // it and then fails does not raise.
@@ -310,6 +322,7 @@ export const register: Register = (on, options) => {
     lastSession = e.session_id
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
+      alone.turn = undefined
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
       if (e.source !== 'fork') Object.assign(gate, newGate())
     }
@@ -334,8 +347,10 @@ export const register: Register = (on, options) => {
   })
 
   on('session.state', async ($, e, next) => {
+    if (e.status === 'idle') alone.idle ??= {}
+    else endIdle(alone)
     const result = await next(e)
-    if (alone.enabled && e.status === 'idle') await consider($, alone, quota)
+    if (alone.enabled && e.status === 'idle') await (alone.hold ? lookAtHold($, alone, quota, alone.hold) : consider($, alone, quota))
     return result
   })
 
@@ -349,27 +364,44 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    alone.moves++
     gate.isPerson = isPerson(e.origin.kind)
     if (isPerson(e.origin.kind)) {
       alone.rotations = 0
       alone.previousStep = undefined
     }
-    return next(e)
+    const opensTurn = e.turnId === undefined
+    const isAutomatic = isNotice(e.origin.kind, e.isMeta)
+    alone.isNoticeNext = isAutomatic && opensTurn
+    if (!isAutomatic) {
+      moveOn(alone)
+      // It leaves behind what was written until now, unless it came into a turn that no notice opened: there, as ever, that counts.
+      if (opensTurn) alone.turn = undefined
+      else if (alone.turn?.isNotice) alone.turn = { startedAt: await $.clock.now() }
+    }
+    const result = await next(e) // the turn that it opens starts in there
+    if (result.drop !== undefined) alone.isNoticeNext = false
+    return result
   })
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      alone.moves++
-      alone.turn = { startedAt: await $.clock.now() }
+      const isAutomatic = alone.isNoticeNext
+      alone.isNoticeNext = false
+      if (isAutomatic) endIdle(alone)
+      else moveOn(alone)
+      const startedAt = await $.clock.now()
+      // Background work that the turn before left alive went on after its handoff, and nobody was told yet.
+      alone.turn = isAutomatic ? { startedAt, isNotice: true, before: alone.turn, hasActed: alone.background > 0 } : { startedAt }
       alone.background = 0
-      alone.handled = undefined
     }
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined && alone.turn) alone.turn.reason = e.reason
+    if (e.agentId === undefined) {
+      if (alone.turn) alone.turn.reason = e.reason
+      if (e.reason === 'aborted') alone.moves++ // the person is here
+    }
     return next(e)
   })
 
@@ -474,6 +506,7 @@ async function notesForModel (
   for (const mark of outdated) Object.assign(mark, { model: 0, person: false }) // told again if the login goes back
   if (near) {
     near.mark.model = near.level
+    quota.warned.add(e.session_id)
     notes.push(quotaNote(near, Boolean(await $.env.get('AGENT_BOX')), alone.rotations > 0))
   } else if (outdated.length) notes.push(CHANGED_NOTE)
   return notes
@@ -764,7 +797,9 @@ async function usageRule ($: EngineInterface, quota: QuotaGuard, words: readonly
   const seen = await lookNow($, quota)
   const isUnattended = words.includes('unattended')
   if (seen?.level === 2 && !isUnattended) seen.mark.model = 2 // the refusal tells it
-  return resumeRule(seen, isUnattended)
+  const rule = resumeRule(seen, isUnattended)
+  if (rule) quota.warned.add(id) // and not in the mark: the note of that level is still to come
+  return rule
 }
 
 /**
@@ -978,12 +1013,14 @@ async function fillClaimed ($: EngineInterface, guard: Guard): Promise<string[]>
 async function decision ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<Decision> {
   const folder = await sessionFolder($)
   if (!folder) return { action: 'none' }
-  const id = (await $.session.id()).slice(0, 8)
+  const session = await $.session.id()
   const mine = (await $.fs.list(folder).catch(() => []))
-    .filter(entry => entry.kind === 'file' && entry.name.endsWith(`-${id}.md`))
+    .filter(entry => entry.kind === 'file' && entry.name.endsWith(`-${session.slice(0, 8)}.md`))
     .sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
   if (!mine) return { action: 'none' }
   const path = `${folder}/${mine.name}`
+  const seen = await lookNow($, quota)
+  const held = alone.hold?.quota
   return decide({
     handoff: { path, mtimeMs: mine.mtimeMs, text: await $.fs.read(path) },
     turn: alone.turn,
@@ -993,34 +1030,55 @@ async function decision ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     rotations: alone.rotations,
     maxRotations: alone.max,
     previousStep: alone.previousStep,
-    quota: await lookNow($, quota)
+    // A lower level ends no wait: see `hold`.
+    quota: held && seen && seen.level < held.level ? { ...held, at: seen.at } : seen,
+    isWarned: quota.warned.has(session) && !quota.forced.has(session)
   })
 }
 
 /** When the session goes idle: say why it stops, or announce the rotation and make it after a pause. */
 async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<void> {
-  const moves = alone.moves
+  const { idle } = alone
+  if (!idle || idle.isDecided) return
   const first = await decision($, alone, quota)
-  if (first.action === 'none' || alone.handled === first.path || alone.moves !== moves) return
-  alone.handled = first.path
+  if (alone.idle !== idle || idle.isDecided) return // a prompt or a turn came in between, or another look
+  endHold(alone)
+  if (first.action === 'none') return
+  idle.isDecided = true
   alone.isCheckIn = first.action === 'stop' && first.isCheckIn
   if (first.action === 'stop') return tell($, alone, first)
-  if (first.action === 'hold') return hold($, alone, quota, moves, first)
+  if (first.action === 'hold') return hold($, alone, quota, first)
   const seconds = Math.round(alone.delayMs / 1000)
   $.ui.toast(`Handoff ready: going on in a new session in ${seconds} s. Type anything to stay here.`, { timeoutMs: alone.delayMs })
-  $.clock.after(alone.delayMs, () => {
-    void rotate($, alone, quota, moves).catch(err => tell($, alone, { path: first.path, reason: String(err) }))
+  idle.pause = $.clock.after(alone.delayMs, () => {
+    void rotate($, alone, quota, idle).catch(err => tell($, alone, { path: first.path, reason: String(err) }))
   })
 }
 
+/** The session is no longer idle: what was decided, or was being decided, is decided again when it is. */
+function endIdle (alone: Alone): void {
+  alone.idle?.pause?.cancel()
+  alone.idle = undefined
+}
+
+/** A prompt or a turn that is not of a notice: nothing waits any more. */
+function moveOn (alone: Alone): void {
+  alone.moves++
+  endIdle(alone)
+  endHold(alone)
+}
+
 /** Clears the session and resumes its handoff in the new one, when it still should. */
-async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, moves: number): Promise<void> {
+async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle: Alone['idle']): Promise<void> {
   const now = await decision($, alone, quota)
-  if (now.action === 'none' || alone.moves !== moves) return // a prompt or a turn came in between
+  if (now.action === 'none' || alone.idle !== idle) return // a prompt or a turn came in between
   alone.isCheckIn = now.action === 'stop' && now.isCheckIn
   if (now.action === 'stop') return tell($, alone, now)
-  if (now.action === 'hold') return hold($, alone, quota, moves, now)
-  const loaded = await $.session.load({ messages: [] })
+  if (now.action === 'hold') return hold($, alone, quota, now)
+  const loaded = await $.session.load({ messages: [] }).catch(err => {
+    if (alone.idle === idle) throw err
+  })
+  if (!loaded) return // refused, as a turn began meanwhile: when it ends, this is decided again
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
   alone.rotations++
   alone.previousStep = now.step
@@ -1032,13 +1090,8 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, move
  * Says that the next session waits for usage, and looks once a minute whether it still has to. Not at the level: with the
  * sessions stopped the pace falls and the closing point goes up, so all of them would start again right away.
  */
-async function hold (
-  $: EngineInterface, alone: Alone, quota: QuotaGuard, moves: number, what: { path: string; quota: Quota }
-): Promise<void> {
-  endHold(alone)
-  alone.previousStep = undefined // the session closed for the usage: the same step again is no loop
-  const { at, window: { resetsAt } } = what.quota
-  const held: Hold = { path: what.path, moves, account: quota.login.id, resetsAt, until: at + HOLD_MS }
+async function hold ($: EngineInterface, alone: Alone, quota: QuotaGuard, what: { path: string; quota: Quota }): Promise<void> {
+  const held: Hold = { path: what.path, quota: what.quota, turn: alone.turn, account: quota.login.id, until: what.quota.at + HOLD_MS }
   alone.hold = held
   held.timer = $.clock.every(MINUTE_MS, () => {
     void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path: held.path, reason: String(err) }))
@@ -1051,18 +1104,20 @@ function endHold (alone: Alone): void {
   alone.hold = undefined
 }
 
-/** Ends a hold when it is time to go on, which is decided anew, or to give up; a prompt or a turn drops it. */
+/** Decides anew when it is time to go on, or when the turn of a notice came after the line of the hold; or gives up. */
 async function lookAtHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, held: Hold): Promise<void> {
   const now = await $.clock.now()
   const account = await readLogin($, quota)
-  if (alone.hold !== held) return
-  if (alone.moves !== held.moves) return endHold(alone)
+  if (alone.hold !== held || !alone.idle) return // in the turn of a notice: it is looked at again when that one ends
   held.account ||= account // it could not be read before
-  const isOver = now >= held.until // first: a machine that slept past it has nobody waiting for this
-  if (!isOver && account === held.account && !(held.resetsAt !== undefined && now >= held.resetsAt + MINUTE_MS)) return
-  endHold(alone)
-  if (isOver) return tell($, alone, { path: held.path, reason: `it waited ${HOLD_MS / 3_600_000} h for the usage limit` })
-  alone.handled = undefined
+  // First: a machine that slept past it has nobody waiting for this.
+  if (now >= held.until) return tell($, alone, { path: held.path, reason: `it waited ${HOLD_MS / 3_600_000} h for the usage limit` })
+  const { resetsAt } = held.quota.window
+  if (account !== held.account || (resetsAt !== undefined && now >= resetsAt + MINUTE_MS)) {
+    endHold(alone)
+    alone.previousStep = undefined // the session closed for the usage: the same step again is no loop
+    alone.idle.isDecided = false
+  } else if (alone.turn === held.turn) return
   await consider($, alone, quota)
 }
 
@@ -1085,8 +1140,10 @@ export async function resume ($: Pick<EngineInterface, 'clock' | 'command' | 'pr
   await tell($, alone, { path, reason: `the new session did not start on it; ${isFilled ? 'press Enter' : 'type "continue"'} to resume` })
 }
 
-/** Tells the person why the work waits for them; a notification too when it was going on alone. */
+/** Tells the person why the work waits for them, and from then on it does; a notification too when it was going on alone. */
 async function tell ($: Pick<EngineInterface, 'ui'>, alone: Alone, why: { path: string; reason: string }): Promise<void> {
+  endHold(alone)
+  alone.turn = undefined
   await $.ui.log(`Handoff ready, waiting for you: ${why.reason}. ${why.path}`, { to: 'transcript' })
   if (alone.rotations > 0) await $.ui.notify(`Waiting for you: ${why.reason}`, { title: 'Handoff' }).catch(() => undefined)
 }

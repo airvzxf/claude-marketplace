@@ -1,5 +1,5 @@
 import type { On, SessionContextBreakdown, SessionCost, SessionRateLimit } from 'claude-code'
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, type MockClock, test } from 'claude-code/testing'
 import { CHANGED_NOTE, FORCED_RULE } from './quota'
 import { bind, bookText, gather } from './book'
 import { register, report, resume } from './register'
@@ -734,12 +734,17 @@ const HANDOFF = '# Ship it\n\n- Date: today\n- Continue alone: yes\n\n## Next st
 /** The session `aaaaaaaa` ends a turn that wrote its handoff; `run` answers the resume command. */
 function idleWorld (on: On, over: { handoff?: string; draft?: string; files?: Record<string, string>; rateLimits?: SessionRateLimit[] } = {}) {
   const calls: string[] = []
+  const ages: Record<string, number> = {}
+  const now = { draft: over.draft ?? '', session: 'aaaaaaaa-0000', drop: false, deny: false, reading: async () => {} }
   const clock = mock.clock(on, { now: NOW - 60_000 }) // the turn starts a minute before the handoff
   const files: Record<string, string> = { [PATH]: over.handoff ?? HANDOFF, ...over.files }
   const context = { rateLimits: over.rateLimits }
-  const logs = world(on, context, [], '/work/app', files, false)
-  on('session.id', () => ({ value: 'aaaaaaaa-0000' }))
-  on('prompt.read', () => ({ value: { text: over.draft ?? '', cursor: 0 } }))
+  const logs = world(on, context, [], '/work/app', files, false, {}, ages)
+  on('session.id', () => ({ value: now.session }))
+  on('prompt.read', async () => {
+    await now.reading()
+    return { value: { text: now.draft, cursor: 0 } }
+  })
   on('ui.toast', () => ({ value: undefined }))
   on('ui.notify', (_, e) => {
     calls.push(`notify ${e.text}`)
@@ -752,8 +757,9 @@ function idleWorld (on: On, over: { handoff?: string; draft?: string; files?: Re
   on('session.state', (_, e) => ({ status: e.status }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
-  return { calls, logs, clock, files, context }
+  on('prompt.submit', (_, e) => now.drop ? { drop: 'no' } : { text: e.text })
+  on('tool.call', () => (now.deny ? { deny: 'no' } : { result: '', text: 'ran' }) as never)
+  return { calls, logs, clock, files, context, ages, now }
 }
 /** A turn of the main loop that ends, with the usage that its response told, and the session going idle. */
 async function turn ($: any, reason = 'answer') {
@@ -1357,41 +1363,86 @@ test('usage: the first prompt of a session of the person says to leave a handoff
  * The module on an engine made by hand: the simulated one lets no hook answer the id of a new session, so there the plugin never
  * starts one. `fire` runs the module's hook of an event; `opened` is what the new session was started with, or why it was not.
  */
-function byHand (options: Record<string, unknown>) {
-  const hooks: Record<string, (...args: unknown[]) => Promise<any>> = {}
-  register(((event: string, hook: never) => { hooks[event] = hook }) as never, options as never)
+function byHand (options: Record<string, unknown>, clock?: MockClock) {
+  const timers = new Set<object>()
+  type Hook = (...args: unknown[]) => Promise<any>
+  const hooks: Record<string, Hook[]> = {} // a call of a tool is not for here: its hooks are for some tools each
+  register(((event: string, ...rest: unknown[]) => { (hooks[event] ??= []).push(rest.at(-1) as Hook) }) as never, options as never)
   const files: Record<string, string> = { [LOGIN]: login('a-1'), [PATH]: HANDOFF }
   const env: Record<string, string> = { HOME: '/home/me', XDG_STATE_HOME: '/state' }
-  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50), pause: () => {} }
+  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50), pause: () => {}, loading: async () => {} }
+  const [runs, logs]: [string[], string[]] = [[], []]
+  /** When each file was last written, and the answers of the next runs of a command that fail. */
+  const [times, refusals]: [Record<string, number>, Error[]] = [{}, []]
   let answer = (_: string) => {}
   const opened = new Promise<string>(resolve => { answer = resolve })
   const $ = {
-    clock: { now: async () => NOW, after: (_: number, run: () => void) => { world.pause = run }, every: () => ({ cancel: () => {} }) },
-    command: { run: async ({ args }: { args: string }) => answer(args) },
+    clock: clock ? timersOf(clock, timers) : { now: async () => NOW, after: (_: number, run: () => void) => { world.pause = run }, every: () => ({ cancel: () => {} }) },
+    command: {
+      run: async ({ args }: { args: string }) => {
+        const refusal = refusals.shift()
+        if (refusal) throw refusal
+        runs.push(args)
+        answer(args)
+      }
+    },
     env: { get: async (name: string) => env[name] },
     fs: {
       exists: async () => false,
       list: async (folder: string) => Object.keys(files).filter(path => path.startsWith(`${folder}/`))
-        .map(path => ({ name: path.slice(folder.length + 1), kind: 'file', mtimeMs: NOW })),
+        .map(path => ({ name: path.slice(folder.length + 1), kind: 'file', mtimeMs: times[path] ?? NOW })),
       read: async (path: string) => files[path],
-      stat: async () => ({ mtimeMs: NOW })
+      stat: async (path: string) => ({ mtimeMs: times[path] ?? NOW })
     },
-    prompt: { read: async () => ({ text: '' }) },
+    prompt: { read: async () => ({ text: '' }), fill: async () => ({ isFilled: true }) },
     session: {
       id: async () => world.id,
-      load: async () => ({ id: world.id = 'bbbbbbbb-0000' }),
+      load: async () => {
+        await world.loading()
+        return { id: world.id = clock ? `bbbbbbb${runs.length}-0000` : 'bbbbbbbb-0000' }
+      },
       root: async () => '/work/app',
       usage: async () => ({ context: {}, rateLimits: world.rateLimits })
     },
-    ui: { log: async (text: string) => answer(text), notify: async () => {}, toast: () => {} }
+    ui: {
+      log: async (text: string, { to }: { to?: string } = {}) => {
+        if (to !== 'debug') logs.push(text)
+        answer(text)
+      },
+      notify: async () => {},
+      toast: () => {}
+    }
   }
-  const fire = (event: string, e: object = {}, below: object = {}) => hooks[event]!($, e, async () => below)
+  const fire = (event: string, e: object = {}, below: object = {}): Promise<any> =>
+    hooks[event]!.reduceRight<() => Promise<unknown>>((next, hook) => () => hook($, e, next), async () => below)()
   /** The notes at a prompt that enters the session, written by the person or by the plugin. */
   const enter = async (kind: string): Promise<string[]> => {
     await fire('prompt.submit', { origin: { kind } })
     return (await fire('classic.UserPromptSubmit', { prompt: 'go', session_id: world.id })).additionalContext ?? []
   }
-  return { world, files, opened, fire, enter }
+  return { world, files, opened, fire, enter, runs, logs, times, refusals, timers }
+}
+/** The timers of the engine, on the clock of a test; `alive` has those that did not end. */
+function timersOf (clock: MockClock, alive = new Set<object>()) {
+  const timer = (ms: number, run: () => void, isOnce: boolean) => {
+    const one = { cancel: () => { alive.delete(one) } }
+    alive.add(one)
+    void (async () => {
+      while (alive.has(one)) {
+        await clock.sleep(ms)
+        if (!alive.has(one)) return
+        if (isOnce) alive.delete(one)
+        run()
+      }
+    })()
+    return one
+  }
+  return {
+    now: async () => clock.now(),
+    sleep: (ms: number) => clock.sleep(ms),
+    after: (ms: number, run: () => void) => timer(ms, run, true),
+    every: (ms: number, run: () => void) => timer(ms, run, false)
+  }
 }
 
 test('usage: a session that the plugin started by itself is not told to leave its handoff, until the person writes there', async () => {
@@ -1776,6 +1827,761 @@ test('hold: `sessionPoints` 0 goes on whatever the usage', { options: { ...alone
   await turn($)
   await w.clock.advance(20_000)
   expect(w.calls).toEqual(['load'])
+})
+
+type Idle = ReturnType<typeof idleWorld>
+const ID = 'aaaaaaaa-0000'
+/** What the plugin says of the handoff; the lines of the usage guard are not of these tests. */
+const said = (w: Idle) => w.logs.filter(line => line.startsWith('Handoff ready'))
+const waitsForYou = (why: string, path = PATH) => `Handoff ready, waiting for you: ${why}. ${path}`
+const DONE_AFTER = waitsForYou('work was done after the handoff was written')
+/** The last response used that much of the 5-hour limit, which resets 125 minutes later. */
+const spend = (w: Idle, percent: number) => { w.context.rateLimits = used(percent, new Date(w.clock.now() + 125 * MIN).toISOString()) }
+/** The session writes its handoff now, in that file. */
+function write (w: Idle, path = PATH, text = HANDOFF) {
+  w.files[path] = text
+  w.ages[path.slice(FOLDER.length + 1)] = NOW - w.clock.now()
+}
+/** A turn ends, with that much background work alive; after an answer alone do the Stop hooks run. */
+async function endTurn ($: any, { turnId = 't1', reason = 'answer', background = 0, isIdle = true } = {}) {
+  await arrive($)
+  if (reason === 'answer') await $.classic.Stop({ stop_hook_active: false, session_id: ID, background_tasks: Array(background).fill({}) })
+  await $.turn.complete({ turnId, answer: 'done', durationMs: 1, isAborted: reason === 'aborted', reason })
+  if (isIdle) await $.session.state({ status: 'idle' })
+}
+/** A turn of a minute that the person opened, and that wrote the handoff a second before its end. */
+async function works ($: any, w: Idle, end: Parameters<typeof endTurn>[1] & { text?: string } = {}) {
+  await $.prompt.submit(message('composer'))
+  await $.session.state({ status: 'busy' })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await w.clock.advance(MIN)
+  write(w, PATH, end.text)
+  await w.clock.advance(1000)
+  await endTurn($, end)
+}
+/** A prompt as the engine tells of it: an idle notice of another session, unless another `kind` is given. */
+const message = (kind = 'unclassified', isMeta = false, turnId?: string) =>
+  ({ text: 'x', wait: false, origin: { kind }, ...isMeta ? { isMeta } : {}, ...turnId ? { turnId } : {} }) as never
+type Notice = Parameters<typeof endTurn>[1] & { prompt?: object; ms?: number; during?: () => unknown }
+/** The whole turn that an automatic message opens, in the order of the engine; `during` it, the session does something. */
+async function notice ($: any, w: Idle, { prompt = message('unclassified', true), ms = 500, during, ...end }: Notice = {}) {
+  await $.session.state({ status: 'busy' })
+  await $.prompt.submit(prompt)
+  await $.turn.start({ text: 'x', turnId: 'n1' })
+  await w.clock.advance(ms)
+  await during?.()
+  await endTurn($, { turnId: 'n1', ...end })
+}
+/** A tool call, of the main loop or of a subagent. */
+async function act ($: any, tool: string, agentId?: string) {
+  await $.tool.call({ tool, ...tool === 'Bash' ? { command: 'ls' } : { file_path: '/work/app/a.py' }, ...agentId ? { agentId } : {} })
+  await after($, tool, { tool_input: { file_path: '/work/app/a.py' }, ...agentId ? { agent_id: agentId } : {} })
+}
+
+/** The four times at which a prompt can come: in the pause before going on or in a wait for usage, alone or with its turn. */
+const MOMENTS = [[50, false], [50, true], [96, false], [96, true]] as const
+
+for (const [kind, isMeta] of [['task-notification', false], ['peer', false], ['peer-send-message', false], ['unclassified', true]] as const) {
+  test(`notice: one of kind ${kind} stops neither the pause nor a wait for usage`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    for (const [percent, hasTurn] of MOMENTS) {
+      const at = `${percent}% ${hasTurn ? 'with its turn' : 'alone'}`
+      w.calls.length = 0
+      spend(w, percent)
+      const reset = w.clock.now() + 125 * MIN
+      await works($, w)
+      await w.clock.advance(1000)
+      if (hasTurn) await notice($, w, { prompt: message(kind, isMeta) })
+      else await $.prompt.submit(message(kind, isMeta))
+      // It goes on a pause after the turn, or a minute after the reset and a pause.
+      if (percent === 50) await w.clock.advance(hasTurn ? 2900 : 1900)
+      else await w.clock.set(reset + MIN)
+      expect([at, ...w.calls]).toEqual([at])
+      await w.clock.advance(percent === 50 ? 200 : MIN + 3100)
+      expect([at, ...w.calls]).toEqual([at, 'load'])
+      await w.clock.advance(20 * MIN)
+      expect([at, ...w.calls]).toEqual([at, 'load'])
+    }
+  })
+}
+
+for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'scheduled-trigger', 'auto-continuation', 'coordinator', 'slack-ping', 'projects-relay', 'unclassified', 'none']) {
+  test(`notice: ${kind === 'none' ? 'a turn without a prompt' : `a prompt of kind ${kind}${kind === 'unclassified' ? ' without `isMeta`' : ''}`} is no notice, and stops both`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    for (const [percent, hasTurn] of MOMENTS) {
+      if (kind === 'none' && !hasTurn) continue
+      spend(w, percent)
+      await works($, w)
+      await w.clock.advance(1000)
+      if (kind !== 'none') await $.prompt.submit(message(kind))
+      if (hasTurn) {
+        await $.session.state({ status: 'busy' })
+        await $.turn.start({ text: 'x', turnId: 'n1' })
+        await endTurn($, { turnId: 'n1' })
+      }
+      await w.clock.advance(200 * MIN)
+      expect([percent, hasTurn, ...w.calls]).toEqual([percent, hasTurn])
+      // Nor does a notice that comes later bring it back.
+      await notice($, w)
+      await w.clock.advance(200 * MIN)
+      expect([percent, hasTurn, ...w.calls]).toEqual([percent, hasTurn])
+    }
+  })
+}
+
+test('notice: right after the turn that wrote the handoff, before anything was decided, it leaves it as it was', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await works($, w, { isIdle: false })
+  await w.clock.advance(62)
+  await notice($, w)
+  await w.clock.advance(3100)
+  expect(w.calls).toEqual(['load'])
+  // The session had gone idle, and the decision was on its way.
+  await works($, w, { isIdle: false })
+  const deciding = $.session.state({ status: 'idle' })
+  await notice($, w, { ms: 5000 })
+  await deciding
+  await w.clock.advance(2900)
+  expect(w.calls).toEqual(['load'])
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load', 'load'])
+})
+
+test('notice: several in a row leave it as it was too', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await works($, w)
+  await notice($, w)
+  await w.clock.advance(2000)
+  await notice($, w, { isIdle: false })
+  await notice($, w, { isIdle: false })
+  await notice($, w)
+  await w.clock.advance(2900)
+  expect(w.calls).toEqual([])
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('notice: the session is not cleared while its turn runs, or is about to, also when the pause or the wait ends then', alone, async ($, on) => {
+  const w = idleWorld(on)
+  for (const [percent, ms] of [[50, 10_000], [96, 130 * MIN]] as const) {
+    w.calls.length = 0
+    // The pause ends in the turn.
+    spend(w, percent)
+    await works($, w)
+    await notice($, w, { ms, during: () => expect([percent, ...w.calls]).toEqual([percent]) })
+    await w.clock.advance(2900)
+    expect([percent, ...w.calls]).toEqual([percent])
+    await w.clock.advance(200)
+    expect([percent, ...w.calls]).toEqual([percent, 'load'])
+    // It ends before the turn starts, and even before its prompt.
+    spend(w, percent)
+    await works($, w)
+    await $.session.state({ status: 'busy' })
+    await w.clock.advance(ms)
+    await $.prompt.submit(message('peer'))
+    await w.clock.advance(ms)
+    await $.turn.start({ text: 'x', turnId: 'n1' })
+    await endTurn($, { turnId: 'n1' })
+    expect([percent, ...w.calls]).toEqual([percent, 'load'])
+    await w.clock.advance(20 * MIN)
+    expect([percent, ...w.calls]).toEqual([percent, 'load', 'load'])
+  }
+})
+
+test('notice: a session that is busy, or waits on its person, and has no turn goes on once it is idle again', alone, async ($, on) => {
+  const w = idleWorld(on)
+  for (const status of ['busy', 'waiting'] as const) {
+    w.calls.length = 0
+    await works($, w)
+    await $.session.state({ status })
+    await w.clock.advance(20_000)
+    expect([status, ...w.calls]).toEqual([status])
+    await $.session.state({ status: 'idle' })
+    await w.clock.advance(2900)
+    expect([status, ...w.calls]).toEqual([status])
+    await w.clock.advance(20_000)
+    expect([status, ...w.calls]).toEqual([status, 'load'])
+  }
+  // A wait says nothing again, as nobody wrote below its line.
+  spend(w, 96)
+  w.logs.length = 0
+  await works($, w)
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'idle' })
+  await w.clock.advance(5 * MIN)
+  expect(said(w).length).toBe(1)
+})
+
+test('notice: what came while the handoff was being decided on is seen, and the same state told twice starts no second pause', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const busy = async () => {
+    w.now.reading = async () => {}
+    await $.session.state({ status: 'busy' })
+  }
+  // At the end of the turn, and at that of the pause.
+  w.now.reading = busy
+  await works($, w)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  await $.session.state({ status: 'idle' })
+  w.now.reading = busy
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  await $.session.state({ status: 'idle' })
+  await w.clock.advance(2000)
+  await $.session.state({ status: 'idle' })
+  await w.clock.advance(1100)
+  expect(w.calls).toEqual(['load'])
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+  // Nothing is said in the turn either.
+  spend(w, 96)
+  w.logs.length = 0
+  w.now.reading = busy
+  await works($, w)
+  expect(said(w)).toEqual([])
+  await $.session.state({ status: 'idle' })
+  expect(said(w).length).toBe(1)
+})
+
+test('notice: a turn whose `busy` was not told is seen by its start', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await works($, w)
+  await $.prompt.submit(message('peer'))
+  await $.turn.start({ text: 'x', turnId: 'n1' })
+  await w.clock.advance(10_000)
+  expect(w.calls).toEqual([])
+  await endTurn($, { turnId: 'n1' })
+  await w.clock.advance(2900)
+  expect(w.calls).toEqual([])
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('notice: a turn that began while the session was being cleared, which the engine then refuses, stops nothing; any other refusal does', async (_, on) => {
+  for (const hasTurn of [true, false]) {
+    const w = chain(on)
+    await w.reach(50)
+    w.world.loading = async () => {
+      w.world.loading = async () => {}
+      if (hasTurn) {
+        await w.fire('prompt.submit', message('peer'))
+        await w.fire('turn.start', { turnId: 'n' })
+      }
+      throw new Error('a turn or a dialog')
+    }
+    await w.ends('Task 2.')
+    await w.clock.advance(20_000)
+    expect([hasTurn, w.runs.length, ...w.logs]).toEqual([hasTurn, 0, ...hasTurn ? [] : [expect.stringContaining('waiting for you: Error: a turn or a dialog')]])
+    await w.fire('turn.complete', { reason: 'answer' })
+    await w.fire('session.state', { status: 'idle' })
+    await w.clock.advance(20_000)
+    expect([hasTurn, w.runs.length, w.logs.length]).toEqual([hasTurn, hasTurn ? 1 : 0, hasTurn ? 0 : 1])
+  }
+})
+
+test('notice: a session has one timer at most, in the pause and in the wait', async (_, on) => {
+  const w = chain(on)
+  await w.reach(50)
+  await w.ends('Task 2.')
+  await w.fire('session.state', { status: 'idle' })
+  expect(w.timers.size).toBe(1)
+  await w.notice()
+  await w.notice()
+  expect(w.timers.size).toBe(1)
+  await w.reach(96)
+  await w.clock.advance(5000)
+  expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([0, 1, 1])
+  await w.notice()
+  await w.notice()
+  expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([0, 3, 1])
+  await w.clock.advance(130 * MIN)
+  expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([1, 3, 0])
+})
+
+test('notice: the 12 hours of a wait count from its last line, which says them', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: weekly(99) })
+  await works($, w)
+  await w.clock.advance(6 * 60 * MIN)
+  await notice($, w)
+  await w.clock.advance(12 * 60 * MIN - MIN)
+  expect(said(w)).toEqual(Array(2).fill(expect.stringContaining('only if you change account in the next 12 h')))
+  await w.clock.advance(2 * MIN)
+  expect(said(w).slice(2)).toEqual([waitsForYou('it waited 12 h for the usage limit')])
+})
+
+test('notice: a wait that a person ended is not given up later, in the middle of their work', alone, async ($, on) => {
+  const w = idleWorld(on, { files: signedIn, rateLimits: weekly(99) })
+  await works($, w)
+  await w.clock.advance(11 * 60 * MIN)
+  await $.prompt.submit(message('composer'))
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await w.clock.advance(2 * 60 * MIN)
+  await endTurn($, { turnId: 't2' })
+  expect(said(w)).toEqual([expect.stringContaining('only if you change account in the next 12 h')])
+})
+
+test('notice: after its turn a wait for usage says its line again, with one look a minute, and names the handoff there is', alone, async ($, on) => {
+  let looks = 0
+  on('clock.every', { ms: MIN }, (_, e, next) => {
+    looks++
+    return next(e)
+  })
+  const w = idleWorld(on, { files: signedIn, rateLimits: used(96) })
+  const line = (left: string, path = PATH) => HELD.replace('2 h 6 min', left).replace(PATH, path)
+  await works($, w)
+  await $.session.state({ status: 'idle' })
+  expect(said(w)).toEqual([line('2 h 5 min')])
+  await w.clock.set(NOW + 65 * MIN)
+  await notice($, w)
+  await $.session.state({ status: 'idle' })
+  expect(said(w)).toEqual([line('2 h 5 min'), line('1 h 0 min')])
+  await notice($, w, { prompt: message('peer'), reason: 'error' })
+  const next = PATH.replace('114800', '130500')
+  await notice($, w, { during: () => {
+    delete w.files[PATH]
+    write(w, next)
+  } })
+  expect(said(w).slice(2)).toEqual([line('1 h 0 min'), line('1 h 0 min', next)])
+  looks = 0
+  await w.clock.advance(20 * MIN)
+  expect(looks).toBe(20)
+  expect(said(w).length).toBe(4)
+  await w.clock.set(NOW + 127 * MIN)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('notice: it does not bring back a handoff that the person was told about, or that an interrupted turn left; one written again counts', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const again = { during: () => write(w) }
+  for (const stops of ['a text in the box', 'an interruption']) {
+    w.calls.length = 0
+    w.now.draft = stops === 'an interruption' ? '' : 'wait'
+    await works($, w, stops === 'an interruption' ? { reason: 'aborted' } : {})
+    w.now.draft = ''
+    await notice($, w)
+    await notice($, w)
+    await w.clock.advance(20_000)
+    expect([stops, ...w.calls]).toEqual([stops])
+    await notice($, w, again)
+    await w.clock.advance(20_000)
+    expect([stops, ...w.calls]).toEqual([stops, 'load'])
+  }
+  expect(said(w)).toEqual([waitsForYou('there is text in the prompt box'), waitsForYou('a dialog is open'), waitsForYou('a dialog is open')])
+})
+
+for (const [what, tool, agentId] of [
+  ['Bash', 'Bash', undefined], ['SendMessage', 'SendMessage', undefined], ['Edit', 'Edit', undefined], ['Bash of a subagent', 'Bash', 'a1'], ['a call that was refused', 'Bash', undefined]
+] as const) {
+  test(`notice: a turn of one that did something after the handoff stops the work, and says so: ${what}`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    w.now.deny = what.includes('refused')
+    for (const percent of [50, 96]) {
+      w.logs.length = 0
+      spend(w, percent)
+      await works($, w)
+      await notice($, w, { during: () => act($, tool, agentId), isIdle: percent === 96 })
+      if (percent === 50) await notice($, w) // another that does nothing, before anything was decided
+      await w.clock.advance(200 * MIN)
+      expect([percent, ...w.calls]).toEqual([percent])
+      expect(said(w).slice(percent === 50 ? 0 : 1)).toEqual([DONE_AFTER])
+    }
+  })
+}
+
+test('notice: a turn of one that only read does not stop the work, and the turn of a person is looked at as ever', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await works($, w)
+  await notice($, w, { during: async () => {
+    for (const tool of ['Read', 'Grep', 'Glob', 'ToolSearch', 'ListAgents']) await act($, tool)
+    await act($, 'Read', 'a1')
+  } })
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+  // A command after the handoff, such as its check, in the turn that wrote it.
+  await works($, w, { isIdle: false })
+  await act($, 'Bash')
+  await $.session.state({ status: 'idle' })
+  await notice($, w)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load', 'load'])
+})
+
+test('notice: with the handoff written again in its turn, the rules are those of any turn', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const again = async (tool: string) => {
+    await act($, 'Bash')
+    write(w)
+    await w.clock.advance(1000)
+    await act($, tool)
+  }
+  await works($, w)
+  await notice($, w, { during: () => again('Bash') })
+  await w.clock.advance(1000)
+  await notice($, w)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+
+  await works($, w)
+  await notice($, w, { during: () => again('Bash') })
+  await notice($, w, { during: () => act($, 'Bash') })
+  await works($, w)
+  await notice($, w, { during: () => again('Edit') })
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+  expect(said(w).slice(1)).toEqual([DONE_AFTER, waitsForYou('files changed after the handoff was written')])
+})
+
+test('notice: a person stops the work before, during and after its turn', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const person = (turnId?: string) => $.prompt.submit(message('composer', false, turnId))
+  for (const percent of [50, 96]) {
+    for (const [when, run] of [
+      ['before', async () => { await person(); await notice($, w) }],
+      ['during', () => notice($, w, { during: () => person('n1') })],
+      ['during, with the handoff written again before', () => notice($, w, { during: async () => { write(w); await w.clock.advance(1000); await person('n1') } })],
+      ['during, and then another notice', async () => { await notice($, w, { during: () => person('n1') }); await notice($, w) }],
+      ['after', async () => { await notice($, w); await person() }],
+      ['with Esc', () => notice($, w, { reason: 'aborted' })],
+      ['with Esc, and then another notice', async () => { await notice($, w, { reason: 'aborted', isIdle: false }); await notice($, w) }]
+    ] as const) {
+      spend(w, percent)
+      await works($, w)
+      await run()
+      await w.clock.advance(200 * MIN)
+      expect([percent, when, ...w.calls]).toEqual([percent, when])
+    }
+  }
+  expect(said(w).filter(line => line.includes('waiting for you'))).toEqual([])
+  // What the session writes for that person counts.
+  spend(w, 50)
+  await works($, w)
+  await notice($, w, { during: async () => { await person('n1'); await w.clock.advance(1000); write(w) } })
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('notice: what a person writes in the middle of any other turn changes nothing, as ever', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await works($, w, { isIdle: false })
+  await $.prompt.submit(message('composer', false, 't1'))
+  await endTurn($)
+  await notice($, w)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('notice: a turn of one that failed is as if it had not come, unless it did something', alone, async ($, on) => {
+  const w = idleWorld(on)
+  await works($, w)
+  await notice($, w, { reason: 'error' })
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+  spend(w, 96)
+  w.logs.length = 0
+  await works($, w)
+  await notice($, w, { reason: 'error' })
+  expect(said(w).map(line => line.slice(0, 43))).toEqual(Array(2).fill('Handoff ready. The 5-hour limit is 96% used'))
+  await w.clock.advance(130 * MIN)
+  expect(w.calls).toEqual(['load', 'load'])
+
+  spend(w, 50)
+  w.logs.length = 0
+  await works($, w)
+  await notice($, w, { reason: 'error', during: () => act($, 'Bash') })
+  await works($, w)
+  await notice($, w, { reason: 'error', during: () => write(w) })
+  // The turn that wrote the handoff had failed, and the person was not told yet.
+  await works($, w, { reason: 'error', isIdle: false })
+  await notice($, w)
+  await works($, w)
+  await notice($, w, { reason: 'refusal' })
+  await notice($, w)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load', 'load'])
+  expect(said(w)).toEqual([DONE_AFTER, waitsForYou('the turn ended with: error'), waitsForYou('the turn ended with: error')])
+})
+
+test('notice: background work stops the work at the end of its turn, and its own notice starts nothing', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const done = { prompt: message('task-notification') }
+  await works($, w)
+  await notice($, w, { background: 2 })
+  await notice($, w, done)
+  await works($, w, { background: 1 })
+  await notice($, w, done)
+  // With an agent alive the session does not go idle: nobody was told, and the handoff does not know what the agent did.
+  await works($, w, { background: 1, isIdle: false })
+  await notice($, w, done)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+  expect(said(w)).toEqual([waitsForYou('2 background task(s) still running'), waitsForYou('1 background task(s) still running'), DONE_AFTER])
+  // Once it knows, it goes on.
+  await works($, w, { background: 1, isIdle: false })
+  await notice($, w, { ...done, during: () => write(w) })
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual(['load'])
+})
+
+test('notice: one that did not enter, or that came into a turn, opens none, and the next turn without a prompt is of nobody known', alone, async ($, on) => {
+  const w = idleWorld(on)
+  for (const isDropped of [true, false]) {
+    await works($, w, { isIdle: isDropped })
+    w.now.drop = isDropped
+    await $.prompt.submit(message('peer', false, isDropped ? undefined : 't1'))
+    w.now.drop = false
+    if (!isDropped) await endTurn($)
+    await $.turn.start({ text: '', turnId: 't2' })
+    await endTurn($, { turnId: 't2' })
+    await w.clock.advance(20_000)
+    expect([isDropped, ...w.calls]).toEqual([isDropped])
+  }
+})
+
+test('notice: in another session of the terminal it starts nothing with an old handoff of that one', alone, async ($, on) => {
+  const w = idleWorld(on)
+  const start = (session_id: string) => $.classic.SessionStart({ source: 'resume', session_id, cwd: '/work/app' } as never)
+  await start(ID)
+  await works($, w, { isIdle: false })
+  w.now.session = 'bbbbbbbb-0000'
+  write(w, PATH.replace('aaaaaaaa', 'bbbbbbbb'))
+  await start(w.now.session)
+  await w.clock.advance(1000)
+  await notice($, w)
+  await w.clock.advance(20_000)
+  expect(w.calls).toEqual([])
+})
+
+/**
+ * Sessions that go on one after another, on the clock of the test: `ends` is the turn in which the open one writes its handoff, with
+ * that next step, at that much of the 5-hour limit; `tell` says to it how much that is before, as a note or as the text of the skill.
+ */
+function chain (on: On, options: Record<string, unknown> = {}) {
+  const clock = mock.clock(on, { now: NOW })
+  const h = byHand({ ...alone.options, showReport: false, ...options }, clock)
+  let resetsAt = ''
+  const reach = async (percent: number, minutes = 125) => {
+    resetsAt = new Date(clock.now() + minutes * MIN).toISOString()
+    h.world.rateLimits = used(percent, resetsAt)
+    await h.fire('session.measure', { changed: ['rateLimits'] })
+  }
+  const note = async () => (await h.fire('classic.PostToolUse', { tool_name: 'Read', tool_input: {}, session_id: h.world.id })).additionalContext ?? []
+  const skill = async (args: string) => {
+    const e = resuming(args) as { text: string }
+    return (await h.fire('skill.prompt', e, { text: e.text })).text as string
+  }
+  const writes = (step: string) => {
+    const path = `${FOLDER}/20261205-120000-${h.world.id.slice(0, 8)}.md`
+    h.files[path] = HANDOFF.replace('Task 2.', step)
+    h.times[path] = clock.now()
+    return path
+  }
+  const notice = async (during?: () => unknown) => {
+    await h.fire('session.state', { status: 'busy' })
+    await h.fire('prompt.submit', message('peer'))
+    await h.fire('turn.start', { turnId: 'n' })
+    await clock.advance(1000)
+    await during?.()
+    await h.fire('turn.complete', { reason: 'answer' })
+    await h.fire('session.state', { status: 'idle' })
+    await clock.settle()
+  }
+  const ends = async (step: string) => {
+    await h.fire('turn.start', { turnId: 't' })
+    await clock.advance(1000)
+    writes(step)
+    await clock.advance(1000)
+    await h.fire('turn.complete', { reason: 'answer' })
+    await h.fire('session.state', { status: 'idle' })
+    await clock.settle()
+  }
+  /** The first session goes on to the second one, which has the same next step; what that one uses says nothing of the pace of the first. */
+  const begin = async () => {
+    await reach(50)
+    await ends('Task 2.')
+    await clock.advance(21 * MIN)
+    expect(h.runs.length).toBe(1)
+  }
+  const signIn = (id: string) => {
+    h.files[LOGIN] = login(id)
+    h.times[LOGIN] = (h.times[LOGIN] ?? NOW) + 1 // it is read again only when it changed
+  }
+  return { ...h, clock, reach, note, skill, writes, notice, ends, begin, signIn, resetsAt: () => resetsAt }
+}
+const SAME = 'the next step is the same as in the previous handoff'
+
+for (const [how, percent] of [['by the note', 91], ['by the skill', 91], ['by the skill, and then past the closing point', 96]] as const) {
+  test(`usage: a session told of it ${how} that closes with the same step waits for the reset, and the next one is a loop`, async (_, on) => {
+    const w = chain(on)
+    await w.begin()
+    await w.reach(91)
+    if (how === 'by the note') expect((await w.note())[0]).toContain('91% used')
+    else expect(await w.skill(' /h/1.md unattended')).toContain('91% used')
+    w.world.rateLimits = used(percent, w.resetsAt())
+    await w.ends('Task 2.')
+    await w.clock.advance(20_000)
+    expect(w.runs.length).toBe(1)
+    expect(w.logs).toEqual([expect.stringContaining(`Handoff ready. The 5-hour limit is ${percent}% used: the next session starts by itself when it resets, in 2 h 5 min (${w.resetsAt()}), or when you change account.`)])
+    await w.clock.set(Date.parse(w.resetsAt()) + 50_000)
+    expect(w.runs.length).toBe(1)
+    await w.clock.advance(MIN + 10_000)
+    expect(w.runs.length).toBe(2)
+    // It was told nothing.
+    await w.reach(5)
+    await w.ends('Task 2.')
+    await w.clock.advance(20 * MIN)
+    expect(w.runs.length).toBe(2)
+    expect(w.logs.slice(1)).toEqual([expect.stringContaining(SAME)])
+  })
+}
+
+test('usage: that wait ends with another account, whatever that one has left', async (_, on) => {
+  const w = chain(on)
+  await w.begin()
+  w.signIn('b-2')
+  await w.reach(92, 200)
+  await w.note()
+  w.signIn('a-1')
+  await w.clock.advance(1000)
+  await w.reach(91)
+  await w.note()
+  await w.ends('Task 2.')
+  await w.clock.advance(5 * MIN)
+  expect([w.runs.length, w.logs.length]).toEqual([1, 1])
+  w.signIn('b-2')
+  await w.clock.advance(MIN + 10_000)
+  expect(w.runs.length).toBe(2)
+})
+
+test('usage: what a session was told counts for all of it, whatever the account and the window of then', async (_, on) => {
+  const w = chain(on)
+  await w.begin()
+  await w.reach(91)
+  await w.note()
+  w.signIn('b-2')
+  await w.clock.advance(1000)
+  await w.reach(92, 200)
+  await w.ends('Task 2.')
+  await w.clock.advance(20_000)
+  expect(w.runs.length).toBe(1)
+  expect(w.logs).toEqual([expect.stringContaining('Handoff ready. The 5-hour limit is 92% used')])
+})
+
+test('usage: with the limit reset, or another account, by the time it closes, it goes on at once, and then the same step is a loop', async (_, on) => {
+  for (const other of [false, true]) {
+    const w = chain(on)
+    await w.begin()
+    await w.reach(91)
+    await w.skill(' /h/1.md unattended')
+    if (other) w.signIn('b-2')
+    await w.clock.advance(1000)
+    await w.reach(3, 300)
+    await w.ends('Task 2.')
+    await w.clock.advance(5000)
+    expect([other, w.runs.length, ...w.logs]).toEqual([other, 2])
+    await w.ends('Task 2.')
+    await w.clock.advance(5000)
+    expect([other, w.runs.length, ...w.logs]).toEqual([other, 2, expect.stringContaining(SAME)])
+  }
+})
+
+test('usage: near the limit, the same step of a session that was not told is a loop, and another step goes on at once', async (_, on) => {
+  const untold = chain(on)
+  await untold.begin()
+  await untold.reach(91)
+  await untold.ends('Task 2.')
+  await untold.clock.advance(200 * MIN)
+  expect(untold.runs.length).toBe(1)
+  expect(untold.logs).toEqual([expect.stringContaining(SAME)])
+
+  const told = chain(on)
+  await told.begin()
+  await told.reach(91)
+  await told.note()
+  await told.ends('Task 3.')
+  await told.clock.advance(5000)
+  expect([told.runs.length, ...told.logs]).toEqual([2])
+})
+
+test('usage: a session told to go on whatever the usage was told nothing of it', async (_, on) => {
+  for (const before of [false, true]) {
+    const w = chain(on)
+    await w.begin()
+    await w.reach(91)
+    if (before) await w.note()
+    await w.skill(' /h/1.md --forced')
+    await w.note()
+    await w.ends('Task 2.')
+    await w.clock.advance(200 * MIN)
+    expect([before, w.runs.length, ...w.logs]).toEqual([before, 1, expect.stringContaining(SAME)])
+  }
+})
+
+test('usage: what the skill says near the limit does not take the place of the note', async ($, on) => {
+  usageWorld(on, 91)
+  await arrive($)
+  expect((await $.skill.prompt(resuming(' /h/1.md unattended'))).text).toContain('91% used')
+  expect((await call($))[0]).toContain('91% used')
+  expect(await call($)).toEqual([])
+})
+
+test('notice: in the wait of a session that closed with the same step, one written again with it waits too, also once there is more usage left for each', async (_, on) => {
+  const w = chain(on)
+  const others = [11, 12, 13, 14, 15]
+  for (const pid of others) open(w.files, pid)
+  await w.begin()
+  await w.reach(70)
+  expect((await w.note())[0]).toContain('70% used')
+  await w.ends('Task 2.')
+  await w.clock.advance(20_000)
+  const first = `Handoff ready. The 5-hour limit is 70% used: the next session starts by itself when it resets, in`
+  expect(w.logs).toEqual([expect.stringContaining(first)])
+  await w.notice(() => w.writes('Task 2.'))
+  await w.clock.advance(20_000)
+  expect(w.logs).toEqual(Array(2).fill(expect.stringContaining(first)))
+  for (const pid of others) delete w.files[`/home/me/.claude/sessions/${pid}.json`]
+  await w.clock.advance(10 * MIN)
+  await w.notice()
+  await w.clock.advance(20_000)
+  expect(w.logs).toEqual(Array(3).fill(expect.stringContaining(first)))
+  expect(w.runs.length).toBe(1)
+  await w.clock.set(Date.parse(w.resetsAt()) + 2 * MIN)
+  expect(w.runs.length).toBe(2)
+  expect(w.logs.length).toBe(3)
+})
+
+test('notice: in the wait, one written again with another step goes on at once near the limit', async (_, on) => {
+  const w = chain(on)
+  await w.begin()
+  await w.reach(91)
+  await w.note()
+  await w.ends('Task 2.')
+  await w.notice(() => w.writes('Task 3.'))
+  await w.clock.advance(5000)
+  expect([w.runs.length, w.logs.length]).toEqual([2, 1])
+  await w.clock.advance(200 * MIN)
+  expect([w.runs.length, w.logs.length]).toEqual([2, 1])
+})
+
+test('notice: in the new session, before it resumes the handoff, it is not that session going on, nor the person', async (_, on) => {
+  for (const [what, prompt, reason, resumes] of [
+    ['a notice', message('unclassified', true), 'answer', true], ['a failed one', message('peer'), 'error', true],
+    ['one that the person interrupts', message('peer'), 'aborted', false], ['a person', message('composer'), 'answer', false]
+  ] as const) {
+    const w = chain(on)
+    w.refusals.push(new Error('busy'))
+    await w.reach(50)
+    await w.ends('Task 2.')
+    await w.clock.advance(3000)
+    expect([what, w.world.id.slice(0, 7), w.runs.length]).toEqual([what, 'bbbbbbb', 0]) // refused once: it tries again in a second
+    await w.fire('session.state', { status: 'busy' })
+    await w.fire('prompt.submit', prompt)
+    await w.fire('turn.start', { turnId: 'n' })
+    await w.fire('turn.complete', { reason })
+    await w.fire('session.state', { status: 'idle' })
+    await w.clock.advance(20_000)
+    expect([what, ...w.runs, ...w.logs]).toEqual([what, ...resumes ? [`resume ${FOLDER}/20261205-120000-aaaaaaaa.md unattended`] : []])
+  }
 })
 
 const STARTS = { options: { ...LARGE, startTokens: 136_000, maxStartTokens: 300_000 } }

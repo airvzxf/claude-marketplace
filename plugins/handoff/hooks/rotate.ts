@@ -4,11 +4,22 @@
 import { section } from './guard'
 import { type Quota, usedOf } from './quota'
 
+/** A turn of the main loop: when its prompt entered, and how it ended. */
+export type Turn = {
+  startedAt: number
+  reason?: string
+  /** Whether a notice opened it: then the handoff of the turn `before` it still counts. */
+  isNotice?: boolean
+  before?: Turn
+  /** Whether anything but reading was done in it, or went on in the background until it came. */
+  hasActed?: boolean
+}
+
 export type Facts = {
   /** The session's own open handoff, when there is one. */
   handoff?: { path: string; mtimeMs: number; text: string }
-  /** The last turn of the main loop: when its prompt entered, and how it ended. */
-  turn?: { startedAt: number; reason?: string }
+  /** The last turn of the main loop. */
+  turn?: Turn
   /** When a file other than a handoff was last edited. */
   lastEditAt?: number
   /** Background work still alive when the turn stopped. */
@@ -22,6 +33,8 @@ export type Facts = {
   previousStep?: string
   /** How close the account is to a usage limit; undefined when it is not known. */
   quota?: Quota
+  /** Whether the session was told that it was close to one. */
+  isWarned?: boolean
 }
 
 export type Decision =
@@ -106,9 +119,16 @@ export const lookNote = (path: string) =>
 const WAITS = /^[\W_]*(?:(?:after|once|when|wait(?:s|ing)?|tras|después de|cuando|esper(?:a|ar|ando))\s[^.:;,\n]*|(?:blocked|bloquead[oa])\b[^.;,\n]*)\bQ\d+\b/i
 
 export function decide (f: Facts): Decision {
-  const { handoff, turn } = f
-  // A handoff older than the last prompt belongs to a turn already left behind: the person went on here.
-  if (!handoff || !turn || handoff.mtimeMs < turn.startedAt || turn.reason === 'aborted') return { action: 'none' }
+  const { handoff } = f
+  if (!handoff) return { action: 'none' }
+  // The turn that wrote it. A later one leaves it behind, as the person went on here, unless a notice opened it and nobody cut it.
+  let turn = f.turn
+  let isOutdated = false
+  for (; turn && handoff.mtimeMs < turn.startedAt; turn = turn.before) {
+    if (turn.reason !== 'answer' && turn.reason !== 'error') return { action: 'none' }
+    isOutdated ||= turn.hasActed === true
+  }
+  if (!turn || turn.reason === 'aborted') return { action: 'none' }
   const toSee = looksFirst(handoff.text)
   const stop = (reason: string, isCheckIn = toSee !== undefined || f.rotations >= f.maxRotations): Decision =>
     ({ action: 'stop', path: handoff.path, reason, isCheckIn })
@@ -122,14 +142,17 @@ export function decide (f: Facts): Decision {
   const step = section(handoff.text, 'Next step')
   if (!step) return stop('the handoff has no next step')
   if (WAITS.test(step)) return stop('the next step depends on an open question')
+  if (isOutdated) return stop('work was done after the handoff was written')
   if (f.lastEditAt !== undefined && f.lastEditAt > handoff.mtimeMs) return stop('files changed after the handoff was written')
   if (f.background > 0) return stop(`${f.background} background task(s) still running`)
   const isSpent = f.quota?.level === 2
-  // A session that had to close for the usage may have done nothing of its step: that is no loop.
-  if (step === f.previousStep && !isSpent) return stop('the next step is the same as in the previous handoff', true)
+  const isSame = step === f.previousStep
+  // A session that closed for the usage, or took only what fitted in it, may have done nothing of its step: that is no loop.
+  if (isSame && !isSpent && !f.isWarned) return stop('the next step is the same as in the previous handoff', true)
   if (f.rotations >= f.maxRotations) return stop(`${f.rotations} session(s) in a row without you`)
   if (f.draft.trim()) return stop('there is text in the prompt box')
-  if (f.quota && isSpent) {
+  // Near the limit, one more session on that step would not have room for it either.
+  if (f.quota && (isSpent || (isSame && f.quota.level === 1))) {
     return f.quota.window.resetsAt === undefined ? stop(`the ${usedOf(f.quota)}`) : { action: 'hold', path: handoff.path, quota: f.quota }
   }
   return { action: 'rotate', path: handoff.path, step }
@@ -137,3 +160,10 @@ export function decide (f: Facts): Decision {
 
 /** The origins of a prompt that a person wrote, here or from another device. */
 export const isPerson = (kind: string) => kind === 'composer' || kind === 'bridge' || kind === 'channel'
+
+/** Whether a prompt is an automatic message: of a background task, of another session, or one that the engine queued by itself, with no origin. */
+export const isNotice = (kind: string, isMeta = false) =>
+  kind === 'task-notification' || kind === 'peer' || kind === 'peer-send-message' || (kind === 'unclassified' && isMeta)
+
+/** The tools whose call counts as something done after a handoff: all but those that only read. A command may only read too, but nobody knows. */
+export const ACTS = /^(?!(?:Read|Grep|Glob|ToolSearch|ListAgents)$)/

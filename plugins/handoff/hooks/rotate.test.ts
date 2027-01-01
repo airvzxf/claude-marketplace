@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Quota } from './quota'
-import { continueAlone, decide, type Facts, looksFirst, offGoal, skipsLook } from './rotate'
+import { continueAlone, decide, type Facts, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
   `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
@@ -214,4 +214,55 @@ test('with no usage left it holds, after every other reason to stop', () => {
   expect(reason(facts({ quota, draft: 'wait' }))).toBe('there is text in the prompt box')
   expect(reason(facts({ quota }, text('no (Q1)')))).toBe('Q1')
   expect(reason(facts({ quota: { ...quota, window: { kind: 'five_hour', percent: 86.4 } } }))).toBe('the 5-hour limit is 86% used')
+})
+
+/** A turn that an automatic message opened at that time, after the one of `facts`, and how it ended. */
+const notice = (startedAt: number, over: Partial<Turn> = {}, before: Turn | undefined = { startedAt: 100, reason: 'answer' }): Turn =>
+  ({ startedAt, reason: 'answer', isNotice: true, before, ...over })
+
+test('the turn of a notice leaves the handoff before it as it was, also when it failed, and through several', () => {
+  const on = { action: 'rotate', path: '/h/1-aaaaaaaa.md', step: 'Task 3: add slugify.' }
+  for (const reason of ['answer', 'error']) {
+    expect(decide(facts({ turn: notice(300, { reason }) }))).toEqual(on)
+    expect(decide(facts({ turn: notice(400, {}, notice(300, { reason })) }))).toEqual(on)
+  }
+  // The one before is the one that says how the handoff was left.
+  expect(reason(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'error' }) }))).toBe('the turn ended with: error')
+  expect(decide(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'aborted' }) }))).toEqual({ action: 'none' })
+  expect(decide(facts({ turn: notice(300, {}, { startedAt: 250, reason: 'answer' }) }))).toEqual({ action: 'none' })
+  expect(decide(facts({ turn: { ...notice(300), before: undefined } }))).toEqual({ action: 'none' })
+})
+
+test('the turn of a notice that was interrupted, was refused or did not end leaves it behind, for the ones after it too', () => {
+  for (const reason of ['aborted', 'refusal', undefined]) {
+    expect([reason, decide(facts({ turn: notice(300, { reason }) })).action]).toEqual([reason, 'none'])
+    expect([reason, decide(facts({ turn: notice(400, {}, notice(300, { reason })) })).action]).toEqual([reason, 'none'])
+  }
+})
+
+test('work done in the turn of a notice stops, unless that turn wrote the handoff', () => {
+  const stop = { action: 'stop', path: '/h/1-aaaaaaaa.md', reason: 'work was done after the handoff was written', isCheckIn: false }
+  expect(decide(facts({ turn: notice(300, { hasActed: true }) }))).toEqual(stop)
+  expect(decide(facts({ turn: notice(300, { hasActed: true, reason: 'error' }) }))).toEqual(stop)
+  expect(decide(facts({ turn: notice(400, {}, notice(300, { hasActed: true })) }))).toEqual(stop)
+  expect(decide(facts({ turn: notice(150, { hasActed: true }) })).action).toBe('rotate')
+  expect(decide(facts({ turn: notice(300, {}, notice(150, { hasActed: true })) })).action).toBe('rotate')
+  expect(decide(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'answer', hasActed: true }) })).action).toBe('rotate')
+  // Written in it, the rules of any turn.
+  expect(reason(facts({ turn: notice(150, { hasActed: true }), lastEditAt: 201 }))).toBe('files changed after the handoff was written')
+  expect(reason(facts({ turn: notice(150, { reason: 'error' }) }))).toBe('the turn ended with: error')
+})
+
+test('the same step again is no loop after the session was told of the usage: near a limit it waits, and else goes on', () => {
+  const quota: Quota = { window: { kind: 'five_hour', percent: 88, resetsAt: 900 }, level: 1, closeAt: 95, pace: 1, sessions: 1, at: 300 }
+  const same = (over: Partial<Facts>) => decide(facts({ previousStep: 'Task 3: add slugify.', ...over }))
+  expect(same({ quota, isWarned: true })).toEqual({ action: 'hold', path: '/h/1-aaaaaaaa.md', quota })
+  expect(same({ quota: { ...quota, level: 2 }, isWarned: true }).action).toBe('hold')
+  expect(same({ quota: { ...quota, level: 0 }, isWarned: true }).action).toBe('rotate')
+  expect(same({ isWarned: true }).action).toBe('rotate')
+  for (const level of [0, 1] as const) expect(same({ quota: { ...quota, level } })).toMatchObject({ action: 'stop', isCheckIn: true })
+  expect(same({ quota: { ...quota, window: { kind: 'five_hour', percent: 88 } }, isWarned: true })).toMatchObject({ action: 'stop', reason: 'the 5-hour limit is 88% used' })
+  expect(same({ quota, isWarned: true, draft: 'wait' })).toMatchObject({ action: 'stop', reason: 'there is text in the prompt box' })
+  // With another step it goes on near the limit, told or not.
+  for (const isWarned of [true, false]) expect(decide(facts({ quota, isWarned })).action).toBe('rotate')
 })

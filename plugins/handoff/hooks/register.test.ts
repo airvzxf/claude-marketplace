@@ -1370,7 +1370,7 @@ function byHand (options: Record<string, unknown>, clock?: MockClock) {
   register(((event: string, ...rest: unknown[]) => { (hooks[event] ??= []).push(rest.at(-1) as Hook) }) as never, options as never)
   const files: Record<string, string> = { [LOGIN]: login('a-1'), [PATH]: HANDOFF }
   const env: Record<string, string> = { HOME: '/home/me', XDG_STATE_HOME: '/state' }
-  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50) as SessionRateLimit[], pause: () => {}, loading: async () => {} }
+  const world = { id: 'aaaaaaaa-0000', rateLimits: used(50) as SessionRateLimit[], pause: () => {}, loading: async () => {}, reading: async () => {} }
   const [runs, logs]: [string[], string[]] = [[], []]
   /** When each file was last written, and the answers of the next runs of a command that fail. */
   const [times, refusals]: [Record<string, number>, Error[]] = [{}, []]
@@ -1394,7 +1394,13 @@ function byHand (options: Record<string, unknown>, clock?: MockClock) {
       read: async (path: string) => files[path],
       stat: async (path: string) => ({ mtimeMs: times[path] ?? NOW })
     },
-    prompt: { read: async () => ({ text: '' }), fill: async () => ({ isFilled: true }) },
+    prompt: {
+      read: async () => {
+        await world.reading()
+        return { text: '' }
+      },
+      fill: async () => ({ isFilled: true })
+    },
     session: {
       id: async () => world.id,
       load: async () => {
@@ -2271,36 +2277,35 @@ test('notice: what a person writes in the middle of any other turn changes nothi
   expect(w.calls).toEqual(['load'])
 })
 
-test('notice: a turn of one that failed is as if it had not come, unless it did something', alone, async ($, on) => {
-  const w = idleWorld(on)
-  await works($, w)
-  await notice($, w, { reason: 'error' })
-  await w.clock.advance(20_000)
-  expect(w.calls).toEqual(['load'])
-  spend(w, 96)
-  w.logs.length = 0
-  await works($, w)
-  await notice($, w, { reason: 'error' })
-  expect(said(w).map(line => line.slice(0, 43))).toEqual(Array(2).fill('Handoff ready. The 5-hour limit is 96% used'))
-  await w.clock.advance(130 * MIN)
-  expect(w.calls).toEqual(['load', 'load'])
+for (const reason of ['error', 'refusal']) {
+  test(`notice: a turn of one that ended with ${reason} is as if it had not come, unless it did something`, alone, async ($, on) => {
+    const w = idleWorld(on)
+    await works($, w)
+    await notice($, w, { reason })
+    await w.clock.advance(20_000)
+    expect(w.calls).toEqual(['load'])
+    spend(w, 96)
+    w.logs.length = 0
+    await works($, w)
+    await notice($, w, { reason })
+    expect(said(w).map(line => line.slice(0, 43))).toEqual(Array(2).fill('Handoff ready. The 5-hour limit is 96% used'))
+    await w.clock.advance(130 * MIN)
+    expect(w.calls).toEqual(['load', 'load'])
 
-  spend(w, 50)
-  w.logs.length = 0
-  await works($, w)
-  await notice($, w, { reason: 'error', during: () => act($, 'Bash') })
-  await works($, w)
-  await notice($, w, { reason: 'error', during: () => write(w) })
-  // The turn that wrote the handoff had failed, and the person was not told yet.
-  await works($, w, { reason: 'error', isIdle: false })
-  await notice($, w)
-  await works($, w)
-  await notice($, w, { reason: 'refusal' })
-  await notice($, w)
-  await w.clock.advance(20_000)
-  expect(w.calls).toEqual(['load', 'load'])
-  expect(said(w)).toEqual([DONE_AFTER, waitsForYou('the turn ended with: error'), waitsForYou('the turn ended with: error')])
-})
+    spend(w, 50)
+    w.logs.length = 0
+    await works($, w)
+    await notice($, w, { reason, during: () => act($, 'Bash') })
+    await works($, w)
+    await notice($, w, { reason, during: () => write(w) })
+    // The turn that wrote the handoff had ended so, and the person was not told yet.
+    await works($, w, { reason, isIdle: false })
+    await notice($, w)
+    await w.clock.advance(20_000)
+    expect(w.calls).toEqual(['load', 'load'])
+    expect(said(w)).toEqual([DONE_AFTER, ...Array(2).fill(waitsForYou(`the turn ended with: ${reason}`))])
+  })
+}
 
 test('notice: background work stops the work at the end of its turn, and its own notice starts nothing', alone, async ($, on) => {
   const w = idleWorld(on)
@@ -2421,7 +2426,20 @@ function chain (on: On, options: Record<string, unknown> = {}) {
       expect(await skill(' /h/1.md unattended')).not.toContain('% used')
     }
   }
-  return { ...h, clock, read, reach, note, skill, writes, notice, ends, begin, signIn, crowd, resetsAt: () => resetsAt }
+  /** The next look at the handoff stops halfway, with what it had read: `reached` tells that it did, and `free` lets it go on. */
+  const halt = () => {
+    let free = () => {}
+    const freed = new Promise<void>(resolve => { free = resolve })
+    const reached = new Promise<void>(reach => {
+      h.world.reading = async () => {
+        h.world.reading = async () => {}
+        reach()
+        await freed
+      }
+    })
+    return { reached, free: async () => { free(); await clock.settle() } }
+  }
+  return { ...h, clock, read, reach, note, skill, writes, notice, ends, begin, signIn, crowd, halt, resetsAt: () => resetsAt }
 }
 const SAME = 'the next step is the same as in the previous handoff'
 
@@ -2683,6 +2701,91 @@ test('notice: in the wait, one written again with another step goes on at once n
   await w.clock.advance(200 * MIN)
   expect([w.runs.length, w.logs.length]).toEqual([2, 1])
 })
+
+/** The look after the turn of a notice and the one of the minute timer, both halfway at the same wait; `change` comes between them. */
+async function twoLooks (w: ReturnType<typeof chain>, change = () => {}) {
+  const idle = w.halt()
+  const turn = w.notice()
+  await idle.reached
+  change()
+  const timer = w.halt()
+  await w.clock.advance(MIN)
+  await timer.reached
+  return { idle, timer, turn }
+}
+
+for (const first of ['idle', 'timer'] as const) {
+  test(`notice: two looks at once at the same wait say its line once, and it goes on once, with that of the ${first} the first to end`, async (_, on) => {
+    const w = chain(on)
+    await w.reach(96)
+    await w.ends('Task 2.')
+    const { turn, ...looks } = await twoLooks(w)
+    await looks[first].free()
+    await looks[first === 'idle' ? 'timer' : 'idle'].free()
+    await turn
+    expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([0, 2, 1])
+    await w.clock.set(Date.parse(w.resetsAt()) + 50_000)
+    expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([0, 2, 1])
+    await w.clock.advance(2 * MIN)
+    expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([1, 2, 0])
+  })
+
+  for (const ending of ['another account', 'the reset']) {
+    test(`notice: ${ending} that only the second of two looks at once saw ends the wait, and the next session starts once, with that of the ${first} the first to end`, async (_, on) => {
+      const w = chain(on)
+      await w.reach(96)
+      await w.ends('Task 2.')
+      if (ending === 'the reset') await w.clock.set(Date.parse(w.resetsAt()) - 30_000)
+      const { turn, ...looks } = await twoLooks(w, () => { if (ending === 'another account') w.signIn('b-2') })
+      await looks[first].free()
+      await looks[first === 'idle' ? 'timer' : 'idle'].free()
+      await turn
+      await w.clock.advance(5000)
+      expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([1, 1, 0])
+      await w.clock.advance(200 * MIN)
+      expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([1, 1, 0])
+    })
+  }
+}
+
+test('hold: a look from before the wait, still on its way when another account ends it, does not bring it back', async (_, on) => {
+  const w = chain(on)
+  await w.reach(96)
+  const before = w.halt()
+  const turn = w.ends('Task 2.')
+  await before.reached
+  await w.fire('session.state', { status: 'idle' }) // told twice, and this look decides
+  expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([0, 1, 1])
+  w.signIn('b-2')
+  const timer = w.halt()
+  await w.clock.advance(MIN)
+  await timer.reached
+  await before.free()
+  await timer.free()
+  await turn
+  await w.clock.advance(5000)
+  expect([w.runs.length, w.logs.length, w.timers.size]).toEqual([1, 1, 0])
+})
+
+for (const isSpent of [true, false]) {
+  test(`notice: a wait that was given up while the look after its turn was on its way is told once, and ${isSpent ? 'does not begin again' : 'nothing goes on'}`, async (_, on) => {
+    const w = chain(on)
+    await w.read(weekly(99))
+    await w.ends('Task 2.')
+    await w.clock.advance(12 * 60 * MIN - 30_000)
+    const look = w.halt()
+    const turn = w.notice(() => isSpent ? undefined : w.read(used(5)))
+    await look.reached
+    await w.clock.advance(MIN)
+    const lines = [expect.stringContaining('only if you change account in the next 12 h'), expect.stringContaining('waiting for you: it waited 12 h for the usage limit')]
+    expect(w.logs).toEqual(lines)
+    await look.free()
+    await turn
+    expect([w.timers.size, ...w.logs]).toEqual([0, ...lines])
+    await w.clock.advance(5 * MIN)
+    expect([w.runs.length, w.timers.size, ...w.logs]).toEqual([0, 0, ...lines])
+  })
+}
 
 test('notice: in the new session, before it resumes the handoff, it is not that session going on, nor the person', async (_, on) => {
   for (const [what, prompt, reason, resumes] of [

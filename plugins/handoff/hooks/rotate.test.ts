@@ -220,21 +220,26 @@ test('with no usage left it holds, after every other reason to stop', () => {
 const notice = (startedAt: number, over: Partial<Turn> = {}, before: Turn | undefined = { startedAt: 100, reason: 'answer' }): Turn =>
   ({ startedAt, reason: 'answer', isNotice: true, before, ...over })
 
-test('the turn of a notice leaves the handoff before it as it was, also when it failed, and through several', () => {
+test('the turn of a notice leaves the handoff before it as it was, also when it failed or was refused, and through several', () => {
   const on = { action: 'rotate', path: '/h/1-aaaaaaaa.md', step: 'Task 3: add slugify.' }
-  for (const reason of ['answer', 'error']) {
-    expect(decide(facts({ turn: notice(300, { reason }) }))).toEqual(on)
-    expect(decide(facts({ turn: notice(400, {}, notice(300, { reason })) }))).toEqual(on)
+  for (const reason of ['answer', 'error', 'refusal']) {
+    expect([reason, decide(facts({ turn: notice(300, { reason }) }))]).toEqual([reason, on])
+    expect([reason, decide(facts({ turn: notice(400, {}, notice(300, { reason })) }))]).toEqual([reason, on])
+    expect([reason, decide(facts({ turn: notice(500, {}, notice(400, { reason }, notice(300))) }))]).toEqual([reason, on])
   }
   // The one before is the one that says how the handoff was left.
-  expect(reason(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'error' }) }))).toBe('the turn ended with: error')
+  for (const ended of ['error', 'refusal']) {
+    expect(reason(facts({ turn: { startedAt: 100, reason: ended } }))).toBe(`the turn ended with: ${ended}`)
+    expect(reason(facts({ turn: notice(300, {}, { startedAt: 100, reason: ended }) }))).toBe(`the turn ended with: ${ended}`)
+    expect(decide(facts({ turn: { startedAt: 201, reason: ended } }))).toEqual({ action: 'none' })
+  }
   expect(decide(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'aborted' }) }))).toEqual({ action: 'none' })
   expect(decide(facts({ turn: notice(300, {}, { startedAt: 250, reason: 'answer' }) }))).toEqual({ action: 'none' })
   expect(decide(facts({ turn: { ...notice(300), before: undefined } }))).toEqual({ action: 'none' })
 })
 
-test('the turn of a notice that was interrupted, was refused or did not end leaves it behind, for the ones after it too', () => {
-  for (const reason of ['aborted', 'refusal', undefined]) {
+test('the turn of a notice that was interrupted or did not end leaves it behind, for the ones after it too', () => {
+  for (const reason of ['aborted', undefined]) {
     expect([reason, decide(facts({ turn: notice(300, { reason }) })).action]).toEqual([reason, 'none'])
     expect([reason, decide(facts({ turn: notice(400, {}, notice(300, { reason })) })).action]).toEqual([reason, 'none'])
   }
@@ -243,8 +248,9 @@ test('the turn of a notice that was interrupted, was refused or did not end leav
 test('work done in the turn of a notice stops, unless that turn wrote the handoff', () => {
   const stop = { action: 'stop', path: '/h/1-aaaaaaaa.md', reason: 'work was done after the handoff was written', isCheckIn: false }
   expect(decide(facts({ turn: notice(300, { hasActed: true }) }))).toEqual(stop)
-  expect(decide(facts({ turn: notice(300, { hasActed: true, reason: 'error' }) }))).toEqual(stop)
+  for (const reason of ['error', 'refusal']) expect([reason, decide(facts({ turn: notice(300, { hasActed: true, reason }) }))]).toEqual([reason, stop])
   expect(decide(facts({ turn: notice(400, {}, notice(300, { hasActed: true })) }))).toEqual(stop)
+  expect(decide(facts({ turn: notice(400, {}, notice(300, { hasActed: true, reason: 'refusal' })) }))).toEqual(stop)
   expect(decide(facts({ turn: notice(150, { hasActed: true }) })).action).toBe('rotate')
   expect(decide(facts({ turn: notice(300, {}, notice(150, { hasActed: true })) })).action).toBe('rotate')
   expect(decide(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'answer', hasActed: true }) })).action).toBe('rotate')

@@ -148,7 +148,10 @@ export type Alone = {
   turn?: Turn
   /** Whether the next turn is the one of a notice, which has just come. */
   isNoticeNext?: boolean
-  /** Only while the session is idle, and a new one each time: whether its handoff was decided on, and the pause before it goes on. */
+  /**
+   * Only while the session is idle, and a new one each time, also when a hold ends: whether its handoff was decided on, and the
+   * pause before it goes on. A look that is on its way decides only for the one it began with.
+   */
   idle?: { isDecided?: boolean; pause?: { cancel: () => void } }
   lastEditAt?: number
   background: number
@@ -1112,7 +1115,7 @@ async function lookAtHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
   if (account !== held.account || now >= resetsAt + (isSaidAgain ? 0 : MINUTE_MS)) { // past its reset there is no line to say
     endHold(alone)
     alone.previousStep = undefined // the session closed for the usage: the same step again is no loop
-    alone.idle.isDecided = false
+    alone.idle = {} // another look may be on its way, with the account or the limit of before
   } else if (!isSaidAgain) return
   await consider($, alone, quota)
 }
@@ -1140,6 +1143,7 @@ export async function resume ($: Pick<EngineInterface, 'clock' | 'command' | 'pr
 async function tell ($: Pick<EngineInterface, 'ui'>, alone: Alone, why: { path: string; reason: string }): Promise<void> {
   endHold(alone)
   alone.turn = undefined
+  if (alone.idle) alone.idle.isDecided = true // for a look that is on its way too
   await $.ui.log(`Handoff ready, waiting for you: ${why.reason}. ${why.path}`, { to: 'transcript' })
   if (alone.rotations > 0) await $.ui.notify(`Waiting for you: ${why.reason}`, { title: 'Handoff' }).catch(() => undefined)
 }

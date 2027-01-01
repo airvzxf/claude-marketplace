@@ -127,7 +127,7 @@ export function decide (f: Facts): Decision {
   let turn = f.turn
   let isOutdated = false
   for (; turn && handoff.mtimeMs < turn.startedAt; turn = turn.before) {
-    if (turn.reason !== 'answer' && turn.reason !== 'error') return { action: 'none' }
+    if (turn.reason === undefined || turn.reason === 'aborted') return { action: 'none' }
     isOutdated ||= turn.hasActed === true
   }
   if (!turn || turn.reason === 'aborted') return { action: 'none' }

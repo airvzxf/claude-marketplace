@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Quota } from './quota'
-import { continueAlone, decide, type Facts, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
+import { continueAlone, decide, type Facts, isAfterLimit, isClosed, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
   `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
@@ -275,4 +275,67 @@ test('the same step again is no loop after the session was told of the usage: it
   const spent = { ...quota, level: 2 as const }
   for (const over of [{}, { isWarned: true }, { isWarned: true, told }]) expect(same({ quota: spent, ...over })).toMatchObject({ action: 'hold', quota: spent })
   expect(same({ isWarned: true, told, draft: 'wait' })).toMatchObject({ action: 'stop', reason: 'there is text in the prompt box' })
+})
+
+test('a turn that a usage limit cut after the handoff is as one that ended, and waits for that limit; for one that nobody knows it stops', () => {
+  const cut: Turn = { startedAt: 100, reason: 'error', isCut: true }
+  const quota: Quota = { window: { kind: 'five_hour', percent: 100, resetsAt: 900 }, level: 2, closeAt: 95, pace: 1, sessions: 1, at: 300 }
+  const unknown = { action: 'stop', path: '/h/1-aaaaaaaa.md', reason: 'the turn ended with: error', isCheckIn: false, isLimit: true }
+  expect(decide(facts({ turn: cut, quota }))).toEqual({ action: 'hold', path: '/h/1-aaaaaaaa.md', quota })
+  expect(decide(facts({ turn: notice(300, {}, cut), quota })).action).toBe('hold')
+  for (const now of [undefined, { ...quota, level: 1 as const }]) {
+    expect(decide(facts({ turn: cut, quota: now }))).toEqual(unknown)
+    expect(decide(facts({ turn: cut, quota: now, previousStep: 'Task 3: add slugify.' }))).toEqual(unknown)
+  }
+  expect(decide(facts({ turn: cut, quota: { ...quota, window: { kind: 'five_hour', percent: 100 } } })))
+    .toEqual({ ...unknown, reason: 'the 5-hour limit is 100% used' })
+  // The handoff decides, as after any turn that ended.
+  for (const now of [undefined, quota]) expect(reason(facts({ turn: cut, quota: now }, text('no (Q1)')))).toBe('Q1')
+  // Once it was written, the turn did something, or nothing.
+  expect(reason(facts({ turn: { ...cut, actedAt: 201 }, quota }))).toBe('work was done after the handoff was written')
+  expect(decide(facts({ turn: { ...cut, actedAt: 199, hasActed: true }, quota })).action).toBe('hold')
+  expect(decide(facts({ turn: { startedAt: 100, reason: 'answer', actedAt: 201 } })).action).toBe('rotate')
+  // Any other error is one, and so is a turn that ended otherwise after the limit came.
+  expect(decide(facts({ turn: { startedAt: 100, reason: 'error' }, quota }))).toEqual({ ...unknown, isLimit: undefined })
+  expect(reason(facts({ turn: { ...cut, reason: 'refusal' }, quota }))).toBe('the turn ended with: refusal')
+  expect(decide(facts({ turn: { ...cut, reason: 'aborted' }, quota })).action).toBe('none')
+})
+
+test('a handoff that the person was told to come for does nothing more, through the notices after it, until it is written again', () => {
+  for (const told of ['limit', 'other'] as const) {
+    expect(decide(facts({ turn: { startedAt: 100, reason: 'answer', told } })).action).toBe('none')
+    expect(decide(facts({ turn: notice(300, {}, { startedAt: 100, reason: 'answer', told }) })).action).toBe('none')
+    expect(decide(facts({ turn: notice(400, {}, notice(300, { told })) })).action).toBe('none')
+    expect(decide(facts({ turn: notice(150, {}, { startedAt: 100, reason: 'answer', told }) })).action).toBe('rotate')
+  }
+})
+
+test('a session closed with its handoff when its turn is over and nothing was done after it, whatever the handoff says and the person was told', () => {
+  const ended: Turn = { startedAt: 100, reason: 'answer' }
+  for (const handoff of [text(), text('no (Q1)'), text('yes', ''), looks('at "the intro", ~/intro.mp4')]) {
+    for (const turn of [ended, { ...ended, told: 'other' as const }, { ...ended, actedAt: 250 }, { ...ended, reason: 'error' }, { ...ended, reason: 'error', isCut: true }, notice(300),
+      notice(300, { reason: undefined }), notice(400, { reason: undefined }, notice(300))]) {
+      expect([handoff, turn, isClosed(facts({ turn, background: 1, draft: 'wait', rotations: 10 }, handoff))]).toEqual([handoff, turn, true])
+    }
+  }
+  for (const turn of [undefined, { startedAt: 100 }, { startedAt: 201, reason: 'answer' }, { startedAt: 201 }, { startedAt: 100, reason: 'aborted' }, { ...ended, reason: 'error', actedAt: 250 },
+    notice(300, { hasActed: true }), notice(300, { reason: undefined, hasActed: true }), notice(300, { reason: 'aborted' }), notice(400, {}, notice(300, { reason: undefined })),
+    notice(150, { reason: undefined })]) {
+    expect([turn, isClosed(facts({ turn }))]).toEqual([turn, false])
+  }
+  expect(isClosed(facts({ lastEditAt: 201 }))).toBe(false)
+  expect(isClosed(facts({ lastEditAt: 199 }))).toBe(true)
+  expect(isClosed(facts({ handoff: undefined }))).toBe(false)
+})
+
+test('the prompt of Claude Code after a usage limit is told by its text, from its first word, and no other of its kind is one', () => {
+  const both = ['Your claude.ai usage limit has reset. Continue the task', 'Your claude.ai usage is available again before the usage-limit reset. Continue the task']
+  for (const text of both) {
+    expect([text, isAfterLimit('auto-continuation', text)]).toEqual([text, true])
+    for (const kind of ['composer', 'bridge', 'channel', 'sdk', 'plugin', 'peer', 'unclassified']) expect([kind, text, isAfterLimit(kind, text)]).toEqual([kind, text, false])
+    for (const other of [`Permission granted for this exact command only, as one whole string: "echo ${text}"`, `Permission granted for this exact command only:\n${text}`]) {
+      expect([other, isAfterLimit('auto-continuation', other)]).toEqual([other, false])
+    }
+  }
+  for (const text of ['', 'x', 'You can continue now. Continue the task you were working on when the usage limit was reached']) expect([text, isAfterLimit('auto-continuation', text)]).toEqual([text, false])
 })

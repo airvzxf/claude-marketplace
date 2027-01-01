@@ -72,6 +72,12 @@ export function record (before: Account | undefined, windows: Window[], at?: num
   return { windows, samples: samples.slice(Math.max(0, samples.findLastIndex(sample => at - sample.at >= 10 * MINUTE_MS))) }
 }
 
+/** The account once Claude Code says that there is usage again: the window most used was the one in the way, whenever it was to be reset. */
+export function released (account: Account): Account {
+  const [limit] = [...account.windows].sort((a, b) => b.percent - a.percent || (b.resetsAt ?? 0) - (a.resetsAt ?? 0))
+  return { ...account, windows: account.windows.filter(window => window !== limit) }
+}
+
 const clamp = (value: number, least: number, most: number) => Math.min(most, Math.max(least, value))
 
 /** Points a minute of the 5-hour limit, up to the last response: an idle session does not make it fall. */

@@ -8,11 +8,17 @@ import { type Limit, type Quota, usedOf } from './quota'
 export type Turn = {
   startedAt: number
   reason?: string
+  /** Whether what ended it, with `error`, was a usage limit; its reason is `answer` once that is over. */
+  isCut?: boolean
   /** Whether a notice opened it: then the handoff of the turn `before` it still counts. */
   isNotice?: boolean
   before?: Turn
   /** Whether anything but reading was done in it, or went on in the background until it came. */
   hasActed?: boolean
+  /** When it last did. */
+  actedAt?: number
+  /** Whether the person was told to come for its handoff, which is theirs from then on; for a usage `limit` alone, until that is over. */
+  told?: 'limit' | 'other'
 }
 
 export type Facts = {
@@ -44,8 +50,9 @@ export type Decision =
   /**
    * `isCheckIn`: the person is expected to look at the work, as its handoff says that they look first or it reached the sessions
    * that it may do without them, whatever stopped the last one, or as its next step is the same as before.
+   * `isLimit`: only a usage limit is in the way, and nothing says until when.
    */
-  | { action: 'stop'; path: string; reason: string; isCheckIn: boolean }
+  | { action: 'stop'; path: string; reason: string; isCheckIn: boolean; isLimit?: true }
   | { action: 'hold'; path: string; quota: Limit }
   | { action: 'rotate'; path: string; step: string }
 
@@ -120,21 +127,44 @@ export const lookNote = (path: string) =>
 /** A next step that opens by waiting on a question ("After Q1", "Blocked: Q1"), in the languages seen; one that only names it goes on. */
 const WAITS = /^[\W_]*(?:(?:after|once|when|wait(?:s|ing)?|tras|después de|cuando|esper(?:a|ar|ando))\s[^.:;,\n]*|(?:blocked|bloquead[oa])\b[^.;,\n]*)\bQ\d+\b/i
 
+/**
+ * The turn that wrote a handoff, whether work was done after that, and whether the person was told to come for it; undefined when a
+ * later turn left it behind, as the person went on here: any but one that a notice opened and nobody cut.
+ */
+function writerOf (writtenAt: number, last: Turn | undefined): { turn: Turn; isOutdated: boolean; isTold: boolean } | undefined {
+  let [isOutdated, isTold] = [false, false]
+  for (let turn = last; turn && turn.reason !== 'aborted'; turn = turn.before) {
+    isTold ||= turn.told !== undefined
+    // One that ended by itself may have checked its handoff; one that failed was still at work.
+    if (writtenAt >= turn.startedAt) return { turn, isTold, isOutdated: isOutdated || (turn.reason !== 'answer' && (turn.actedAt ?? 0) > writtenAt) }
+    if (turn.reason === undefined) return undefined
+    isOutdated ||= turn.hasActed === true
+  }
+  return undefined
+}
+
+/** Whether the session closed with its handoff, whatever that says: its turn is over, and nobody did anything here since it was written. */
+export function isClosed ({ handoff, turn: last, lastEditAt = 0 }: Facts): boolean {
+  if (!handoff) return false
+  // The turn of a notice that came after it, and is still going on, leaves it as it is until it does something.
+  const isIntact = last?.isNotice && last.reason === undefined && !last.hasActed && handoff.mtimeMs < last.startedAt
+  const writer = writerOf(handoff.mtimeMs, isIntact ? last.before : last)
+  return writer?.turn.reason !== undefined && !writer.isOutdated && lastEditAt <= handoff.mtimeMs
+}
+
 export function decide (f: Facts): Decision {
   const { handoff } = f
   if (!handoff) return { action: 'none' }
-  // The turn that wrote it. A later one leaves it behind, as the person went on here, unless a notice opened it and nobody cut it.
-  let turn = f.turn
-  let isOutdated = false
-  for (; turn && handoff.mtimeMs < turn.startedAt; turn = turn.before) {
-    if (turn.reason === undefined || turn.reason === 'aborted') return { action: 'none' }
-    isOutdated ||= turn.hasActed === true
-  }
-  if (!turn || turn.reason === 'aborted') return { action: 'none' }
+  const writer = writerOf(handoff.mtimeMs, f.turn)
+  if (!writer || writer.isTold) return { action: 'none' }
+  const { turn, isOutdated } = writer
   const toSee = looksFirst(handoff.text)
-  const stop = (reason: string, isCheckIn = toSee !== undefined || f.rotations >= f.maxRotations): Decision =>
+  const stop = (reason: string, isCheckIn = toSee !== undefined || f.rotations >= f.maxRotations): Decision & { action: 'stop' } =>
     ({ action: 'stop', path: handoff.path, reason, isCheckIn })
-  if (turn.reason !== 'answer') return stop(`the turn ended with: ${turn.reason ?? 'no answer'}`)
+  // A usage limit that came once the handoff was written cut nothing of the work.
+  const isCut = turn.reason === 'error' && turn.isCut === true
+  const ending = `the turn ended with: ${turn.reason ?? 'no answer'}`
+  if (turn.reason !== 'answer' && !isCut) return stop(ending)
   const alone = continueAlone(handoff.text)
   if (!alone) return stop('the handoff does not say whether the work can continue alone')
   if (!alone.yes) return stop(alone.why || 'the handoff needs you')
@@ -150,12 +180,13 @@ export function decide (f: Facts): Decision {
   const isSpent = f.quota?.level === 2
   const isSame = step === f.previousStep
   // A session that closed for the usage, or took only what fitted in it, may have done nothing of its step: that is no loop.
-  if (isSame && !isSpent && !f.isWarned) return stop('the next step is the same as in the previous handoff', true)
+  if (isSame && !isSpent && !f.isWarned && !isCut) return stop('the next step is the same as in the previous handoff', true)
   if (f.rotations >= f.maxRotations) return stop(`${f.rotations} session(s) in a row without you`)
   if (f.draft.trim()) return stop('there is text in the prompt box')
   // One more session on that step would be told the same, and each start costs.
   const limit = isSpent ? f.quota : isSame ? f.told : undefined
-  if (limit) return limit.window.resetsAt === undefined ? stop(`the ${usedOf(limit)}`) : { action: 'hold', path: handoff.path, quota: limit }
+  if (limit?.window.resetsAt !== undefined) return { action: 'hold', path: handoff.path, quota: limit }
+  if (limit || isCut) return { ...stop(limit ? `the ${usedOf(limit)}` : ending), isLimit: true }
   return { action: 'rotate', path: handoff.path, step }
 }
 
@@ -165,6 +196,14 @@ export const isPerson = (kind: string) => kind === 'composer' || kind === 'bridg
 /** Whether a prompt is an automatic message: of a background task, of another session, or one that the engine queued by itself, with no origin. */
 export const isNotice = (kind: string, isMeta = false) =>
   kind === 'task-notification' || kind === 'peer' || kind === 'peer-send-message' || (kind === 'unclassified' && isMeta)
+
+/**
+ * Whether a prompt is the one with which Claude Code goes on by itself after a usage limit. Of its kind are also those that follow an
+ * action of the person, such as a command that they allowed once the turn had ended, so the text tells: from its first word, as a
+ * command may hold any. Should a later version change that text, the old conversation would go on beside the handoff, which is milder
+ * than to drop what a person did.
+ */
+export const isAfterLimit = (kind: string, text: string) => kind === 'auto-continuation' && text.startsWith('Your claude.ai usage')
 
 /** The tools whose call counts as something done after a handoff: all but those that only read. A command may only read too, but nobody knows. */
 export const ACTS = /^(?!(?:Read|Grep|Glob|ToolSearch|ListAgents)$)/

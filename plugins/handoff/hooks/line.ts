@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 import type { Window } from './quota'
 import { configPaths, hasProc, isRunning, lookAtSessions, parsed } from './sessions'
 import {
-  aheadOf, type Awake, BEAT_MS, endedIn, type Heard, heardIn, isCurrent, isElsewhere, isSameProcess, isTakenIn, LOADED_LOOK_MS, LOADED_MS, NO_ENDED, noteAwake,
+  aheadOf, type Awake, BEAT_MS, endedIn, type Heard, heardIn, isCurrent, isElsewhere, isSameProcess, isTakenIn, joinHeard, LOADED_LOOK_MS, LOADED_MS, NO_ENDED, noteAwake,
   OLD_MS, type Other, otherIn, otherOf, PACE_MS, paceOf, type Place, placeIn, type Process, SAMPLE_MS, textOf, USAGE_WRITE_MS, usageOf, type View, withEnded,
   workingOf
 } from './turns'
@@ -249,8 +249,7 @@ export async function lookAtLine ($: EngineInterface, line: Line, login: string)
 }
 
 /** Keeps the place of a session just loaded until its record says that it works, for a while at most; with an error, it gives it up. */
-export async function watchStart ($: EngineInterface, line: Line, path: string): Promise<void> {
-  const hasWaited = line.place?.hasWaited
+export async function watchStart ($: EngineInterface, line: Line, path: string, hasWaited = line.place?.hasWaited): Promise<void> {
   line.since = line.said = undefined
   line.isForUsage = false
   line.stay = {}
@@ -311,10 +310,26 @@ export async function carryEnded ($: EngineInterface, notices: Notices): Promise
   else notices.ended = undefined
 }
 
-/**
- * At the first events of a process: begins to note that the machine is awake, and takes away the place that this process left before
- * a reload of the plugin, or a restart, lost its wait.
- */
+/** In a new copy of the plugin: what the one before heard of the usage, which the next write would lose for all. */
+export async function recall ($: EngineInterface, line: Line): Promise<void> {
+  const [self, folder] = [await selfOf($, line), await folderOf($)]
+  const name = await nameOf($, line, folder, self)
+  const before = heardIn(await $.fs.read(`${folder}/usage-${name}.json`).catch(() => ''))
+  if (before && isSameProcess(before, self) && before.procStart === self.procStart) Object.assign(line.heard, joinHeard(before, line.heard))
+}
+
+/** Takes away the place that this process left before a reload of the plugin, or a restart, unless this copy has one by then. */
+export async function tidy ($: EngineInterface, line: Line): Promise<void> {
+  await inOrder(line, async () => {
+    if (line.place || line.isThere) return
+    const [self, folder] = [await selfOf($, line), await folderOf($)]
+    const path = `${folder}/${await nameOf($, line, folder, self)}.json`
+    const left = placeIn(await $.fs.read(path).catch(() => ''))
+    if (left && isSameProcess(left, self) && !line.place) await $.fs.remove(path)
+  })
+}
+
+/** At the first events of a process, or of a new copy of the plugin: begins to note that the machine is awake, and tidies up. */
 export function wake ($: EngineInterface, line: Line): void {
   if (!line.isAwake) {
     line.isAwake = true
@@ -324,13 +339,7 @@ export function wake ($: EngineInterface, line: Line): void {
   }
   if (line.isTidy) return
   line.isTidy = true
-  void inOrder(line, async () => {
-    if (line.place || line.isThere) return
-    const [self, folder] = [await selfOf($, line), await folderOf($)]
-    const path = `${folder}/${await nameOf($, line, folder, self)}.json`
-    const left = placeIn(await $.fs.read(path).catch(() => ''))
-    if (left && isSameProcess(left, self) && !line.place) await $.fs.remove(path)
-  }).catch(() => { line.isTidy = false }) // its record may not be there yet
+  void tidy($, line).catch(() => { line.isTidy = false }) // its record may not be there yet
 }
 
 /** Notes what this session heard of the usage of an account, for all. Nobody waits for it. */

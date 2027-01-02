@@ -58,8 +58,70 @@ export type Ended = {
   files: string[]
 }
 
+/** A turn of the main loop: the `Turn` of `rotate.ts`, which says what each field is. */
+export type WaitTurn = {
+  startedAt: number
+  reason?: string
+  isCut?: boolean
+  isNotice?: boolean
+  before?: WaitTurn
+  hasActed?: boolean
+  actedAt?: number
+  told?: 'limit' | 'other'
+}
+/** A usage window: the `Window` of `quota.ts`. */
+export type WaitWindow = { kind: string; percent: number; resetsAt?: number }
+
+/** What a session waits for before the next one starts by itself, and what the plugin knows of it: for a copy of it loaded meanwhile. */
+export type Wait = {
+  /** The version of this shape. */
+  version: number
+  /** When the copy of the plugin that has the wait was loaded: one from before it has nothing to do with it any more. */
+  by: number
+  /** The conversation that waits; with `command`, the next one. */
+  session: string
+  /** The pause before the next session, usage, its turn, or, with that session loaded, the command that begins it. */
+  for: 'pause' | 'usage' | 'turn' | 'command'
+  /** The handoff. */
+  path: string
+  /** With `pause`: when it began. */
+  since?: number
+  /** With `usage`: the window, and when the wait gives up. */
+  limit?: { window: WaitWindow; at: number }
+  until?: number
+  /** Once the next session is about to be loaded: the next step of the handoff. */
+  step?: string
+  /** With `command`: whether the session had waited for its turn. */
+  hasWaited?: true
+  /** The account of the login, empty while it is not known. */
+  account: string
+  turn?: WaitTurn
+  lastEditAt?: number
+  /** What is left in the background, and the runs of `agent-box` in it. */
+  background: number
+  areBoxes: boolean
+  boxes: string[]
+  isBoxLeft?: boolean
+  /** Sessions started alone since the person last wrote, and the next step that the last one resumed. */
+  rotations: number
+  previousStep?: string
+  /** What the session was told of the usage. */
+  marks: { session: string; account: string; window: WaitWindow; model: 0 | 1 | 2; person: boolean; isTold?: true; closeAt?: number }[]
+  /** The usage known, and the text of the reading that said it. */
+  usage?: { account: string; windows: WaitWindow[]; last?: string }
+  /** With turns: since when it waits, why, and the windows that ended before their reset. */
+  line?: { since?: number; isForUsage: boolean; over: { account: string; kind: string; resetsAt: number; at: number }[] }
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    handoff: { start: Start; report: Report; ended: Ended }
+    handoff: {
+      start: Start
+      report: Report
+      ended: Ended
+      wait: Wait | null
+      /** When the last copy of the plugin was loaded. */
+      copy: number
+    }
   }
 }

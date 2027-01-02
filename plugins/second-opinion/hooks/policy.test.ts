@@ -94,6 +94,19 @@ test('reading ask.sh or naming it is not asking', async () => {
   ]) expect([command, isAskCommand(command)]).toEqual([command, false])
 })
 
+test('ask.sh --wait reads what was asked before, so it is not asking; anything asked beside it is', async () => {
+  const ask = '/home/me/.claude/plugins/cache/m/second-opinion/0.5.0/skills/second-opinion/ask.sh'
+  const name = '20270102-101500-abcdef12'
+  for (const command of [
+    `'${ask}' --wait ${name}`, `${ask}  --wait ${name} 2>&1 | tail -40`, `bash "${ask}" --wait ${name}`, `'${ask}' --wait`,
+    `cd /work && '${ask}' \\\n  --wait ${name}`
+  ]) expect([command, isAskCommand(command)]).toEqual([command, false])
+  for (const command of [
+    `'${ask}' --wait ${name}; '${ask}' b.md`, `'${ask}' --wait "$('${ask}' b.md)"`, `'${ask}' b.md --wait ${name}`,
+    `'${ask}' --waiting.md`, `'${ask}' ./--wait`, `'${ask}' --wait ${name} && bash -c "${ask} b.md"`
+  ]) expect([command, isAskCommand(command)]).toEqual([command, true])
+})
+
 test('handoff steps are recognised by the handoff folder', async () => {
   const d = '/home/me/.local/state/claude-handoffs/-work-app'
   expect(isHandoffStep('Bash', { command: `d='${d}'; sid8=abcd1234; mkdir -p "$d/archive"` })).toBe(true)

@@ -103,10 +103,11 @@ export const isIrreversibleCommand = (command: string) => commandsOf(command).so
 export const isIrreversibleMcpTool = (tool: string) =>
   /^mcp__.+__(?:publish|send|post|merge|create_pull_request|comment|reply)/i.test(tool)
 
-// The command word is the path of ask.sh, quoted or bare.
-const ASK_PATH = /^(?:'[^']*|"[^"]*|[^\s'"]*)second-opinion\/ask\.sh['"]?(?:\s|$)/
+// The command word is the path of ask.sh, quoted or bare. `--wait` after it reads the answers of a question already
+// sent, and sends nothing: it is no new opinion, and private work does not stand in its way.
+const ASK_PATH = /^(?:'[^']*|"[^"]*|[^\s'"]*)second-opinion\/ask\.sh['"]?(?:\s|$)(?!\s*--wait(?:\s|$))/
 
-/** A shell command that runs this mod's ask.sh; reading it (cat, sed, grep, shellcheck) does not count. */
+/** A shell command that runs this mod's ask.sh to ask; reading it (cat, sed, grep, shellcheck) does not count. */
 export const isAskCommand = (command: string) => commandsOf(command).some(part => ASK_PATH.test(wordsOf(part)))
 
 const HANDOFFS = /\/claude-handoffs\//

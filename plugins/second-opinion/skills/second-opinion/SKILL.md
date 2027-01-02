@@ -23,17 +23,20 @@ lines of output, and nothing adopted without checking it.
      your mistake;
    - the options considered and the current leaning, with the reason;
    - constraints, and what is already decided and not up for debate.
-   Aim for one or two pages; the script refuses more than 100 KB.
+   Aim for one or two pages; the script refuses more than 600 KB, and does
+   not ask Gemini past about 178 KB.
    Never put in it secrets, credentials, `.env` content, e-mail addresses,
    other personal data, or any work the owner keeps private. If the
    work cannot be described without them, skip the opinion and say why.
-2. Run it, with a Bash timeout of 660000 ms. When a plugin note names
+2. Run it, with a Bash timeout of 600000 ms. When a plugin note names
    the models, pass exactly those (a note's models win over the default
    below); when the owner asks for it, or before a big decision, run:
    `'@SECOND_OPINION_ASK@' <brief-file> @SECOND_OPINION_MODEL@`
    For a deeper, slower pass use the `-xhigh` variant of the model. Several
    models run in parallel with the same brief; each answer comes under
-   `== <model> ==`.
+   `== <model> ==`. A model that is "still thinking" gets a line with the
+   command that reads its answer: run it as given, with the same timeout, and
+   again while it says so, before you judge the points.
 3. Check every point yourself before adopting it: read the code, run the
    command or test, open the document. A point you cannot check is "not
    verified" and is not adopted. Disagreeing is fine when you can say why.

@@ -116,6 +116,12 @@ ask_agy () {
   fi
 }
 
+# Makes a file that must not exist yet: of several that try at once, one makes it. The shell itself asks for that;
+# mkdir is not enough, as the one of uutils (Ubuntu) can tell two processes that each made the same folder.
+claim () {
+  (set -C; : > "$1") 2> /dev/null
+}
+
 # Whether a file holds anything but blanks.
 has_text () {
   grep -q '[^[:space:]]' "$1" 2> /dev/null
@@ -205,9 +211,10 @@ ask_api () {   # NAME EFFORT
   key="${MINIMAX_API_KEY:-}"
   [[ -n "$key" ]] || key=$(jq -r '.api_key // empty' "$HOME/.mmx/config.json" 2> /dev/null) || key=""
   [[ -n "$key" ]] || { echo "ask.sh: no MiniMax key: set MINIMAX_API_KEY or log in with the mmx CLI"; return 3; }
-  jq -Rs --arg model "$1" --arg effort "$2" --argjson max_tokens "$max_tokens" \
+  # Whole files, here and below, and never -R: with it, jq 1.8.1 spoils letters such as ñ in a long text.
+  jq -n --rawfile prompt "$run/prompt" --arg model "$1" --arg effort "$2" --argjson max_tokens "$max_tokens" \
     '{model: $model, max_tokens: $max_tokens, stream: true, thinking: {type: "adaptive"}, output_config: {effort: $effort},
-      messages: [{role: "user", content: .}]}' < "$run/prompt" > "$dir/body" || return
+      messages: [{role: "user", content: $prompt}]}' > "$dir/body" || return
   : > "$dir/response" || return
   left=$(( cap - SECONDS ))   # mcode may have used some of it
   (( left > 0 )) || left=1
@@ -223,9 +230,9 @@ ask_api () {   # NAME EFFORT
   fi
 
   # A cut connection can leave half an event at the end: what does not parse is left out.
-  jq -Rn '[inputs | select(startswith("data:")) | .[5:] | fromjson? | objects
-           | select(.type != "content_block_delta" or .delta.type == "text_delta")]' \
-    "$dir/response" > "$dir/events" 2> /dev/null || echo '[]' > "$dir/events"
+  jq -n --rawfile response "$dir/response" \
+    '[$response | split("\n")[] | select(startswith("data:")) | .[5:] | fromjson? | objects
+      | select(.type != "content_block_delta" or .delta.type == "text_delta")]' > "$dir/events" 2> /dev/null || echo '[]' > "$dir/events"
   jq -r 'map(select(.type == "content_block_delta")) | group_by(.index) | map(map(.delta.text // "") | join("")) | join("\n")' \
     "$dir/events" > "$dir/text" 2> /dev/null || : > "$dir/text"
   if has_text "$dir/text"; then text=1; fi
@@ -293,6 +300,15 @@ tree_of () {
   for child in $(pgrep -P "$1" 2> /dev/null); do tree_of "$child"; done
 }
 
+# Adds a line to the log, one process at a time, so that two models that end together never mix their lines. After
+# 10 s the one that holds the lock must have died, and its lock goes.
+add_line () {   # FILE
+  local lock="$log_dir/log.lock" try=0
+  until claim "$lock" || (( ++try > 100 )); do sleep 0.1; done
+  cat "$1" >> "$log_dir/log.jsonl" || true
+  rm -f -- "$lock"
+} 2> /dev/null
+
 # Keeps how a model ended, and writes its line of the log, once: whoever makes `logged` writes it. The log never stops
 # the opinion from reaching the caller.
 finish () {   # DIR STATUS SECONDS
@@ -301,7 +317,7 @@ finish () {   # DIR STATUS SECONDS
     echo "ask.sh: no answer from $(cat "$dir/model")" > "$dir/answer"
     (( status )) || status=1   # agy ends with 0 when it asked for a permission that nobody gave
   fi
-  if [[ -s "$dir/entry" ]] && mkdir "$dir/logged" 2> /dev/null; then
+  if [[ -s "$dir/entry" ]] && claim "$dir/logged"; then
     [[ -e "$dir/fallback" ]] || : > "$dir/fallback"
     if jq -c --arg date "$(date -Iseconds)" --argjson seconds "$seconds" --argjson exit "$status" \
         --rawfile answer "$dir/answer" --rawfile via "$dir/via" --rawfile fallback "$dir/fallback" \
@@ -309,8 +325,7 @@ finish () {   # DIR STATUS SECONDS
           via: ($via | rtrimstr("\n"))}
          + (if $fallback == "" then {} else {fallback: ($fallback | rtrimstr("\n"))} end)' \
         "$dir/entry" > "$dir/line" 2> /dev/null; then
-      # In one write, so that two models that end together never mix their lines.
-      dd bs=4194304 < "$dir/line" >> "$log_dir/log.jsonl" 2> /dev/null || true
+      add_line "$dir/line"
     fi
   fi
   # Last, and whole from its first moment: whoever waits for the model looks for this file.
@@ -363,12 +378,9 @@ sweep () {
   done < <(find "$running" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print0 2> /dev/null)
 }
 
-# Takes a name that no other call has or had: one that was read leaves it behind, in its brief and its points.
+# Takes a name that no other call has or had: the copy of its brief holds it, and stays when the call was read.
 take_name () {   # NAME
-  mkdir "$running/$1" 2> /dev/null || return
-  [[ -e "$log_dir/briefs/$1.md" ]] || return 0
-  rmdir "$running/$1"
-  return 1
+  [[ ! -e "$running/$1" ]] && claim "$log_dir/briefs/$1.md" && mkdir "$running/$1" 2> /dev/null
 }
 
 # Makes the call's folder in running/ and the copy of the brief, both under one name.

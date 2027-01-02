@@ -518,7 +518,7 @@ class SlowModels(AskCase):
     def test_a_model_that_died_after_its_line_of_the_log_gets_no_second_one(self):
         _, name = self.start("gemini-4-neon-later")
         call = self.state / f"running/{name}/0"
-        (call / "logged").mkdir()
+        (call / "logged").touch()
         os.killpg(int((call / "pid").read_text()), signal.SIGKILL)
         run = self.wait(name)
         self.assertEqual(run.returncode, 1)

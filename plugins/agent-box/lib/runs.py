@@ -113,6 +113,10 @@ def state(folder: Path, record: dict) -> tuple[str, dict]:
     """How a run is, and its record as it is now."""
     if "ended" not in record and not lives(record):
         record = load(folder, record["id"]) or record      # it may have ended between the two looks
+        mark = folder / f"{record['id']}.stop"
+        if "ended" not in record and mark.exists():       # told to stop in its first instants, before it could write its end
+            end(folder, record["id"], "killed", "143", "0", str(int(max(0, mark.stat().st_mtime - record["started"]))), "", "", {})
+            record = load(folder, record["id"]) or record
         if "ended" not in record:
             return "died", record
     if "ended" not in record:
@@ -240,8 +244,9 @@ def ask_to_stop(folder: Path, record: dict) -> None:
 
 # ---------------------------------------------------------------- the commands
 
-def wait(folder: Path, record: dict, is_owner: bool) -> int:
-    """Print what a run says, the same each time, and answer its exit status. Ctrl-C of its owner stops it."""
+def wait(folder: Path, record: dict, is_owner: bool, pressed=()) -> int:
+    """Print what a run says, the same each time, and answer its exit status. Ctrl-C of its owner stops it, also when it was
+    `pressed` while the box started."""
     def cut(number, _):
         warn(f"the box goes on without this command. To wait for it again: agent-box wait {record['id']}")
         os._exit(128 + number)
@@ -253,6 +258,8 @@ def wait(folder: Path, record: dict, is_owner: bool) -> int:
     for name, what in {signal.SIGTERM: cut, signal.SIGHUP: cut, signal.SIGINT: stop if is_owner else cut}.items():
         if signal.getsignal(name) != signal.SIG_IGN:       # as `nohup` leaves it
             signal.signal(name, what)
+    if pressed:
+        stop()
     put(1, head(record).encode())
     while lives(record):       # also after its end is written: until then it has the lock of the box
         time.sleep(LOOK)
@@ -327,6 +334,8 @@ def show(folder: Path, project: str, as_json: bool) -> int:
 
 def end(folder: Path, run: str, how: str, status: str, box: str, seconds: str, words: str, clone: str, before: dict) -> int:
     record = named(folder, run)
+    if "ended" in record:
+        return 0
     if how == "killed" and (folder / f"{run}.stop").exists():
         how = "stopped"
     parts = [(1, head(record).encode()), (2, read(folder / f"{run}.err")), (1, read(folder / f"{run}.out")),
@@ -365,23 +374,24 @@ def refs(clone: Path) -> dict:
 
     def walk(folder: int, above: str, depth: int) -> None:
         nonlocal left
-        for name in os.listdir(folder):
-            left -= 1
-            if left < 0:
-                return
-            try:
-                inner = opened(name, folder) if depth else None
-            except OSError:
+        with os.scandir(folder) as entries:       # one by one: there can be millions
+            for name in (entry.name for entry in entries):
+                left -= 1
+                if left < 0:
+                    return
                 try:
-                    add(os.fsencode(above + name), content(name, folder, 100).strip())
+                    inner = opened(name, folder) if depth else None
                 except OSError:
-                    pass
-                continue
-            if inner is not None:
-                try:
-                    walk(inner, f"{above}{name}/", depth - 1)
-                finally:
-                    os.close(inner)
+                    try:
+                        add(os.fsencode(above + name), content(name, folder, 100).strip())
+                    except OSError:
+                        pass
+                    continue
+                if inner is not None:
+                    try:
+                        walk(inner, f"{above}{name}/", depth - 1)
+                    finally:
+                        os.close(inner)
 
     held = []
     try:
@@ -412,10 +422,10 @@ def main(command: str, *args: str) -> int:
         return 0
     folder, args = Path(args[0]), args[1:]
     if command == "run":
-        before = signal.signal(signal.SIGINT, signal.SIG_IGN)       # until there is a run to stop
-        record = start(folder, *args[:7], list(args[7:]))
-        signal.signal(signal.SIGINT, before)
-        return wait(folder, record, True)
+        pressed: list = []       # Ctrl-C, until there is a run to stop
+        if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+            signal.signal(signal.SIGINT, lambda *_: pressed.append(True))
+        return wait(folder, start(folder, *args[:7], list(args[7:])), True, pressed)
     if command == "wait":
         return wait(folder, named(folder, args[0]), False)
     if command == "stop":
@@ -433,3 +443,5 @@ if __name__ == "__main__":
     except (Refused, OSError) as err:
         warn(str(err))
         sys.exit(1)
+    except KeyboardInterrupt:       # in `stop`, or before there was a run to stop
+        sys.exit(130)

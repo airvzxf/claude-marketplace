@@ -339,7 +339,7 @@ agent-box publish srt fix/retry-loop <commit>  # sign, push and open the pull re
   | `ended` | the box answered the task |
   | `failed` | it did not; `how` says why: `time` (its minutes were over), `killed`, `error` or `silent` (no valid answer) |
   | `stopped` | somebody stopped it on purpose |
-  | `died` | its process is gone and nobody wrote how it ended: a restart, or a `kill -9`. `agent-box wait` says how to go on with its session |
+  | `died` | its process is gone and nobody wrote how it ended: a restart, or a `kill -9`. `agent-box wait` says how to go on with its session. When only the process that carries the box was killed, the box itself may go on until its time limit, and until then no other one of its kind opens in that project |
 
   A record also has the project, the task file, the session of the box, the exit status and the branches that the run made or moved. Each new run takes away those of more than 30 days, and the ones past the 200 newest; never one that goes on. A record of another version, or that cannot be read, is skipped.
 - **It yields the CPU**: with the `claude-meter` of [`meter`](#meter) (0.3.1 or newer) in the `PATH`, the box of `agent-box run` gets only the CPU that nobody else wants, through [`claude-meter run`](#heavy-work-that-yields). That of `open` does not: you are waiting for it. The time limit goes by the clock, so on a busy machine raise `--minutes`. When Podman uses the `systemd` cgroup manager, its container is outside of that, and only `podman` itself yields.

@@ -22,6 +22,7 @@ import unittest
 from contextlib import contextmanager, redirect_stdout, suppress
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/agent-box"
@@ -306,6 +307,20 @@ class Branches(unittest.TestCase):
             (self.heads / f"b{i}").write_text(self.one)
         with mock.patch.object(runs, "MOST_BRANCHES", 20):
             self.assertEqual(len(runs.refs(self.clone)), 20)
+
+    def test_a_folder_without_end_is_not_listed_whole(self):
+        seen = []
+
+        @contextmanager
+        def endless(_):
+            def names():
+                while len(seen) < 1000:
+                    seen.append(len(seen))
+                    yield SimpleNamespace(name=f"b{len(seen)}")
+            yield names()
+        with mock.patch.object(runs.os, "scandir", endless), mock.patch.object(runs, "MOST_BRANCHES", 20):
+            runs.refs(self.clone)
+        self.assertEqual(len(seen), 21)
 
     def test_a_clone_that_cannot_be_read_has_none(self):
         (self.tmp / "other").mkdir()
@@ -1052,6 +1067,49 @@ class Command(CommandCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(waiter.wait(30), 143)
         self.assertEqual(self.running(""), [])
+
+    def test_a_run_told_to_stop_in_its_first_instants_ends_as_stopped(self):
+        """Before the process that carries it can hear a signal, and write its end."""
+        for how in ("stop", "ctrl-c"):
+            with self.another(how) as case:
+                case.task_boxes("exit 0")
+                case.addCleanup(case.end_all)
+                case.fake("uname", f'if grep -qzx carry /proc/$PPID/cmdline; then touch "{case.tmp}/reached"\n'
+                                   'for _ in {1..1200}; do sleep 0.05; done; fi; echo Linux')
+                waiter = subprocess.Popen([str(COMMAND), "run", "srt", str(case.task)], cwd=case.clone, env=case.env, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                case.addCleanup(waiter.kill)
+                self.assertTrue(case.wait_for((case.tmp / "reached").exists, 30))
+                [record] = case.records()
+                if how == "stop":
+                    r = case.run_box("stop", record["id"])
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                else:
+                    self.assertIn(record["session"], waiter.stdout.readline())      # it hears Ctrl-C by now
+                    waiter.send_signal(signal.SIGINT)
+                self.assertEqual((waiter.communicate(timeout=30)[1], waiter.returncode), ("", 143))
+                self.assertEqual([case.listed()[0][x] for x in ("state", "how", "status")], ["stopped", "stopped", 143])
+                self.assertEqual(case.run_box("wait", record["id"]).returncode, 143)
+                self.assertEqual(sorted(path.suffix for path in (case.boxes / "runs").iterdir()), [".json", ".txt"])
+                self.assertEqual(case.running(""), [])
+
+    def test_ctrl_c_is_heard_from_the_moment_in_which_there_is_a_box(self):
+        """As it starts, and right before somebody waits for it."""
+        self.fake("carrier", "for _ in {1..400}; do sleep 0.05; done")
+        self.addCleanup(self.end_all)
+        for moment in ("start", "wait"):
+            with self.subTest(moment):
+                folder = self.tmp / moment
+                script = (f"import importlib.util, os, signal, sys\nspec = importlib.util.spec_from_file_location('runs', {str(PLUGIN / 'lib/runs.py')!r})\n"
+                          "runs = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(runs)\nreal = runs." + moment + "\n"
+                          "def pressed(*args):\n    os.kill(os.getpid(), signal.SIGINT)\n    return real(*args)\n"
+                          f"runs.{moment} = pressed\nsys.exit(runs.main('run', *sys.argv[1:]))")
+                r = subprocess.run(["python3", "-c", script, str(folder), "srt", "a/b/c", "/a", "/t", SID, "60", str(self.bin / "carrier")],
+                                   env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (143, ""))
+                [record] = [json.loads(path.read_text()) for path in folder.glob("*.json")]
+                self.assertEqual(record["how"], "stopped")
+                self.assertEqual(self.running("/bin/carrier"), [])
 
     def test_a_signal_for_the_group_never_reaches_the_bridge(self):
         """It may be renewing the login, which one cut in the middle would lose."""

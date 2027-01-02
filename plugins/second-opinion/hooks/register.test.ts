@@ -69,6 +69,16 @@ test('a prompt in which ask.sh ran is never interrupted', async ($, on) => {
   expect((await stop($)).block).toBeUndefined()
 })
 
+test('reading a slow answer with --wait is not a new opinion', async ($, on) => {
+  world(on)
+  await prompt($)
+  await ran($, `${ASK} --wait 20270102-101500-abcdef12`)
+  expect((await bash($, 'git push')).deny).toContain('[second-opinion]')
+  await prompt($)
+  await ran($, `${ASK} --wait 20270102-101500-abcdef12`)
+  expect((await stop($)).block).toContain('[second-opinion]')
+})
+
 test('the first irreversible step of a prompt is denied once, then the stop is not sent back', async ($, on) => {
   world(on)
   await prompt($)
@@ -348,6 +358,14 @@ test('ask.sh is refused from the call of a private tool on, before it ends', { o
   await prompt($)
   await $.tool.call({ tool: 'mcp__vault__read' } as never)
   expect((await bash($, `${ASK} b.md`)).deny).toContain('private work')
+})
+
+test('after private work, what was asked before can still be read', { options: { offTools: '^mcp__vault__' } }, async ($, on) => {
+  world(on)
+  await prompt($)
+  await $.tool.call({ tool: 'mcp__vault__read' } as never)
+  expect((await bash($, `${ASK} --wait 20270102-101500-abcdef12`)).deny).toBeUndefined()
+  expect((await bash($, `${ASK} --wait 20270102-101500-abcdef12 && ${ASK} b.md`)).deny).toContain('private work')
 })
 
 // The kit cannot raise the `state.set` with which the engine brings the mark back in a resumed or forked session: checked live.

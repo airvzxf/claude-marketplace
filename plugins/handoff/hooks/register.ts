@@ -11,8 +11,8 @@ import {
   personNote, projectSlug, resumeWords, riseOf, startNote, startPersonNote, titleOf
 } from './guard'
 import {
-  carryEnded, endedOf, fail, hear, hearOver, isBehind, keepEnded, leave, type Line, lookAtLine, newLine, noteEnded, type Notices, put, stepAside,
-  usageKnown, wake, watchStart
+  carryEnded, endedOf, fail, hear, hearOver, isBehind, keepEnded, leave, type Line, lookAtLine, newLine, noteEnded, type Notices, put, recall, stepAside,
+  tidy, usageKnown, wake, watchStart
 } from './line'
 import { droppedNote, droppedQuestions } from './questions'
 import {
@@ -29,7 +29,8 @@ import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
 import {
   endedLine, endedNote, hasRival, isTurnOf, isUsageBack, joinEnded, LOADING_MS, needsNoTurn, nextStep, NO_ENDED, SETTLE_MS, SETTLE_TRIES, TURN_LOOK_MS, turnNote
 } from './turns'
-import type { Report, Start } from '../types'
+import { LATE_MS, loadedFrom, pauseOf, type Plan, planOf, SWAP_MS, WAIT_VERSION, waitIn } from './wait'
+import type { Report, Start, Wait } from '../types'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
 // tells the model once per level (warning, hard limit, and with `largeHardTokens` those of a large task) to plan
@@ -62,6 +63,10 @@ import type { Report, Start } from '../types'
 // a line, which is a folder with one file for each session; `turns.ts` holds the rules, and `line.ts` the files. What ends in the
 // background of a session that closed does not wake it: whoever goes on is told. Any error in that leaves things as without it.
 // Without it, that holds for the runs of `agent-box`, which outlive the session, when it closed for the usage.
+//
+// A change of any option of the plugin loads it again, and a new copy knows nothing of the one before. What a session waits for, with
+// what was known of it, is kept in `$.state` for that copy, which goes on with it as the options say by then, or tells the person that
+// it ended; `wait.ts` holds the rules.
 //
 // The session reports, on unless `showReport` is off: once the session has read the handoff that it resumed, and once it has
 // written its own, the person sees what its context is made of, and the model never does; `report.ts` holds the rules. They use
@@ -155,7 +160,23 @@ type Hold = {
   until: number
   timer?: { cancel: () => void }
 }
-/** What the module knows about going on alone; it outlives a /clear, not a reload. */
+/** What this copy of the plugin keeps in `$.state` for the next one. */
+type Kept = {
+  /** The one that this copy read or wrote last: when what is there has another, another copy wrote it. */
+  version?: number
+  /** The conversation that waited last, which may have begun before this copy was loaded. */
+  session?: string
+  wait?: Wait
+  /** Whether another copy has the wait by now. */
+  isStale?: boolean
+  /** A new one each time that the wait ends: a write that was on its way then does not bring it back. */
+  stay: object
+  /** Nothing waits any more. */
+  forget: () => void
+  /** The end of the last work on it, which is done one by one. */
+  last: Promise<unknown>
+}
+/** What the module knows about going on alone; it outlives a /clear, and a reload only while the session waits: see `memoryOf`. */
 export type Alone = {
   enabled: boolean
   max: number
@@ -168,9 +189,12 @@ export type Alone = {
   isNoticeNext?: boolean
   /**
    * Only while the session is idle, and a new one each time, also when a hold ends: whether its handoff was decided on, and the
-   * pause before it goes on. A look that is on its way decides only for the one it began with.
+   * pause before it goes on, with when that began in a copy of the plugin from before a reload. A look that is on its way decides
+   * only for the one it began with.
    */
-  idle?: { isDecided?: boolean; pause?: { cancel: () => void } }
+  idle?: { isDecided?: boolean; pause?: { cancel: () => void }; since?: number }
+  /** Whether the engine said that the session is not idle; of one that is, a new copy of the plugin hears nothing. */
+  isBusy?: boolean
   lastEditAt?: number
   background: number
   /** Whether all of that is runs of `agent-box`. */
@@ -179,13 +203,20 @@ export type Alone = {
   boxes: Set<string>
   /** Without `takeTurns`, whether the next session is to start by itself while those go on, as this one closed for the usage. */
   isBoxLeft?: boolean
-  /** Whether the plugin is loading the next session. */
-  isLoading?: boolean
+  /** The next session, while the plugin loads it, or while it is seen whether the copy before this one did. */
+  loading?: { path: string; step: string; isLeft?: true }
   rotations: number
   previousStep?: string
   /** Whether the last thing decided about a handoff was a stop for the person to check in. */
   isCheckIn?: boolean
   hold?: Hold
+  kept?: Kept
+  /** When this copy of the plugin was loaded. */
+  loadedAt?: number
+  /** While it takes up the wait of the copy before: what comes meanwhile has to find it. */
+  taking?: Promise<unknown>
+  /** Why that wait ended, until the person is told. */
+  lost?: string
   /** With `takeTurns`, what it keeps of the line of the sessions that wait; without it, nothing of that runs. */
   line?: Line
 }
@@ -258,7 +289,10 @@ export const register: Register = (on, options) => {
     if (notices && e.tool_name === 'Bash') noteBox(alone, e.tool_input, e.tool_response) // here the command is whole
     const result = await next(e)
     // A subagent's edit too: it leaves a handoff already written just as stale.
-    if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
+    if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) {
+      alone.lastEditAt = await $.clock.now()
+      await keepAgain($, alone, quota)
+    }
     let written: Written | undefined
     const carried = !e.agent_id && (e.tool_name === 'Bash' || EDITS.has(e.tool_name))
       ? await inTurn(guard, () => carryOver($, guard, e.session_id, useBook, handoff => { written = handoff })).catch(err => [
@@ -284,6 +318,7 @@ export const register: Register = (on, options) => {
     const { turn } = alone
     if (turn) turn.hasActed = true
     if (turn && !isHandoff(e)) turn.actedAt = await $.clock.now()
+    await keepAgain($, alone, quota)
     return next(e)
   })
 
@@ -356,15 +391,20 @@ export const register: Register = (on, options) => {
 
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
-    const previous = lastSession !== e.session_id ? lastSession : undefined
+    if (alone.taking) await alone.taking
+    const last = lastSession ?? alone.kept?.session
+    const previous = last !== e.session_id ? last : undefined
     lastSession = e.session_id
     if (line) wake($, line)
     if (notices && !e.agent_id) await carryEnded($, notices)
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
-      if (!alone.isLoading) alone.isBoxLeft = false // else, until its first prompt, what ends is for it
+      if (!alone.loading) alone.isBoxLeft = false // else, until its first prompt, what ends is for it
       if (!line?.isStarting) leave(line)
       alone.turn = undefined
+      if (alone.kept) alone.kept.stay = {}
+      alone.kept = undefined // the engine keeps what it has for that one
+      if (alone.loading) await nextLoaded($, alone, quota, alone.loading)
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
       if (e.source !== 'fork') Object.assign(gate, newGate())
     }
@@ -388,7 +428,19 @@ export const register: Register = (on, options) => {
     return { ...result, additionalContext: [...(result.additionalContext ?? []), notes.join('\n\n')] }
   })
 
+  // Of each copy of the plugin, also in the middle of a session.
+  on('session.start', async ($, e, next) => {
+    void takeUp($, alone, quota).then(() => { if (line) wake($, line) }) // by then it has its place, if it waits
+    await alone.taking // and not for the rest, which may take seconds
+    if (e.isInteractive) $.clock.after(LATE_MS, () => { void takeUp($, alone, quota, true) })
+    return next(e)
+  })
+
   on('session.state', async ($, e, next) => {
+    alone.isBusy = e.status !== 'idle'
+    if (alone.taking) await alone.taking
+    if (alone.kept?.isStale) Object.assign(alone.kept, { version: undefined, isStale: false }) // only the copy of the plugin in use hears this
+    if (!alone.isBusy && alone.loading?.isLeft) alone.loading = undefined // nobody was loading it
     if (line) wake($, line)
     if (e.status === 'idle') alone.idle ??= {}
     else {
@@ -397,7 +449,9 @@ export const register: Register = (on, options) => {
       if (!line?.isStarting) stepAside(line)
     }
     const result = await next(e)
-    if (alone.enabled && e.status === 'idle') await (alone.hold ? lookAtHold($, alone, quota, alone.hold) : consider($, alone, quota))
+    if (e.status === 'idle' && alone.lost) await tellLost($, alone, quota)
+    else if (alone.kept?.wait?.for === 'command') return result // the next session is loaded and has not begun: there is nothing to decide
+    else if (alone.enabled && e.status === 'idle') await (alone.hold ? lookAtHold($, alone, quota, alone.hold) : consider($, alone, quota))
     return result
   })
 
@@ -411,6 +465,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (alone.taking) await alone.taking
     const { turn } = alone
     if (alone.enabled && isAfterLimit(e.origin.kind, e.text) && await takeOver($, alone, quota)) return { drop: NOT_HERE }
     const isForNext = notices && e.origin.kind === 'task-notification' && (line !== undefined || isNoticeOf(alone.boxes, e.text))
@@ -456,6 +511,7 @@ export const register: Register = (on, options) => {
       const hasActed = alone.background > 0 && line?.since === undefined && !alone.isBoxLeft
       alone.turn = isAutomatic ? { startedAt, isNotice: true, before: alone.turn, hasActed } : { startedAt }
       alone.background = 0
+      await keepAgain($, alone, quota)
     }
     return next(e)
   })
@@ -474,8 +530,16 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  if (notices) {
+  if (alone.enabled) {
     on('session.end', async ($, e, next) => {
+      if (alone.taking) await alone.taking
+      const { kept } = alone
+      if (kept?.wait && !alone.loading) { // what the person writes from now on is not heard here, and the wait may not come back after it
+        if (e.reason === 'unload') await tell($, alone, { path: kept.wait.path, reason: 'the plugin was turned off' }).catch(() => undefined)
+        else kept.forget()
+        await kept.last
+      }
+      if (!notices) return next(e)
       if (line && !line.isStarting) { // else the next one is being loaded in its place
         endHold(alone)
         leave(line, true)
@@ -1093,6 +1157,9 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   endHold(alone)
   if (first.action === 'none') return leaveAll(alone)
   idle.isDecided = true
+  const at = await $.clock.now()
+  const pauseMs = pauseOf(idle.since, alone.delayMs, at)
+  if (first.action === 'rotate' && !await keepWait($, alone, quota, { for: 'pause', path: first.path, since: idle.since ?? at })) return
   const now = alone.line && first.action === 'rotate' ? await askTurn($, alone, quota, alone.line, idle, first) : first
   if (alone.idle !== idle) return
   if (now.action === 'none') return leaveAll(alone)
@@ -1102,9 +1169,9 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   alone.isBoxLeft ||= !alone.line && (alone.background > 0 || now.action === 'hold')
   if (now.action === 'hold') return hold($, alone, quota, now)
   if (now.action === 'wait') return waitTurn($, alone, quota, alone.line!, now.path)
-  const seconds = Math.round(alone.delayMs / 1000)
-  $.ui.toast(`Handoff ready: going on in a new session in ${seconds} s. Type anything to stay here.`, { timeoutMs: alone.delayMs })
-  idle.pause = $.clock.after(alone.delayMs, () => {
+  const seconds = Math.round(pauseMs / 1000)
+  $.ui.toast(`Handoff ready: going on in a new session in ${seconds} s. Type anything to stay here.`, { timeoutMs: pauseMs })
+  idle.pause = $.clock.after(pauseMs, () => {
     void rotate($, alone, quota, idle).catch(err => tell($, alone, { path: first.path, reason: String(err) }))
   })
 }
@@ -1151,6 +1218,7 @@ async function askTurn (
   if (!isHere()) return first
   line.since ??= since
   line.isForUsage ||= first.isAsker === true
+  await keepAgain($, alone, quota)
   const now = await decision($, alone, quota)
   if (now.action !== 'rotate' || !isHere()) return now
   line.login = quota.login.id
@@ -1176,13 +1244,25 @@ async function askTurn (
 /** Says, when it did not yet, that the next session waits for its turn, and looks often whether it came. Nothing ends this wait by itself. */
 async function waitTurn ($: EngineInterface, alone: Alone, quota: QuotaGuard, line: Line, path: string): Promise<void> {
   const held: Hold = { path, turn: alone.turn, account: quota.login.id, until: Infinity }
-  alone.hold = held
-  held.timer = $.clock.every(TURN_LOOK_MS, () => {
-    void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path, reason: String(err) }))
-  })
+  watchHold($, alone, quota, held)
   const isSaid = line.said !== undefined && line.said.turn === alone.turn
   line.said = { turn: alone.turn }
-  if (!isSaid) await $.ui.log(turnNote(path), { to: 'transcript' })
+  await sayHold($, alone, quota, held, isSaid)
+}
+
+/** Looks now and then whether what a handoff waits for came. */
+function watchHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, held: Hold): void {
+  alone.hold = held
+  held.timer = $.clock.every(held.quota ? MINUTE_MS : TURN_LOOK_MS, () => {
+    void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path: held.path, reason: String(err) }))
+  })
+}
+
+/** Says the line of a wait, unless it `isSaid`, and then keeps the wait: a copy of the plugin that finds it has no line to say. */
+async function sayHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, held: Hold, isSaid: boolean): Promise<void> {
+  const { path, account, until, quota: limit } = held
+  if (!isSaid) await $.ui.log(limit ? holdNote(limit, path) : turnNote(path), { to: 'transcript' })
+  if (alone.hold === held) await keepWait($, alone, quota, { path, account, ...limit ? { for: 'usage', until, limit } : { for: 'turn' } })
 }
 
 /** Decides anew when the turn of a handoff came, or when the turn of a notice did after its line. */
@@ -1285,6 +1365,8 @@ function endIdle (alone: Alone): void {
 /** A prompt or a turn that is not of a notice: nothing waits any more. */
 function moveOn (alone: Alone): void {
   alone.moves++
+  alone.lost = undefined
+  if (alone.loading?.isLeft) alone.loading = undefined
   endIdle(alone)
   endHold(alone)
   leaveAll(alone)
@@ -1294,11 +1376,13 @@ function moveOn (alone: Alone): void {
 function leaveAll (alone: Alone): void {
   alone.isBoxLeft = false
   leave(alone.line)
+  alone.kept?.forget()
 }
 
 /** Clears the session and resumes its handoff in the new one, when it still should. */
 async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle: Alone['idle']): Promise<void> {
   const { line } = alone
+  alone.loading = undefined
   const now = await decision($, alone, quota)
   if (alone.idle !== idle) return // a prompt or a turn came in between
   if (now.action === 'none') return leaveAll(alone)
@@ -1309,22 +1393,259 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
     alone.idle = {}
     return consider($, alone, quota)
   }
+  if (!await claimWait($, alone, now.step) || alone.idle !== idle) return // another copy of the plugin has it, or something came in between
   if (line) line.isStarting = true
-  alone.isLoading = true
+  alone.loading = now
   const loaded = await $.session.load({ messages: [] }).catch(err => {
     if (alone.idle === idle) throw err
-  }).finally(() => { alone.isLoading = false })
+  }).finally(() => { alone.loading = undefined })
   if (!loaded) { // refused, as a turn began meanwhile: when it ends, this is decided again
     if (line) line.isStarting = false
     stepAside(line)
     return
   }
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
+  await begin($, alone, now)
+}
+
+/** The next session is loaded: it goes on from the handoff. */
+async function begin ($: EngineInterface, alone: Alone, { path, step }: { path: string; step: string }): Promise<void> {
   alone.rotations++
-  alone.previousStep = now.step
+  alone.previousStep = step
   alone.lastEditAt = undefined
-  if (line) void watchStart($, line, now.path)
-  await resume($, alone, now.path)
+  if (alone.line) void watchStart($, alone.line, path)
+  await resume($, alone, path)
+}
+
+/**
+ * The next session has just taken the place of the one that closed: until its command enters, it waits for that. When it was the copy of
+ * the plugin before this one that loaded it, this one goes on from there.
+ */
+async function nextLoaded ($: EngineInterface, alone: Alone, quota: QuotaGuard, loading: NonNullable<Alone['loading']>): Promise<void> {
+  const { path, step, isLeft } = loading
+  const { line } = alone
+  const over = { rotations: alone.rotations + 1, previousStep: step, lastEditAt: undefined }
+  await keepWait($, alone, quota, { for: 'command', path, hasWaited: line?.place?.hasWaited }, over)
+  if (!isLeft) return
+  alone.loading = undefined
+  endIdle(alone)
+  if (line) line.isStarting = true
+  const { moves } = alone
+  $.clock.after(0, () => {
+    if (alone.moves === moves) void begin($, alone, loading).catch(err => tell($, alone, { path, reason: String(err) }))
+  })
+}
+
+// ---------------------------------------------------------------- what a reload of the plugin must not lose
+
+/** What the module has in memory that decides on a handoff that waits. */
+const memoryOf = (alone: Alone, quota: QuotaGuard, session: string) => ({
+  turn: alone.turn,
+  lastEditAt: alone.lastEditAt,
+  background: alone.background,
+  areBoxes: alone.areBoxes,
+  boxes: [...alone.boxes],
+  isBoxLeft: alone.isBoxLeft,
+  rotations: alone.rotations,
+  previousStep: alone.previousStep,
+  marks: quota.forced.has(session) ? [] : quota.marks.filter(mark => mark.session === session),
+  usage: { account: quota.owner, windows: quota.accounts.get(quota.owner)?.windows ?? [], last: quota.last },
+  line: alone.line && { since: alone.line.since, isForUsage: alone.line.isForUsage, over: alone.line.heard.over }
+})
+
+const newKept = ($: EngineInterface): Kept => {
+  const kept: Kept = {
+    stay: {},
+    last: Promise.resolve(),
+    forget: () => {
+      kept.stay = {}
+      if (!kept.wait) return
+      kept.wait = undefined
+      void inTurn(kept, async () => {
+        const ifVersion = kept.version
+        const { isSet, version } = await $.state.set({ plugin: 'handoff', key: 'wait' }, null, ifVersion === undefined ? {} : { ifVersion })
+        if (isSet) kept.version = version
+        else kept.isStale = true // it is for the copy that has it to say when it ends
+      }).catch(() => undefined)
+    }
+  }
+  return kept
+}
+
+/**
+ * Keeps what this session waits for, so that a copy of the plugin loaded meanwhile goes on with it. False when it is another copy that
+ * has the wait by now, and this one has to leave it. When it cannot be kept, the wait goes on here all the same.
+ */
+async function keepWait (
+  $: EngineInterface, alone: Alone, quota: QuotaGuard, what: Pick<Wait, 'for' | 'path'> & Partial<Wait>, over: Partial<Wait> = {}
+): Promise<boolean> {
+  const kept = alone.kept ??= newKept($)
+  const { stay } = kept
+  try {
+    const session = kept.session = await $.session.id()
+    const wait = { account: quota.login.id, ...what, ...memoryOf(alone, quota, session), ...over, version: WAIT_VERSION, by: alone.loadedAt ?? 0, session }
+    return await writeWait($, kept, stay, JSON.parse(JSON.stringify(wait)) as Wait) // as it is now: the turn changes later
+  } catch {
+    return true
+  }
+}
+
+/** Writes it over the version that this copy knows; false when there is another. */
+async function writeWait ($: EngineInterface, kept: Kept, stay: object, wait: Wait): Promise<boolean> {
+  return inTurn(kept, async () => {
+    if (kept.isStale) return false
+    if (kept.stay !== stay) return true // it ended meanwhile, and whoever asks for this sees that
+    kept.wait = wait
+    const ifVersion = kept.version ?? (await $.state.get({ plugin: 'handoff', key: 'wait' })).version
+    const { isSet, version } = await $.state.set({ plugin: 'handoff', key: 'wait' }, wait, { ifVersion })
+    if (isSet) kept.version = version
+    else Object.assign(kept, { wait: undefined, isStale: true })
+    return isSet
+  })
+}
+
+/** Keeps the same wait again, when there is one, as something that decides on it changed. */
+async function keepAgain ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<void> {
+  const wait = alone.kept?.wait
+  if (wait) await keepWait($, alone, quota, wait)
+}
+
+/** Right before the next session is loaded, or its command runs: whether it is still for this copy of the plugin to do that. */
+async function claimWait ($: EngineInterface, alone: Alone, step?: string): Promise<boolean> {
+  const { kept, loadedAt = 0 } = alone
+  if (kept?.isStale) return false
+  if (!kept?.wait) return true // it could not be kept
+  try {
+    const { value: newest = 0 } = await $.state.get({ plugin: 'handoff', key: 'copy' })
+    if (newest > loadedAt) return false // that one finds the wait at its late look
+    // The next conversation counts its own versions, and it is the copy that heard it begin that goes on there.
+    if (kept.wait?.session !== await $.session.id()) return false
+    return await writeWait($, kept, kept.stay, { ...kept.wait, ...step === undefined ? {} : { step } })
+  } catch {
+    return true
+  }
+}
+
+/** Goes on with what the copy of the plugin before this one was waiting for, when there is something; `isLate` once that one may be the next. */
+async function takeUp ($: EngineInterface, alone: Alone, quota: QuotaGuard, isLate = false): Promise<void> {
+  const own = alone.kept?.wait
+  const taking = restoreWait($, alone, quota, isLate)
+  alone.taking = taking.catch(() => undefined).finally(() => { alone.taking = undefined })
+  try {
+    const found = await taking
+    if (found) await goOn($, alone, quota, found.plan, found.wait)
+  } catch (err) {
+    const left = alone.kept?.wait
+    if (left && left !== own) await tell($, alone, { path: left.path, reason: String(err) }).catch(() => undefined)
+  }
+}
+
+/** Makes the wait that the engine kept the one of this copy, with what was known then; undefined when there is none to go on with. */
+async function restoreWait ($: EngineInterface, alone: Alone, quota: QuotaGuard, isLate: boolean): Promise<{ wait: Wait; plan: Plan } | undefined> {
+  const by = alone.loadedAt ??= await $.clock.now()
+  if (!isLate) await $.state.set({ plugin: 'handoff', key: 'copy' }, by).catch(() => undefined) // from now on, no other one starts anything
+  const kept = alone.kept ??= newKept($)
+  const left = await inTurn(kept, async () => {
+    for (let tries = 0; tries < 5; tries++) {
+      const { value, version } = await $.state.get({ plugin: 'handoff', key: 'wait' })
+      if (!value && !kept.wait) Object.assign(kept, { version: undefined, isStale: false })
+      if (!value || version === kept.version || (isLate && value.by >= by)) return undefined
+      // The same, in a new version: from now on, the copy that wrote it can do nothing with it.
+      const wait = { ...value, by }
+      const taken = await $.state.set({ plugin: 'handoff', key: 'wait' }, wait, { ifVersion: version })
+      if (!taken.isSet) continue
+      Object.assign(kept, { version: taken.version, isStale: false })
+      return kept.wait = wait
+    }
+    return undefined
+  })
+  if (!left) return undefined
+  let wait = waitIn(left)
+  kept.session = await $.session.id()
+  const isNext = wait !== undefined && wait.session !== kept.session && wait.for === 'pause' && wait.step !== undefined
+  if ((wait && wait.session !== kept.session && !isNext) || alone.moves > 0) { // of another conversation, or the person wrote here
+    kept.forget()
+    return undefined
+  }
+  if (wait && isNext) { // the copy before had asked for the next session, which came right now
+    wait = loadedFrom(wait, kept.session)
+    kept.version = undefined
+    await writeWait($, kept, kept.stay, wait)
+  }
+  const { line } = alone
+  const plan = planOf(wait, { isEnabled: alone.enabled, hasGuard: quota.points > 0, hasTurns: line !== undefined, turnAt: alone.turn?.startedAt })
+  if (!wait || typeof plan !== 'string') return { wait: wait ?? left, plan }
+  Object.assign(alone, {
+    turn: wait.turn, lastEditAt: wait.lastEditAt, background: wait.background, areBoxes: wait.areBoxes, isBoxLeft: wait.isBoxLeft,
+    rotations: wait.rotations, previousStep: wait.previousStep
+  })
+  for (const id of wait.boxes) alone.boxes.add(id)
+  // That copy may have asked for the next session, which comes at any moment now.
+  if (wait.for === 'pause' && wait.step !== undefined) alone.loading = { path: wait.path, step: wait.step, isLeft: true }
+  if (quota.points > 0) {
+    quota.marks = [...quota.marks.filter(({ session }) => session !== wait.session), ...wait.marks]
+    quota.login.id ||= wait.account
+    if (wait.usage?.windows.length && !quota.accounts.size) {
+      quota.owner = wait.usage.account
+      quota.accounts.set(quota.owner, record(undefined, wait.usage.windows))
+      quota.last = wait.usage.last
+    }
+  }
+  if (line && wait.line) {
+    line.since = wait.line.since
+    line.isForUsage = wait.line.isForUsage
+    line.heard.over.push(...wait.line.over)
+  }
+  return { wait, plan }
+}
+
+/** Does with a wait what its plan says. Nothing while the session is busy: it is looked at when that is over, as any other. */
+async function goOn ($: EngineInterface, alone: Alone, quota: QuotaGuard, plan: Plan, wait: Wait): Promise<void> {
+  const { line, moves, kept } = alone
+  const { path, limit } = wait
+  endHold(alone) // a late look may find this copy with one
+  alone.idle?.pause?.cancel()
+  if (line) await orWithout($, line, undefined, () => recall($, line))
+  else if (wait.line) await tidy($, newLine(0, 0)).catch(() => undefined) // with its option off, nobody else would
+  if (typeof plan !== 'string') {
+    alone.lost = plan.reason
+    return alone.isBusy ? undefined : tellLost($, alone, quota)
+  }
+  if (plan === 'begin') {
+    if (line) {
+      line.isStarting = true
+      await watchStart($, line, path, wait.hasWaited)
+    }
+    $.clock.after(SWAP_MS, () => { // the command of the copy before may be on its way
+      if (alone.moves === moves) void resume($, alone, path).catch(err => tell($, alone, { path, reason: String(err) }))
+    })
+    return
+  }
+  if (alone.moves !== moves || alone.kept !== kept) return
+  alone.idle = alone.isBusy ? undefined : { isDecided: plan === 'hold', since: wait.since }
+  if (plan === 'decide') return alone.idle && consider($, alone, quota)
+  const held: Hold = { path, turn: alone.turn, account: wait.account, until: wait.until ?? Infinity, ...limit ? { quota: limit } : {} }
+  if (line) {
+    if (limit) line.since ??= limit.at
+    line.isForUsage ||= limit !== undefined
+    line.said = limit ? undefined : { turn: alone.turn }
+    await keepAgain($, alone, quota) // it may have had no place until now, and the next copy has to know of it
+    if (alone.moves !== moves || alone.kept !== kept) return
+  } else alone.isBoxLeft = true
+  watchHold($, alone, quota, held)
+  if (alone.idle) await lookAtHold($, alone, quota, held) // what it waits for may have come
+}
+
+/** Tells the person that the wait of before a reload ended, when its handoff is still there. */
+async function tellLost ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<void> {
+  const { lost: reason, moves } = alone
+  alone.lost = undefined
+  const own = (await factsNow($, alone, quota).catch(() => undefined))?.handoff?.path
+  const path = own ?? String(alone.kept?.wait?.path)
+  const isThere = own !== undefined || await $.fs.exists(path).catch(() => false)
+  if (!reason || alone.moves !== moves) return
+  if (isThere) return tell($, alone, { path, reason })
+  leaveAll(alone)
 }
 
 /**
@@ -1333,10 +1654,7 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
  */
 async function hold ($: EngineInterface, alone: Alone, quota: QuotaGuard, what: { path: string; quota: Limit }): Promise<void> {
   const held: Hold = { path: what.path, quota: what.quota, turn: alone.turn, account: quota.login.id, until: what.quota.at + HOLD_MS }
-  alone.hold = held
-  held.timer = $.clock.every(MINUTE_MS, () => {
-    void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path: held.path, reason: String(err) }))
-  })
+  watchHold($, alone, quota, held)
   const { line } = alone
   if (line) {
     line.since ??= what.quota.at
@@ -1345,7 +1663,7 @@ async function hold ($: EngineInterface, alone: Alone, quota: QuotaGuard, what: 
     await orWithout($, line, undefined, () => keepPlace($, alone, line, held))
     if (alone.hold !== held) return
   }
-  await $.ui.log(holdNote(what.quota, what.path), { to: 'transcript' })
+  await sayHold($, alone, quota, held, false)
 }
 
 /** Says to the others that this session is here, and waits for the usage of that account. */
@@ -1387,13 +1705,14 @@ async function lookAtHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
 }
 
 /** Starts the new session on the handoff; if it will not take the command, leaves it in the box, when empty, and says so. */
-export async function resume ($: Pick<EngineInterface, 'clock' | 'command' | 'prompt' | 'ui'>, alone: Alone, path: string): Promise<void> {
+export async function resume ($: EngineInterface, alone: Alone, path: string): Promise<void> {
   const isFree = async () => !(await $.prompt.read()).text.trim()
   const moves = alone.moves
   for (const waitMs of [0, 1000, 5000]) {
     if (waitMs) await $.clock.sleep(waitMs)
     if (alone.moves !== moves) return // it entered after all, or the person wrote
     if (!await isFree()) break // the person is writing
+    if (!await claimWait($, alone) || alone.moves !== moves) return // another copy of the plugin does it, or something entered
     try {
       await $.command.run({ command: COMMAND, args: `resume ${path} unattended` })
       return
@@ -1409,6 +1728,7 @@ export async function resume ($: Pick<EngineInterface, 'clock' | 'command' | 'pr
 async function tell ($: Pick<EngineInterface, 'ui'>, alone: Alone, why: { path: string; reason: string; isLimit?: true }): Promise<void> {
   endHold(alone)
   alone.isBoxLeft = false
+  alone.kept?.forget()
   if (alone.line) alone.line.isStarting = false
   leave(alone.line, true)
   if (alone.turn) alone.turn.told = why.isLimit ? 'limit' : 'other'

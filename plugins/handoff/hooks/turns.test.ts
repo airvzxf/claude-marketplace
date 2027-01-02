@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Window } from './quota'
 import {
-  aheadOf, endedIn, endedLine, endedNote, hasRival, hasRoom, heardIn, isCurrent, isReady, isSameProcess, isTakenIn, isTurnOf, isUsageBack, joined, joinEnded,
+  aheadOf, endedIn, endedLine, endedNote, hasRival, hasRoom, heardIn, isCurrent, isReady, isSameProcess, isTakenIn, isTurnOf, isUsageBack, joined, joinHeard, joinEnded,
   lastsFor, needsNoTurn, nextStep, NO_ENDED, noteAwake, otherIn, otherOf, paceOf, type Place, placeIn, type Reading, type Sample, textOf, turnNote, usageOf,
   type View, withEnded, workingOf
 } from './turns'
@@ -162,6 +162,15 @@ test('readings: the usage of a login is joined from all the sessions, and what a
   expect(usageOf('c-3', all, NOW, { ...other(NOW - 300 * MIN), account: 'c-3' })).toEqual([isWindow('five_hour', 50, 60)])
 })
 
+test('readings: what a session heard is joined with what it had written before a reload, each thing once', () => {
+  const [old, now] = [{ at: NOW - MIN, windows: [five(40, 300)] }, { at: NOW, windows: [five(50, 300)] }]
+  const sample = (minutes: number) => ({ at: NOW + minutes * MIN, percent: 40, account: 'a-1', working: 1 })
+  const over = { account: 'a-1', kind: 'five_hour', resetsAt: NOW, at: NOW - 5 }
+  const before = { accounts: { 'a-1': old, 'b-2': old }, samples: [sample(-2), sample(-1)], over: [over] }
+  const heard = { accounts: { 'a-1': now }, samples: [sample(-1), sample(0)], over: [over] }
+  expect(joinHeard(before, heard)).toEqual({ accounts: { 'a-1': now, 'b-2': old }, samples: [sample(-2), sample(-1), sample(0)], over: [over] })
+})
+
 test('readings: a window that Claude Code said that was over no longer counts, until somebody hears of it again', () => {
   const over = [{ account: 'a-1', kind: 'five_hour', resetsAt: NOW + 60 * MIN + 3000, at: NOW }]
   const at = (time: number, percent: number) => ({ accounts: { 'a-1': { at: time, windows: [five(percent, 60), week(20)] } }, over: [] })
@@ -275,21 +284,22 @@ test('line: a gap between two notes means that the machine slept, and a new proc
 
 type Step = (me: Place, seen: View) => 'wait' | 'try' | 'enter'
 /** What the sessions do, each in its own steps: write, read the file of each other one, and do what the look says. */
-type State = { files: (Place | undefined)[]; at: { next: number; asks: boolean; seen: (Place | undefined)[]; isDone: boolean; hasEntered: boolean }[] }
+type State = { files: (Place | undefined)[]; at: { next: number; asks: boolean; seen: (Place | undefined)[]; isDone: boolean; hasEntered: boolean }[]; reloads: number }
 /**
  * Every order of the steps of `count` sessions that begin to wait one after the other, on a window with room for one at work. Each
  * writes its place, reads those of the others one by one, and goes on as `step` says. Answers the most that entered in any of them,
  * the fewest that did once each of the rest had looked again, and how many states there are. The first `finished` ones only finished
- * their task: each writes at once that it enters, and then asks for its turn unless it `starts`.
+ * their task: each writes at once that it enters, and then asks for its turn unless it `starts`. And in the middle of any of them the
+ * plugin is loaded again up to `reloads` times, in any session: that one begins anew, with its file as it was, also once it had entered.
  */
-function everyOrder (count: number, step: Step, finished = 0, starts = needsNoTurn): { most: number; fewest: number; states: number } {
+function everyOrder (count: number, step: Step, finished = 0, starts = needsNoTurn, reloads = 0): { most: number; fewest: number; states: number } {
   const all = Array.from({ length: count }, (_, i) => i)
   const mine = (i: number, over: Partial<Place> = {}) => place({ pid: i + 1, session: `s${i + 1}`, since: NOW + i + (i < finished ? 10 : 0), ...over })
   const look = (i: number, files: readonly (Place | undefined)[]): View => {
     const others = files.filter((file, j): file is Place => j !== i && file !== undefined)
     return view({ windows: [five(90, 300)], line: others.filter(({ state }) => state === 'waiting'), working: workingOf([], others), isTaken: isTakenIn(others) })
   }
-  const act = ({ files, at }: State, i: number): State => {
+  const act = ({ files, at, reloads }: State, i: number): State => {
     const [nextFiles, nextAt] = [[...files], [...at]]
     const own = at[i]!
     const others = all.filter(j => j !== i)
@@ -309,11 +319,13 @@ function everyOrder (count: number, step: Step, finished = 0, starts = needsNoTu
       else nextFiles[i] = mine(i, then === 'enter' ? { state: 'entering', hasWaited: true } : {})
       nextAt[i] = then === 'try' ? { ...own, next: 1, seen: [] } : { ...own, seen: [], isDone: true, hasEntered: then === 'enter' }
     }
-    return { files: nextFiles, at: nextAt }
+    return { files: nextFiles, at: nextAt, reloads }
   }
+  const reload = ({ files, at, reloads }: State, i: number): State =>
+    ({ files, at: at.map((own, j) => j === i ? { ...own, next: 0, seen: [], isDone: false, hasEntered: false } : own), reloads: reloads - 1 })
   const entered = ({ at }: State) => at.filter(({ hasEntered }) => hasEntered).length
   const known = new Set<string>()
-  const left: State[] = [{ files: all.map(() => undefined), at: all.map(i => ({ next: 0, asks: i >= finished, seen: [], isDone: false, hasEntered: false })) }]
+  const left: State[] = [{ files: all.map(() => undefined), at: all.map(i => ({ next: 0, asks: i >= finished, seen: [], isDone: false, hasEntered: false })), reloads }]
   let [most, fewest] = [0, count]
   while (left.length) {
     const state = left.pop()!
@@ -323,6 +335,7 @@ function everyOrder (count: number, step: Step, finished = 0, starts = needsNoTu
     most = Math.max(most, entered(state))
     const open = all.filter(i => !state.at[i]!.isDone)
     for (const i of open) left.push(act(state, i))
+    if (state.reloads > 0) left.push(...all.filter(i => state.files[i]).map(i => reload(state, i)))
     if (open.length) continue
     let after = state // the next looks, one session after another, the last one first
     for (const i of [...all].reverse().filter(j => !state.at[j]!.hasEntered)) {
@@ -354,6 +367,14 @@ test('two looks: in every order, one that only finished its task and the ones th
   // That nobody waits is not enough: the one that waited may have entered while the work of the other was over and its place not there.
   const onlyLine = (seen: View) => !seen.line.some(one => isReady(one, seen))
   expect(everyOrder(2, nextStep, 1, onlyLine).most).toBe(2)
+})
+
+test('two looks: in every order, also with the plugin loaded again in the middle of any step, one enters', { timeoutMs: 30_000 }, () => {
+  for (const [count, finished, reloads] of [[2, 0, 2], [2, 1, 2], [3, 0, 1]] as const) {
+    const { states, ...entered } = everyOrder(count, nextStep, finished, needsNoTurn, reloads)
+    expect([count, finished, entered]).toEqual([count, finished, { most: 1, fewest: 1 }])
+    expect(states).toBeGreaterThan(everyOrder(count, nextStep, finished).states * 2)
+  }
 })
 
 /** Numbers that look random, and are the same for the same seed. */

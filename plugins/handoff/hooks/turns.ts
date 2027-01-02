@@ -124,10 +124,10 @@ export type View = {
 
 // ---------------------------------------------------------------- the files
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
-const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
-const isText = (value: unknown): value is string => typeof value === 'string'
-const isMaybe = (value: unknown, is: (value: unknown) => boolean) => value === undefined || is(value)
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+export const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+export const isText = (value: unknown): value is string => typeof value === 'string'
+export const isMaybe = (value: unknown, is: (value: unknown) => boolean) => value === undefined || is(value)
 
 /** The text of a file of this version; undefined for any other, half a file or garbage. */
 function bodyOf (text: string): Record<string, unknown> | undefined {
@@ -150,13 +150,13 @@ export function placeIn (text: string): Place | undefined {
   return isPlace ? found as Place : undefined
 }
 
-const isWindow = (value: unknown): value is Window =>
+export const isWindow = (value: unknown): value is Window =>
   isRecord(value) && isText(value.kind) && isNumber(value.percent) && isMaybe(value.resetsAt, isNumber)
 const isReading = (value: unknown): value is Reading =>
   isRecord(value) && isNumber(value.at) && Array.isArray(value.windows) && value.windows.every(isWindow)
 const isSample = (value: unknown): value is Sample => isRecord(value) && isNumber(value.at) && isNumber(value.percent) &&
   isNumber(value.working) && isText(value.account) && isMaybe(value.resetsAt, isNumber)
-const isOver = (value: unknown): value is Over =>
+export const isOver = (value: unknown): value is Over =>
   isRecord(value) && isText(value.account) && isText(value.kind) && isNumber(value.resetsAt) && isNumber(value.at)
 
 export function heardIn (text: string): Heard | undefined {
@@ -164,6 +164,15 @@ export function heardIn (text: string): Heard | undefined {
   const isHeard = found && isProcess(found) && isNumber(found.at) && isRecord(found.accounts) && Object.values(found.accounts).every(isReading) &&
     Array.isArray(found.samples) && found.samples.every(isSample) && Array.isArray(found.over) && found.over.every(isOver)
   return isHeard ? found as Heard : undefined
+}
+
+/** What a session heard, and what it had written before, each thing once. */
+export function joinHeard (before: Pick<Heard, 'accounts' | 'samples' | 'over'>, now: Pick<Heard, 'accounts' | 'samples' | 'over'>) {
+  const once = <T>(all: T[]) => {
+    const texts = all.map(one => JSON.stringify(one))
+    return all.filter((_, i) => texts.indexOf(texts[i]!) === i)
+  }
+  return { accounts: { ...before.accounts, ...now.accounts }, samples: once([...before.samples, ...now.samples]), over: once([...before.over, ...now.over]) }
 }
 
 export function otherIn (text: string): Other | undefined {

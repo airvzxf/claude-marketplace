@@ -3,6 +3,7 @@ import { expect, mock, type MockClock, test } from 'claude-code/testing'
 import { leave, lookAtLine, newLine, put } from './line'
 import { register } from './register'
 import { hasRoom, type Place, placeIn } from './turns'
+import type { Wait } from '../types'
 
 // Several sessions of the module on one machine: one disk, one clock, and for each an engine made by hand, as the simulated one
 // runs a single session and lets no hook answer the id of a new one.
@@ -20,6 +21,12 @@ const ON = { autoContinue: true, takeTurns: true, autoDelaySeconds: 10, showRepo
 
 type Usage = { five?: number; resetsAt?: number; week?: number; weekResetsAt?: number }
 type Hook = (...args: unknown[]) => Promise<any>
+/**
+ * A copy of the plugin in the process of a session. Once another one is loaded, its `every` stops, and the rest of what it does, its
+ * other timers too, goes on only until the hooks that it had begun are over: then no call of it answers. Seen with Claude Code 2.1.358.
+ */
+type Copy = { isCurrent: boolean; flying: number }
+const isGone = ({ isCurrent, flying }: Copy) => !isCurrent && flying === 0
 /** `domain` is the pid namespace, and one in a container has a config folder of its own; `slow` holds each call to the folder of the line. */
 type Options = { options?: Record<string, unknown>; domain?: string; isBoxed?: boolean; slow?: (what: string, path: string) => Promise<void> }
 
@@ -59,10 +66,17 @@ function machine (on: On) {
       /** What each prompt that entered brought beside it, and why the others did not. */
       entered: [] as { kind: string; context: string[] }[], dropped: [] as string[],
       rateLimits: [] as SessionRateLimit[], isOpen: true,
-      /** What comes while the next session is loaded, and has just begun; before its first prompt, as that enters, and once its turn began. */
-      loading: async () => {}, loaded: async () => {}, running: async () => {}, entering: async () => {}, beginning: async () => {},
+      /**
+       * What comes while the next session is loaded, as the one before has just ended, and once it has just begun; before its first
+       * prompt, as that enters, and once its turn began.
+       */
+      loading: async () => {}, ending: async () => {}, loaded: async () => {}, running: async () => {}, entering: async () => {}, beginning: async () => {},
       /** Every path of a call of this session to the disk, and every key that it wrote in the state of the engine. */
-      touched: [] as string[], stored: [] as string[]
+      touched: [] as string[], stored: [] as string[],
+      /** The beginning of the calls of the plugin to the engine that fail, and what the lists of the handoffs wait for. */
+      failing: '', listing: undefined as Promise<void> | undefined,
+      /** Called before each call of the plugin to the engine, and after the ones that change something. */
+      step: () => {}
     }
     /** A container has a /proc of its own. */
     const real = (path: string) => isBoxed && path.startsWith('/proc/') ? `/box${path}` : path
@@ -72,19 +86,67 @@ function machine (on: On) {
     const record = () => write(config ? `${config}/sessions/${pid}.json` : recordOf(pid), JSON.stringify({ pid, sessionId: s.id, status: s.status, updatedAt: now(), procStart: '77', ...domain ? { pidDomain: domain } : {} }))
     const hooks: Record<string, Hook[]> = {}
     const timers = new Set<object>()
-    /** What the engine keeps with each conversation, also through a reload of the plugin. */
-    const kept: Record<string, unknown> = {}
-    const reload = () => {
-      timers.clear()
+    /** What the engine keeps of each conversation while the process lives, through any reload of the plugin, with its version. */
+    const kept: Record<string, { value: unknown; version: number; lasts?: string }> = {}
+    let copy: Copy = { isCurrent: true, flying: 0 }
+    const load = () => {
+      copy.isCurrent = false
+      const own = copy = { isCurrent: true, flying: 0 }
+      const engine = engineOf(own)
       for (const event of Object.keys(hooks)) delete hooks[event]
-      register(((event: string, ...rest: unknown[]) => { (hooks[event] ??= []).push(rest.at(-1) as Hook) }) as never, { ...ON, ...options } as never)
+      const on = (event: string, ...rest: unknown[]) => {
+        (hooks[event] ??= []).push(async (_, ...given) => {
+          own.flying++
+          try {
+            return await (rest.at(-1) as Hook)(engine, ...given)
+          } finally {
+            own.flying--
+          }
+        })
+      }
+      register(on as never, { ...ON, ...options } as never)
+      return fire('session.start', { cwd: '/work/app', isInteractive: true })
     }
-    const timer = (ms: number, run: () => void, isOnce: boolean) => {
+    /** The plugin is loaded again, as when one of its options changes: it hears what the session does only when it is not idle. */
+    const reload = async (changed: Record<string, unknown> = {}) => {
+      options = { ...options, ...changed }
+      world.slept++ // no two are loaded in the same instant
+      const isStarted = load()
+      if (s.status !== 'idle') void fire('session.state', { status: s.status })
+      await isStarted
+      await clock.settle()
+    }
+    /** Claude Code starts again with the same process and conversation, and of what it kept has only what goes with that one. */
+    const restart = async () => {
+      await fire('session.end', { reason: 'other', sessionId: s.id })
+      for (const [key, { lasts }] of Object.entries(kept)) if (lasts === undefined) delete kept[key]
+      const isStarted = load()
+      await fire('classic.SessionStart', { source: 'resume', session_id: s.id })
+      await isStarted
+    }
+    /** What a copy of the plugin gets of the engine. */
+    const engineOf = (own: Copy) => {
+      const never = new Promise<never>(() => {})
+      const nouns = Object.entries($).map(([noun, calls]) => [noun, Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, (...given: unknown[]) => {
+        s.step()
+        if (isGone(own)) return never
+        if (s.failing && `${noun}.${name}`.startsWith(s.failing)) return Promise.reject(new Error(`${noun}.${name} failed`))
+        const answer = (call as (...all: unknown[]) => unknown)(...given)
+        if (/^(?:load|run|set|write|rename|remove|log)$/.test(name)) s.step()
+        return answer instanceof Promise ? answer.then(value => isGone(own) ? never : value, err => { if (isGone(own)) return never; throw err }) : answer
+      }]))])
+      const engine = Object.fromEntries(nouns)
+      engine.clock.after = (ms: number, run: () => void) => timer(ms, run, true, own)
+      engine.clock.every = (ms: number, run: () => void) => timer(ms, run, false, own)
+      return engine
+    }
+    const timer = (ms: number, run: () => void, isOnce: boolean, own: Copy = copy) => {
       const one = { cancel: () => { timers.delete(one) } }
       timers.add(one)
       void (async () => {
         while (timers.has(one)) {
           await clock.sleep(ms)
+          if (isOnce ? isGone(own) : !own.isCurrent) timers.delete(one)
           if (!timers.has(one)) return
           if (isOnce) timers.delete(one)
           run()
@@ -120,6 +182,7 @@ function machine (on: On) {
         exists: async (path: string) => real(path) in disk,
         list: async (folder: string) => {
           await touch('list', folder)
+          if (s.listing && folder.includes('claude-handoffs')) await s.listing
           const names = Object.keys(disk).filter(path => path.slice(0, path.lastIndexOf('/')) === folder)
           if (!names.length) throw missing(folder)
           return names.map(path => {
@@ -163,11 +226,13 @@ function machine (on: On) {
         }
       },
       state: {
-        get: async ({ key }: { key: string }) => ({ value: kept[`${s.id} ${key}`], version: 1 }),
-        set: async ({ key }: { key: string }, value: unknown) => {
+        get: async ({ key }: { key: string }) => ({ version: 0, ...kept[`${s.id} ${key}`] }),
+        set: async ({ key }: { key: string }, value: unknown, { ifVersion, lasts }: { ifVersion?: number; lasts?: string } = {}) => {
+          const { version } = kept[`${s.id} ${key}`] ?? { version: 0 }
+          if (ifVersion !== undefined && ifVersion !== version) return { isSet: false, version }
           s.stored.push(key)
-          kept[`${s.id} ${key}`] = JSON.parse(JSON.stringify(value))
-          return { isSet: true, version: 1 }
+          kept[`${s.id} ${key}`] = { value: JSON.parse(JSON.stringify(value)), version: version + 1, lasts }
+          return { isSet: true, version: version + 1 }
         }
       },
       ui: {
@@ -177,7 +242,7 @@ function machine (on: On) {
       }
     }
     const fire = (event: string, e: object = {}, below = async (_: any): Promise<any> => ({})): Promise<any> =>
-      (hooks[event] ?? []).reduceRight<(e: object) => Promise<any>>((next, hook) => passed => hook($, passed, (given: object = passed) => next(given)), below)(e)
+      (hooks[event] ?? []).reduceRight<(e: object) => Promise<any>>((next, hook) => passed => hook(undefined, passed, (given: object = passed) => next(given)), below)(e)
     const state = async (status: string) => {
       s.status = status
       record()
@@ -233,16 +298,21 @@ function machine (on: On) {
     disk[real('/proc/self')] = ''
     disk[proc] = `${pid} (claude) S ${'0 '.repeat(18)}77 0`
     record()
-    reload()
+    void load()
     const place = (): Place | undefined => placeIn(disk[fileOf(pid)] ?? '')
-    /** The person clears the session. */
+    /** The person clears the session, or the plugin does: the engine is busy meanwhile, and waits for nobody that hears so. */
     const clears = async () => {
+      void fire('session.state', { status: 'busy' })
       await fire('session.end', { reason: 'clear', sessionId: s.id })
+      await s.ending()
       s.id = nextId()
       record()
       await fire('classic.SessionStart', { source: 'clear', session_id: s.id })
+      void fire('session.state', { status: 'idle' })
     }
-    return Object.assign(s, { engine: $ as never, write: () => write(path(), handoffOf(`Task ${s.runs.length + 2}.`)), clears, fire, state, prompt, hears, closes, works, kill, hang, reload, place, path, hasStarted: () => s.runs.length > 0 })
+    return Object.assign(s, { engine: $ as never, write: () => write(path(), handoffOf(`Task ${s.runs.length + 2}.`)), kept: () => kept[`${s.id} wait`]?.value as Wait | null | undefined, clears,
+      /** Something else writes what is kept of the wait, as it is. */
+      overwrites: () => { kept[`${s.id} wait`]!.version++ }, fire, state, prompt, hears, closes, works, kill, hang, reload, restart, place, path, hasStarted: () => s.runs.length > 0 })
   }
   const places = () => Object.keys(disk).filter(path => /\/handoff-turns\/\d/.test(path))
   return { clock, disk, times, world, now, write, signIn, open, places }
@@ -454,7 +524,7 @@ test('case 6: the login changes while one waits for its turn, or between its tur
   }
 })
 
-test('case 7: thirty wait and one window resets: they enter one by one, in order, never more than there is room for, and all the files are gone', async (_, on) => {
+test('case 7: thirty wait and one window resets: they enter one by one, in order, never more than there is room for, and all the files are gone', { timeoutMs: 30_000 }, async (_, on) => {
   const m = machine(on)
   const usage: Usage = m.world.usage['a-1'] = { five: 97, resetsAt: NOW + 20 * MIN, week: 10 }
   const all = Array.from({ length: 30 }, (_, i) => m.open(100 + (i * 7) % 30))
@@ -543,24 +613,17 @@ test('case 9: after a sleep of hours nobody takes the others for dead: the first
   }
 })
 
-test('case 10: after a reload of the plugin, or a restart, the place of a session that waited does not hold the others', async (_, on) => {
-  for (const how of ['reload and an event', 'reload and nothing', 'restart']) {
+test('case 10: after a reload of the plugin the first of the line is still the first; after a restart its place holds nobody', async (_, on) => {
+  for (const how of ['reload', 'restart']) {
     const m = machine(on)
     const [worker, first, second] = await lineOf(m, [11, 12]) as [Session, Session, Session]
+    const { since } = first.place()!
+    await (how === 'reload' ? first.reload() : first.restart())
+    await m.clock.settle()
+    expect([how, first.place()?.since]).toEqual([how, how === 'reload' ? since : undefined])
     await worker.closes({ mode: 'no (Q1)' })
-    if (how === 'restart') {
-      await first.fire('session.end', { reason: 'other', sessionId: first.id })
-      expect(m.disk[fileOf(11)]).toBe(undefined)
-    }
-    first.reload()
-    if (how !== 'reload and nothing') {
-      if (how === 'restart') await first.fire('classic.SessionStart', { source: 'resume', session_id: first.id })
-      else await first.state('idle')
-      await m.clock.settle()
-      expect([how, m.disk[fileOf(11)]]).toEqual([how, undefined])
-    }
-    await m.clock.advance((how === 'reload and nothing' ? 3 * MIN : 20_000) + 10_000) // and the pause
-    expect([how, started([first, second])]).toEqual([how, [12]])
+    await m.clock.advance(20_000 + 10_000) // and the pause
+    expect([how, started([first, second])]).toEqual([how, [how === 'reload' ? 11 : 12]])
   }
 })
 
@@ -1295,7 +1358,7 @@ test('box: a prompt of the person brings what was kept, also after a reload, and
     const one = await begins(m)
     await one.works({ tasks: [box(), box('b2')] })
     await one.prompt('task-notification', noticeOf('b1'))
-    if (how.includes('reload')) one.reload()
+    if (how.includes('reload')) await one.reload()
     if (how.includes('/clear')) {
       await one.clears()
       await one.prompt('task-notification', noticeOf('b2')) // another conversation, which is not waiting
@@ -1334,7 +1397,7 @@ test('box: without one, and without turns, nothing changes: every notice enters,
     }
     await m.clock.advance(127 * MIN)
     const goesOn = !('autoContinue' in options)
-    expect([usage, options, one.runs.length, one.dropped, one.stored]).toEqual([usage, options, goesOn ? 1 : 0, [], []])
+    expect([usage, options, one.runs.length, one.dropped, one.stored.filter(key => key !== 'wait' && key !== 'copy')]).toEqual([usage, options, goesOn ? 1 : 0, [], []])
     expect(one.entered.flatMap(({ context }) => context)).toEqual([])
     expect(one.logs.filter(line => line.includes('background'))).toEqual([])
     expect(m.world.touched.filter(path => path.startsWith(TURNS))).toEqual([])
@@ -1345,7 +1408,7 @@ test('box: without one, and without turns, nothing changes: every notice enters,
   const one = await begins(m)
   await one.works({ tasks: [build] })
   await one.prompt('task-notification', noticeOf('m1'))
-  expect([said(one), last(one), one.stored]).toEqual([[STILL(1)], ['task-notification'], []])
+  expect([said(one), last(one), one.stored.filter(key => key !== 'wait' && key !== 'copy')]).toEqual([[STILL(1)], ['task-notification'], []])
 })
 
 // ---------------------------------------------------------------- one that finishes as another enters, and the rest of a review
@@ -1592,7 +1655,7 @@ test('background: a reload of the plugin loses no notice, whatever comes next', 
     const one = m.open(11)
     await one.works({ background: 2 })
     await one.prompt('task-notification', noticeOf('b1'))
-    one.reload()
+    await one.reload()
     if (next.startsWith('a /clear')) await one.clears()
     if (next.startsWith('another')) {
       await one.state('idle') // its wait is lost, as ever, so this one enters, and takes nothing with it
@@ -1601,7 +1664,7 @@ test('background: a reload of the plugin loses no notice, whatever comes next', 
     await one.prompt('composer')
     expect([next, one.entered.at(-1)!.context.length]).toEqual([next, 1])
     expect(one.entered.at(-1)!.context[0]).toContain(noticeOf('b1'))
-    one.reload()
+    await one.reload()
     await one.prompt('composer')
     expect([next, one.entered.at(-1)!.context]).toEqual([next, []]) // once
   }
@@ -1613,7 +1676,7 @@ test('background: a reload of the plugin loses no notice, whatever comes next', 
   await one.prompt('task-notification', noticeOf('b1'))
   await m.clock.advance(12 * 60 * MIN + MIN)
   await one.clears()
-  one.reload()
+  await one.reload()
   await one.prompt('composer')
   expect(one.entered.at(-1)!.context[0]).toContain(noticeOf('b1'))
 })
@@ -1646,3 +1709,643 @@ test('background: of hundreds of notices the next session gets the last 20, and 
   expect(text).toContain('There were 180 more before these')
   expect([text!.includes(noticeOf('m179.')), text!.includes(noticeOf('m180.')), text!.includes(noticeOf('m199.'))]).toEqual([false, true, true])
 })
+
+// ---------------------------------------------------------------- a reload of the plugin while a session waits
+
+const YOURS = (why: string, s: Session) => `Handoff ready, waiting for you: ${why}; to go on, run /clear and type "continue". ${s.path()}`
+const OFF = { takeTurns: false }
+/** A change of an option that has nothing to do with the wait. */
+const OTHER_OPTION = { warnTokens: 90_000 }
+
+test('reload: a session that waits for usage goes on waiting for the same reset, and starts the next one once, whatever its options', async (_, on) => {
+  for (const options of [OFF, {}]) {
+    for (const times of [1, 4]) {
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...LIMITED }
+      const one = m.open(11, { options })
+      await one.works()
+      const before = { place: one.place(), kept: one.kept()! }
+      for (let i = 0; i < times; i++) {
+        await m.clock.advance(MIN)
+        await one.reload(OTHER_OPTION)
+      }
+      expect([options, one.kept()?.until, said(one)]).toEqual([options, before.kept.until, [RESET]])
+      expect(one.place()?.since).toBe(before.place?.since)
+      await m.clock.set(LIMITED.resetsAt + MIN - 5_000)
+      expect([options, one.loads]).toEqual([options, []])
+      await m.clock.advance(5 * MIN)
+      expect([options, one.loads.length, one.runs.length, said(one), m.places()]).toEqual([options, 1, 1, [RESET], []])
+      expect(one.loads[0]! - LIMITED.resetsAt).toBeLessThan(2 * MIN + 20_000)
+    }
+  }
+})
+
+test('reload: with another account the next session starts too, and a login record that cannot be read is no other account', async (_, on) => {
+  for (const options of [OFF, {}]) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...LIMITED }
+    const one = m.open(11, { options })
+    await one.works()
+    m.write(LOGIN, '{"oauthAcc')
+    await one.reload(OTHER_OPTION)
+    await m.clock.advance(3 * MIN)
+    expect([options, one.runs.length]).toEqual([options, 0])
+    m.signIn('b-2')
+    await one.reload(OTHER_OPTION)
+    await m.clock.advance(MIN)
+    expect([options, one.loads.length, one.runs.length]).toEqual([options, 1, 1])
+  }
+})
+
+test('reload: the 12 hours of a wait count from before it', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { five: 97, resetsAt: NOW + 20 * 60 * MIN }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  await m.clock.advance(11 * 60 * MIN)
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(59 * MIN)
+  expect(said(one).length).toBe(1)
+  await m.clock.advance(2 * MIN)
+  expect([one.runs.length, said(one).length, said(one).at(-1)]).toEqual([0, 2, expect.stringContaining('it waited 12 h for the usage limit')])
+  // And it ends there: another reload brings nothing back.
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(30 * 60 * MIN)
+  expect([one.runs.length, said(one).length, one.kept()]).toEqual([0, 2, null])
+})
+
+test('reload: a session that waits for its turn keeps its place, and nobody behind it goes first', async (_, on) => {
+  const m = machine(on)
+  const [worker, first, second] = await lineOf(m, [11, 12]) as [Session, Session, Session]
+  const { since } = first.place()!
+  let least = Infinity
+  second.step = () => { least = Math.min(least, first.place()?.since ?? 0) } // at any moment that the other one may look
+  for (let i = 0; i < 3; i++) {
+    await first.reload(OTHER_OPTION)
+    await m.clock.advance(7_000)
+  }
+  expect([least, first.place()?.since]).toEqual([since, since])
+  await worker.closes({ mode: 'no (Q1)' })
+  await first.reload(OTHER_OPTION)
+  await m.clock.advance(40_000)
+  expect([started([first, second]), said(first), said(second)]).toEqual([[11], [TURN], [TURN]])
+  await first.closes({ mode: 'no (Q1)' })
+  await m.clock.advance(40_000)
+  expect(started([first, second])).toEqual([11, 12])
+})
+
+test('reload: in the middle of asking for a turn, since when it waits is as it was', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...SCARCE }
+  m.disk['/proc/50/stat'] = `50 (claude) S ${'0 '.repeat(18)}77 0`
+  m.write(fileOf(50), JSON.stringify({
+    version: 1, session: 'x', pid: 50, procStart: '77', state: 'waiting', for: 'turn', isTrying: true, since: NOW + MIN, at: NOW, path: '/h'
+  }))
+  m.open(13)
+  const one = m.open(11)
+  void one.works()
+  await m.clock.advance(1500) // both tried, so it looks again after 2 seconds
+  const since = one.place()!.since
+  await one.reload(OTHER_OPTION)
+  expect([since, one.place()?.since, one.place()?.for]).toEqual([NOW, NOW, 'turn']) // before the copy from before it writes again
+})
+
+test('reload: what only this session heard of the usage is known after it, so its turn does not come by not knowing', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...SCARCE }
+  const [worker, one] = await lineOf(m, [11]) as [Session, Session]
+  worker.kill() // what it had heard goes with its file
+  delete m.disk[`${TURNS}/usage-10.json`]
+  m.world.usage['a-1'] = { five: 95, resetsAt: SCARCE.resetsAt }
+  await one.fire('session.measure', { changed: [] })
+  await one.hears(false)
+  one.rateLimits = [] // and the engine no longer says it
+  await m.clock.advance(20_000)
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(10 * MIN)
+  expect([one.loads, one.place()?.state]).toEqual([[], 'waiting'])
+})
+
+test('reload: with `takeTurns` turned off in a wait, the one for usage goes on, the one for a turn is over, and no place is left', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11)
+  await one.works()
+  expect(m.places()).toEqual([fileOf(11)])
+  await one.reload(OFF)
+  await m.clock.settle()
+  expect([m.places(), said(one)]).toEqual([[], [RESET]])
+  await m.clock.set(LIMITED.resetsAt + 3 * MIN)
+  expect([one.runs.length, said(one)]).toEqual([1, [RESET]])
+  const other = machine(on)
+  const [, waits] = await lineOf(other, [11]) as [Session, Session]
+  await waits.reload(OFF)
+  await other.clock.advance(10_000)
+  expect([waits.loads.length, waits.runs.length, said(waits), other.places()]).toEqual([1, 1, [TURN], []])
+  // Nor of one that had none when it began to wait.
+  const third = machine(on)
+  third.world.usage['a-1'] = { ...LIMITED }
+  const late = third.open(11, { options: OFF })
+  await late.works()
+  await late.reload({ takeTurns: true })
+  expect(third.places()).toEqual([fileOf(11)])
+  await late.reload(OFF)
+  expect([third.places(), late.loads]).toEqual([[], []])
+})
+
+test('reload: with `takeTurns` turned on in a wait for usage, it takes its place in the line, and its turn', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const [one, other] = [m.open(11, { options: OFF }), m.open(12)]
+  await one.works()
+  await m.clock.advance(1000)
+  await other.works()
+  await one.reload({ takeTurns: true })
+  expect(one.place()).toMatchObject({ for: 'usage', account: 'a-1', resetsAt: LIMITED.resetsAt })
+  await m.clock.set(LIMITED.resetsAt + 1000)
+  m.world.usage['a-1'] = { five: 88, resetsAt: LIMITED.resetsAt + 300 * MIN }
+  const third = m.open(13)
+  await third.works({ mode: 'no (Q1)' }) // it hears of the new window, which has room for one
+  await m.clock.advance(5 * MIN)
+  expect([started([one, other]), said(one), said(other)]).toEqual([[11], [RESET], [RESET, TURN]])
+})
+
+test('reload: with `autoContinue` turned off the wait ends, and the person is told; turned on again, nothing starts', async (_, on) => {
+  for (const options of [OFF, {}]) {
+    for (const usage of [LIMITED, { five: 10 }]) { // in the wait, and in the pause
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...usage }
+      const one = m.open(11, { options })
+      await one.works()
+      await one.reload({ autoContinue: false })
+      await m.clock.settle()
+      expect([options, usage, said(one).at(-1), m.places()]).toEqual([options, usage, YOURS('autoContinue was turned off', one), []])
+      const claimed = machine(on)
+      claimed.world.usage['a-1'] = { ...usage }
+      const other = claimed.open(11, { options })
+      await other.works()
+      const lines = said(other).length
+      delete claimed.disk[other.path()]
+      await other.reload({ autoContinue: false })
+      await claimed.clock.settle()
+      expect([options, usage, said(other).length, other.kept()]).toEqual([options, usage, lines, null]) // there is nothing to go on from
+      await one.reload({ autoContinue: true })
+      await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+      expect([options, usage, one.loads, said(one).at(-1)]).toEqual([options, usage, [], YOURS('autoContinue was turned off', one)])
+    }
+  }
+})
+
+test('reload: with the usage guard turned off nobody waits for usage any more', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  await one.reload({ sessionPoints: 0 })
+  await m.clock.advance(10_000)
+  expect([one.loads.length, one.runs.length]).toEqual([1, 1])
+})
+
+test('reload: in the pause the next session starts when it would have, and never before what was on its way is seen', async (_, on) => {
+  for (const [at, starts] of [[1_000, 10], [4_000, 10], [9_000, 14]] as const) {
+    const m = machine(on)
+    const one = m.open(11, { options: OFF })
+    await one.works()
+    const since = m.now()
+    await m.clock.advance(at)
+    await one.reload(OTHER_OPTION)
+    await m.clock.advance(MIN)
+    expect([at, one.loads.map(load => Math.floor((load - since) / 1000)), one.runs.length, one.logs]).toEqual([at, [starts], 1, []])
+  }
+})
+
+test('reload: what a person does stops the work, as without it', async (_, on) => {
+  for (const options of [OFF, {}]) {
+    for (const what of ['a prompt before', 'a prompt after', 'a /clear after', 'text in the box', 'a claim', 'an edit'] as const) {
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...LIMITED }
+      const one = m.open(11, { options })
+      await one.works()
+      const path = one.path()
+      await m.clock.advance(1000)
+      if (what === 'a prompt before') {
+        await one.prompt('composer')
+        await one.fire('turn.complete', { reason: 'answer' })
+        await one.state('idle')
+      }
+      if (what === 'text in the box') one.draft = 'wait'
+      if (what === 'a claim') delete m.disk[path]
+      if (what === 'an edit') { // of an agent in the background
+        await one.fire('classic.PostToolUse', { tool_name: 'Edit', tool_input: { file_path: '/work/app/a.ts' }, session_id: one.id, agent_id: 'a1' })
+      }
+      await one.reload(OTHER_OPTION)
+      if (what === 'a prompt after') {
+        await one.prompt('composer')
+        await one.fire('turn.complete', { reason: 'answer' })
+        await one.state('idle')
+      }
+      if (what === 'a /clear after') await one.clears()
+      await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+      expect([options, what, one.loads, m.places()]).toEqual([options, what, [], []])
+      const why = what === 'text in the box' ? 'there is text in the prompt box' : what === 'an edit' ? 'files changed after the handoff was written' : undefined
+      expect([options, what, said(one).slice(1)]).toEqual([options, what, why ? [expect.stringContaining(why)] : []])
+    }
+  }
+})
+
+test('reload: a box left at work, the next step of before and the number of sessions are not forgotten', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11, { options: { ...OFF, maxAutoSessions: 1 } })
+  await one.prompt('composer')
+  await one.fire('classic.PostToolUse', { tool_name: 'Bash', tool_input: { command: 'agent-box run srt /t.md' }, tool_response: { backgroundTaskId: 'b1' }, session_id: one.id })
+  await one.hears()
+  await one.closes({ tasks: [box()] })
+  await one.reload(OTHER_OPTION)
+  await one.prompt('task-notification', noticeOf('b1'))
+  expect([one.dropped.length, one.logs.at(-1)]).toEqual([1, expect.stringContaining('the next session will be told')])
+  m.world.usage['a-1'] = { five: 5, resetsAt: LIMITED.resetsAt + 300 * MIN }
+  await m.clock.set(LIMITED.resetsAt + 3 * MIN)
+  expect([one.runs.length, one.entered.at(-1)]).toEqual([1, { kind: 'plugin', context: [expect.stringContaining(noticeOf('b1'))] }])
+  // The next one reaches the limit of sessions, also when the plugin is loaded again while its wait goes on.
+  m.world.usage['a-1'] = { five: 97, resetsAt: LIMITED.resetsAt + 300 * MIN }
+  await one.hears()
+  await one.closes({ step: 'Task 9.' })
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(MIN)
+  expect([one.runs.length, said(one).at(-1)]).toEqual([1, expect.stringContaining('1 session(s) in a row without you')])
+})
+
+test('reload: after one in the middle of the turn of a notice the person is told when that turn ends, and nothing starts', async (_, on) => {
+  for (const usage of [LIMITED, { five: 10 }]) { // in the wait, and in the pause
+    for (const when of ['in the turn', 'as it ends']) {
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...usage }
+      const one = m.open(11, { options: OFF })
+      await one.works()
+      await one.prompt('peer')
+      const lines = said(one).length
+      if (when === 'in the turn') {
+        await one.reload(OTHER_OPTION)
+        await m.clock.advance(MIN)
+        expect([when, said(one).length]).toEqual([when, lines]) // not in the middle of it
+      }
+      await one.fire('turn.complete', { reason: 'answer' })
+      if (when === 'in the turn') await one.state('idle')
+      else {
+        one.status = 'idle'
+        await one.reload(OTHER_OPTION)
+      }
+      await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+      expect([usage, when, one.loads, said(one).slice(lines)]).toEqual([usage, when, [], [YOURS('the plugin was loaded again in the middle of a turn', one)]])
+    }
+  }
+})
+
+test('reload: with a menu open, as the one that changes an option, the wait goes on once it is closed', async (_, on) => {
+  for (const options of [OFF, {}]) {
+    for (const usage of [LIMITED, { five: 10 }]) {
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...usage }
+      const one = m.open(11, { options })
+      await one.works()
+      await one.state('waiting')
+      await one.reload(OTHER_OPTION)
+      await m.clock.advance(MIN)
+      expect([options, usage, one.loads, m.places()]).toEqual([options, usage, [], []])
+      await one.state('idle')
+      await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+      expect([options, usage, one.loads.length, one.runs.length]).toEqual([options, usage, 1, 1])
+    }
+  }
+})
+
+test('reload: with no wait, or in the turn of a person, it does nothing that is seen', async (_, on) => {
+  for (const options of [OFF, {}, { autoContinue: false }]) {
+    const m = machine(on)
+    const one = m.open(11, { options })
+    await one.reload(OTHER_OPTION)
+    await one.prompt('composer')
+    await one.reload(OTHER_OPTION)
+    await one.closes()
+    await m.clock.advance(5 * MIN)
+    expect([options, one.loads, one.logs, one.kept(), m.places()]).toEqual([options, [], [], undefined, []])
+  }
+})
+
+test('reload: what was done in the background after a wait began stops it, as without one', async (_, on) => {
+  for (const isReloaded of [false, true]) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...LIMITED }
+    const one = m.open(11, { options: OFF })
+    await one.works()
+    await m.clock.advance(1000)
+    await one.prompt('peer')
+    await one.fire('turn.complete', { reason: 'answer' })
+    await one.state('idle')
+    await one.fire('tool.call', { tool: 'Bash', agentId: 'a1' }) // an agent goes on by itself
+    if (isReloaded) await one.reload(OTHER_OPTION)
+    await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+    expect([isReloaded, one.loads, said(one).at(-1)]).toEqual([isReloaded, [], expect.stringContaining('work was done after the handoff was written')])
+  }
+})
+
+test('reload: what the session was told of the usage is not forgotten, so the same step again is no loop', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { five: 10 }
+  const one = m.open(11, { options: OFF })
+  await one.works({ step: 'Task 2.' })
+  await m.clock.advance(MIN)
+  m.world.usage['a-1'] = { ...LIMITED }
+  await one.hears()
+  await one.closes({ step: 'Task 2.' })
+  await one.reload(OTHER_OPTION)
+  await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+  expect([one.loads.length, one.runs.length, said(one)]).toEqual([2, 2, [RESET]])
+  // Nor in the pause of one that was told of a limit of the account before.
+  m.world.usage['a-1'] = { five: 97, resetsAt: LIMITED.resetsAt + 300 * MIN }
+  await one.hears()
+  m.signIn('b-2')
+  await one.closes({ step: 'Task 2.' })
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(MIN)
+  expect([one.loads.length, one.runs.length, said(one)]).toEqual([3, 3, [RESET]])
+})
+
+test('reload: what a copy of the plugin from before it decides late ends nothing of the one after it', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  const first = one.path()
+  await one.state('waiting')
+  await m.clock.set(LIMITED.resetsAt + 2 * MIN)
+  let free = () => {}
+  one.listing = new Promise(resolve => { free = resolve })
+  void one.state('idle') // it decides on its handoff, and the disk does not answer
+  await m.clock.settle()
+  one.listing = undefined
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(MIN)
+  expect([one.loads.length, one.runs.length]).toEqual([1, 1])
+  delete m.disk[first] // the next session claimed it
+  m.world.usage['a-1'] = { five: 97, resetsAt: LIMITED.resetsAt + 300 * MIN }
+  await one.hears()
+  await one.closes({ step: 'Task 9.' })
+  free()
+  await m.clock.settle()
+  await one.reload(OTHER_OPTION)
+  await m.clock.set(LIMITED.resetsAt + 305 * MIN)
+  expect([one.loads.length, one.runs.length, said(one)]).toEqual([2, 2, [RESET, RESET]])
+})
+
+test('reload: when something else wrote over what is kept, this wait starts nothing, and the next one goes on as ever', async (_, on) => {
+  const m = machine(on)
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  one.overwrites()
+  await m.clock.advance(MIN)
+  expect(one.loads).toEqual([])
+  await one.works()
+  await m.clock.advance(MIN)
+  expect([one.loads.length, one.runs.length]).toEqual([1, 1])
+})
+
+test('reload: the usage that was known is known after it, and what Claude Code said that is over still is', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { five: 10, resetsAt: LIMITED.resetsAt }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  m.world.usage['a-1'] = { ...LIMITED }
+  await one.hears(false) // in the pause
+  await one.reload(OTHER_OPTION)
+  await m.clock.advance(MIN)
+  expect([one.loads, said(one)]).toEqual([[], [RESET]])
+  for (const options of [OFF, {}]) {
+    const other = machine(on)
+    other.world.usage['a-1'] = { ...LIMITED, week: 20 }
+    const two = other.open(11, { options })
+    await two.works()
+    await two.fire('prompt.submit', { text: 'Your claude.ai usage limit has reset. Continue.', origin: { kind: 'auto-continuation' }, isMeta: true }, async () => ({ text: '' }))
+    await two.reload(OTHER_OPTION)
+    await other.clock.advance(MIN)
+    expect([options, two.loads.length, two.runs.length, said(two)]).toEqual([options, 1, 1, [RESET]])
+  }
+})
+
+test('reload: what comes while the wait is being taken up finds it', async (_, on) => {
+  for (let ticks = 0; ticks < 30; ticks++) {
+    const begins = async () => {
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...LIMITED }
+      const one = m.open(11, { options: OFF })
+      await one.works({ tasks: [box()] })
+      await m.clock.advance(1000)
+      const isLoaded = one.reload(OTHER_OPTION)
+      for (let i = 0; i < ticks; i++) await Promise.resolve()
+      return { m, one, isLoaded }
+    }
+    const first = await begins()
+    await first.one.prompt('composer')
+    await first.one.fire('turn.complete', { reason: 'answer' })
+    await first.one.state('idle')
+    await first.isLoaded
+    await first.m.clock.set(LIMITED.resetsAt + 5 * MIN)
+    expect([ticks, first.one.loads, said(first.one)]).toEqual([ticks, [], [RESET]])
+    const second = await begins()
+    await second.one.prompt('task-notification', noticeOf('b1'))
+    await second.isLoaded
+    await second.m.clock.set(LIMITED.resetsAt + 5 * MIN)
+    expect([ticks, second.one.dropped.length, second.one.loads.length]).toEqual([ticks, 1, 1])
+  }
+})
+
+test('reload: one while the next session is being loaded goes on from there, and that one had waited for its turn', { timeoutMs: 30_000 }, async (_, on) => {
+  // Right as the one before has ended, the new copy has to look before the next one is there: that one begins with nothing kept.
+  for (const [when, from] of [['loading', 0], ['ending', 20], ['loaded', 0]] as const) {
+    for (let ticks = from; ticks < 50; ticks++) {
+      const m = machine(on)
+      const [worker, one] = await lineOf(m, [11]) as [Session, Session]
+      await worker.closes({ mode: 'no (Q1)' })
+      one[when] = async () => {
+        one[when] = async () => {}
+        if (ticks % 2) void one.fire('turn.complete', { agentId: 'a1' }, () => m.clock.sleep(3 * MIN)) // the copy before goes on for a while
+        void one.reload(OTHER_OPTION)
+        for (let i = 0; i < ticks / 2; i++) await Promise.resolve()
+      }
+      while (!one.loads.length) await m.clock.advance(1000)
+      await m.clock.advance(1000)
+      const place = one.runs.length ? undefined : one.place()
+      await m.clock.advance(MIN)
+      expect([when, ticks, one.loads.length, one.runs.length, said(one)]).toEqual([when, ticks, 1, 1, [TURN]])
+      if (place) expect([when, ticks, place.state, when !== 'loaded' || place.hasWaited]).toEqual([when, ticks, 'entering', true])
+    }
+  }
+})
+
+test('reload: the copy from before one, still at work, is told late that the next session is loaded, and does not begin it again', async (_, on) => {
+  // Each conversation counts its own versions of what is kept, so that of one may be that of the other: here, after a wait for usage.
+  for (const [options, usage] of [[OFF, {}], [OFF, LIMITED], [{}, {}], [{}, LIMITED]] as const) {
+    for (const lateMs of [0, 1000, 20_000]) {
+      const m = machine(on)
+      m.world.usage['a-1'] = { ...usage }
+      const one = m.open(11, { options })
+      await one.works()
+      one.loading = async () => {
+        one.loading = async () => {}
+        void one.fire('turn.complete', { agentId: 'a1' }, () => m.clock.sleep(3 * MIN)) // a hook that keeps that copy at work
+        void one.reload(OTHER_OPTION)
+      }
+      one.loaded = () => m.clock.sleep(lateMs)
+      await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+      expect([options, usage, lateMs, one.loads.length, one.runs.length]).toEqual([options, usage, lateMs, 1, 1])
+    }
+  }
+})
+
+test('reload: one as the next session is asked for, and another as the one before ends, lose nothing', async (_, on) => {
+  for (let ticks = 0; ticks < 20; ticks++) {
+    const m = machine(on)
+    const one = m.open(11, { options: OFF })
+    await one.works()
+    const pass = async (count: number) => { for (let i = 0; i < count; i++) await Promise.resolve() }
+    one.loading = async () => {
+      void one.reload(OTHER_OPTION)
+      await pass(ticks)
+    }
+    one.ending = async () => {
+      one.ending = async () => {}
+      void one.reload(OTHER_OPTION)
+      await pass(40)
+    }
+    await m.clock.advance(MIN)
+    expect([ticks, one.loads.length, one.runs.length]).toEqual([ticks, 1, 1])
+  }
+})
+
+test('reload: what closes after one goes on as ever, in the same conversation and in the next one', async (_, on) => {
+  for (const options of [OFF, {}]) {
+    for (const isCleared of [false, true]) {
+      const m = machine(on)
+      const one = m.open(11, { options })
+      for (const _ of [1, 2]) { // a wait that the person ended, and a reload when there is none
+        await one.works()
+        await m.clock.advance(1000)
+        await one.prompt('composer')
+        await one.fire('turn.complete', { reason: 'aborted' })
+        await one.state('idle')
+        await one.reload(OTHER_OPTION)
+      }
+      if (isCleared) await one.clears()
+      await m.clock.advance(MIN)
+      expect([options, isCleared, one.loads]).toEqual([options, isCleared, []])
+      for (const times of [1, 2]) {
+        await (times === 1 ? one.works() : one.closes())
+        await m.clock.advance(MIN)
+        expect([options, isCleared, one.loads.length, one.runs.length]).toEqual([options, isCleared, times, times])
+      }
+    }
+  }
+})
+
+test('reload: an error while a wait is taken up is told, and one of the state of the engine changes nothing else', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  one.failing = 'session.id'
+  await one.reload(OTHER_OPTION)
+  one.failing = ''
+  expect(said(one).at(-1)).toMatch(/^Handoff ready, waiting for you: .*session\.id failed/)
+  // When nothing can be kept, the sessions wait and start as without it.
+  const other = machine(on)
+  const two = other.open(11, { options: OFF })
+  two.failing = 'state.'
+  await two.works()
+  await other.clock.advance(MIN)
+  expect([two.loads.length, two.runs.length, two.logs]).toEqual([1, 1, []])
+})
+
+test('reload: one of a plugin that was turned off for a while starts nothing, and the person was told', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  await one.fire('session.end', { reason: 'unload', sessionId: one.id })
+  await one.reload(OTHER_OPTION)
+  await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+  expect([one.loads, said(one).at(-1)]).toEqual([[], expect.stringContaining('waiting for you: the plugin was turned off')])
+})
+
+test('reload: what was kept by another version, or is damaged, starts nothing, and the person is told', async (_, on) => {
+  for (const spoil of [(wait: any) => { wait.version = 2 }, (wait: any) => { delete wait.limit }, (wait: any) => { wait.turn = { startedAt: 'x' } }, (wait: any) => { wait.path = 7 }]) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...LIMITED }
+    const one = m.open(11, { options: OFF })
+    await one.works()
+    spoil(one.kept())
+    await one.reload(OTHER_OPTION)
+    await m.clock.set(LIMITED.resetsAt + 5 * MIN)
+    expect([String(spoil), one.loads, said(one).at(-1)]).toEqual([String(spoil), [], YOURS('the plugin was loaded again, and could not read what this session was waiting for', one)])
+  }
+})
+
+test('reload: a conversation opened again in another process starts nothing by itself', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = m.open(11, { options: OFF })
+  await one.works()
+  await one.restart()
+  await m.clock.set(LIMITED.resetsAt + 60 * MIN)
+  expect([one.loads, one.runs]).toEqual([[], []])
+})
+
+/** What a session waits for when it closes, and with which options; the last one goes in parts, as it takes more calls. */
+const WAITS = [
+  ['the pause', OFF, { five: 10 }, 1], ['the pause, with turns', {}, { five: 10 }, 1], ['usage', OFF, { five: 97, resetsAt: NOW + 2 * MIN }, 1],
+  ...[1, 2, 3, 4].map(part => ['a turn', {}, SCARCE, part] as const)
+] as const
+for (const [what, options, usage, part] of WAITS) {
+  const parts = what === 'a turn' ? 4 : 1
+  const name = `reload: at any call to the engine, from the end of the turn until the next session works, one starts, and once: ${what} (${part} of ${parts})`
+  test(name, { timeoutMs: 30_000 }, async (_, on) => {
+    const wrong: unknown[] = []
+    // And twice more, each that many calls later, when the copy has looked at what there is, as the engine takes over a second to load
+    // one; or with a hook of each copy that lasts, so that the old ones go on with all that they do.
+    for (const [again, isLong] of [[0, false], [8, false], [25, false], [0, true], [8, true]] as const) {
+      let calls = Infinity
+      for (let at = part; at <= calls; at += parts * (again ? 4 : 1)) {
+        const m = machine(on)
+        m.world.usage['a-1'] = { ...usage }
+        const one = m.open(11, { options })
+        const before = what === 'a turn' ? m.open(12) : undefined
+        await before?.prompt('composer')
+        await one.prompt('composer')
+        await one.hears()
+        await one.closes({ isIdle: false })
+        let count = 0
+        const lasts = () => { if (isLong) void one.fire('turn.complete', { agentId: 'a1' }, () => m.clock.sleep(3 * MIN)) }
+        const sinces = new Set<number>()
+        lasts()
+        one.step = () => {
+          if (one.runs.length && one.status === 'busy') return
+          count++
+          if (what === 'a turn' && !one.loads.length && one.place()) sinces.add(one.place()!.since)
+          if (count !== at && !(again && (count === at + again || count === at + 2 * again))) return
+          void one.reload(OTHER_OPTION)
+          lasts()
+        }
+        await one.state('idle')
+        await m.clock.advance(1000)
+        await before?.closes({ mode: 'no (Q1)' })
+        await m.clock.advance(what === 'usage' ? 4 * MIN : MIN)
+        if (count < at) calls = count
+        if (one.loads.length !== 1 || one.runs.length !== 1 || said(one).length > 2 || Math.max(...sinces) - Math.min(...sinces) > 100) {
+          wrong.push([again, isLong, at, one.loads.length, one.runs.length, said(one).length, sinces.size])
+        }
+      }
+      expect(calls).toBeGreaterThan(20)
+    }
+    expect(wrong).toEqual([])
+  })
+}

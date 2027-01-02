@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 import type { Window } from './quota'
 import {
-  endedLine, endedNote, hasRival, hasRoom, heardIn, isCurrent, isReady, isSameProcess, isTurnOf, isUsageBack, joined, nextStep, noteAwake, otherIn, otherOf,
-  paceOf, type Place, placeIn, type Reading, type Sample, textOf, turnNote, usageOf, type View, workingOf
+  aheadOf, endedIn, endedLine, endedNote, hasRival, hasRoom, heardIn, isCurrent, isReady, isSameProcess, isTakenIn, isTurnOf, isUsageBack, joined, joinEnded,
+  lastsFor, needsNoTurn, nextStep, NO_ENDED, noteAwake, otherIn, otherOf, paceOf, type Place, placeIn, type Reading, type Sample, textOf, turnNote, usageOf,
+  type View, withEnded, workingOf
 } from './turns'
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z')
@@ -10,7 +11,7 @@ const MIN = 60_000
 const five = (percent: number, minutes?: number): Window => ({ kind: 'five_hour', percent, ...minutes === undefined ? {} : { resetsAt: NOW + minutes * MIN } })
 const week = (percent: number, minutes = 3 * 24 * 60): Window => ({ kind: 'seven_day', percent, resetsAt: NOW + minutes * MIN })
 const view = (over: Partial<View> = {}): View =>
-  ({ now: NOW, login: 'a-1', windows: [five(0, 300), week(0)], pace: 0.34, points: 3, line: [], working: 0, ...over })
+  ({ now: NOW, login: 'a-1', windows: [five(0, 300), week(0)], pace: 0.34, points: 3, line: [], working: 0, isTaken: false, ...over })
 const place = (over: Partial<Place> = {}): Place =>
   ({ session: 's1', pid: 1, state: 'waiting', for: 'turn', since: NOW, at: NOW, path: '/h/1.md', ...over })
 /** The most sessions that may be at work with those windows, when each one enters in its turn. */
@@ -49,6 +50,12 @@ test('room: with less, one more enters when at their pace the usage left does no
   expect(most({ ...soon, windows: [five(70, 1), week(0)] })).toBe(5)
   expect(most({ ...soon, windows: [five(70, 1), week(96)] })).toBe(2)
   expect(most({ ...soon, windows: [five(70), week(0)] })).toBe(2)
+})
+
+test('room: what the week has left is the most that the pace may spend here, as in the other account', () => {
+  // Three that spend 61.2 points until the reset, with 81 of the 5-hour window and 44.5 of the week.
+  const until = (weekly: number) => lastsFor(3, [five(10, 60), week(weekly)], view())
+  expect([until(95), until(93)]).toEqual([false, true])
 })
 
 test('room: what is kept to close is the points of each session, from 5 to 30', () => {
@@ -113,41 +120,53 @@ const isWindow = (kind: string, percent: number, minutes: number) => ({ kind, pe
 
 test('readings: in one window the highest percentage counts, whatever came last, and resets some seconds apart are one', () => {
   const moved = { ...five(41, 60), resetsAt: NOW + 60 * MIN - 7000 }
-  for (const all of [[heard(five(40, 60)), heard(moved)], [heard(moved), heard(five(40, 60))]]) expect(joined(all)).toEqual([isWindow('five_hour', 41, 60)])
+  for (const all of [[heard(five(40, 60)), heard(moved)], [heard(moved), heard(five(40, 60))]]) expect(joined(all, NOW)).toEqual([isWindow('five_hour', 41, 60)])
   // Also when the lower one was heard later: its answer had begun before.
-  expect(joined([heard(five(60, 60)), { at: NOW + 5000, windows: [five(58, 60)] }])).toEqual([isWindow('five_hour', 60, 60)])
+  expect(joined([heard(five(60, 60)), { at: NOW + 5000, windows: [five(58, 60)] }], NOW)).toEqual([isWindow('five_hour', 60, 60)])
 })
 
 test('readings: one of the window before is dropped, also when the new one began before its time, and each window goes by itself', () => {
-  expect(joined([heard(five(97, 60), week(80, 900)), heard(five(3, 180), week(1, 10_000))]))
+  expect(joined([heard(five(97, 60), week(80, 900)), heard(five(3, 180), week(1, 10_000))], NOW))
     .toEqual([isWindow('five_hour', 3, 180), isWindow('seven_day', 1, 10_000)])
-  expect(joined([{ at: NOW + 9000, windows: [five(97, 60), week(80, 900)] }, heard(five(3, 180), week(80, 900))]))
+  expect(joined([{ at: NOW + 9000, windows: [five(97, 60), week(80, 900)] }, heard(five(3, 180), week(80, 900))], NOW))
     .toEqual([isWindow('five_hour', 3, 180), isWindow('seven_day', 80, 900)])
-  expect(joined([])).toBe(undefined)
+  expect(joined([], NOW)).toBe(undefined)
 })
 
 test('readings: one without a reset counts after the window that is known, or when none is', () => {
-  expect(joined([heard(five(97, 60)), heard(five(0))])).toEqual([isWindow('five_hour', 97, 60)])
-  expect(joined([{ at: NOW - 90 * MIN, windows: [five(97, -60)] }, heard(five(4))])).toEqual([{ kind: 'five_hour', percent: 4 }])
-  expect(joined([heard(five(7)), { at: NOW + 1, windows: [five(4)] }])).toEqual([{ kind: 'five_hour', percent: 4 }])
+  expect(joined([heard(five(97, 60)), heard(five(0))], NOW)).toEqual([isWindow('five_hour', 97, 60)])
+  expect(joined([{ at: NOW - 90 * MIN, windows: [five(97, -60)] }, heard(five(4))], NOW)).toEqual([{ kind: 'five_hour', percent: 4 }])
+  expect(joined([heard(five(7)), { at: NOW + 1, windows: [five(4)] }], NOW)).toEqual([{ kind: 'five_hour', percent: 4 }])
+})
+
+test('readings: one without a reset counts for as long as its window lasts since it was heard, and no more', () => {
+  const ago = (hours: number, kind: string): Reading => ({ at: NOW - hours * 60 * MIN, windows: [{ kind, percent: 97 }] })
+  for (const [kind, hours] of [['five_hour', 5], ['seven_day', 7 * 24]] as const) {
+    expect([kind, joined([ago(hours - 0.01, kind)], NOW)]).toEqual([kind, [{ kind, percent: 97 }]])
+    expect([kind, joined([ago(hours, kind)], NOW)]).toEqual([kind, undefined])
+  }
+  // Nobody works: it would hold them all for ever.
+  const heardAgo = (hours: number) => usageOf('a-1', [{ accounts: { 'a-1': ago(hours, 'five_hour') }, over: [] }], NOW)
+  expect([4, 5].map(hours => hasRoom(view({ windows: heardAgo(hours) })))).toEqual([false, true])
+  expect(joined([ago(9, 'five_hour'), heard(week(20))], NOW)).toEqual([isWindow('seven_day', 20, 3 * 24 * 60)])
 })
 
 test('readings: the usage of a login is joined from all the sessions, and what another program wrote counts until one hears of it', () => {
   const file = (at: number, account: string, windows: Window[]) => ({ accounts: { [account]: { at, windows } }, over: [] })
   const all = [file(NOW - MIN, 'a-1', [five(40, 60)]), file(NOW - 2 * MIN, 'a-1', [five(45, 60)]), file(NOW, 'b-2', [five(99, 90)])]
-  expect(usageOf('a-1', all)).toEqual([isWindow('five_hour', 45, 60)])
-  expect(usageOf('c-3', all)).toBe(undefined)
+  expect(usageOf('a-1', all, NOW)).toEqual([isWindow('five_hour', 45, 60)])
+  expect(usageOf('c-3', all, NOW)).toBe(undefined)
   const other = (at: number) => ({ at, account: 'a-1', windows: [five(50, 60)] })
-  expect(usageOf('a-1', all, other(NOW))).toEqual([isWindow('five_hour', 50, 60)])
-  expect(usageOf('a-1', all, other(NOW - 90_000))).toEqual([isWindow('five_hour', 45, 60)])
-  expect(usageOf('c-3', all, { ...other(NOW - 300 * MIN), account: 'c-3' })).toEqual([isWindow('five_hour', 50, 60)])
+  expect(usageOf('a-1', all, NOW, other(NOW))).toEqual([isWindow('five_hour', 50, 60)])
+  expect(usageOf('a-1', all, NOW, other(NOW - 90_000))).toEqual([isWindow('five_hour', 45, 60)])
+  expect(usageOf('c-3', all, NOW, { ...other(NOW - 300 * MIN), account: 'c-3' })).toEqual([isWindow('five_hour', 50, 60)])
 })
 
 test('readings: a window that Claude Code said that was over no longer counts, until somebody hears of it again', () => {
   const over = [{ account: 'a-1', kind: 'five_hour', resetsAt: NOW + 60 * MIN + 3000, at: NOW }]
   const at = (time: number, percent: number) => ({ accounts: { 'a-1': { at: time, windows: [five(percent, 60), week(20)] } }, over: [] })
-  expect(usageOf('a-1', [at(NOW - 1, 97), { accounts: {}, over }])).toEqual([isWindow('seven_day', 20, 3 * 24 * 60)])
-  expect(usageOf('a-1', [at(NOW - 1, 97), at(NOW + 1, 30), { accounts: {}, over }])).toContainEqual(isWindow('five_hour', 30, 60))
+  expect(usageOf('a-1', [at(NOW - 1, 97), { accounts: {}, over }], NOW)).toEqual([isWindow('seven_day', 20, 3 * 24 * 60)])
+  expect(usageOf('a-1', [at(NOW - 1, 97), at(NOW + 1, 30), { accounts: {}, over }], NOW)).toContainEqual(isWindow('five_hour', 30, 60))
 })
 
 test('other account: it holds for 60 minutes, and only while the login is not its own', () => {
@@ -204,6 +223,26 @@ test('line: the first of the ready ones has the turn, and one that is not ready 
   expect([isTurn(first, twin), isTurn(twin, first)]).toEqual([true, false])
 })
 
+test('line: the ones ahead of a place are the ready ones that began before it; without the usage, only what is sure tells them', () => {
+  const me = place({ pid: 9, since: NOW + 9 })
+  const held = { for: 'usage', account: 'a-1', kind: 'five_hour', resetsAt: NOW + 60 * MIN } as const
+  const line = [place({ pid: 1 }), place({ pid: 2, ...held }), place({ pid: 3, ...held, account: 'b-2' }), place({ pid: 4, ...held, resetsAt: NOW - MIN }),
+    place({ pid: 5, since: NOW + 10 }), place({ pid: 6, state: 'entering' })]
+  const pids = (windows?: Window[]) => aheadOf(me, line, { now: NOW, login: 'a-1', windows }).map(({ pid }) => pid)
+  expect([pids(), pids([five(1, 300)])]).toEqual([[1, 3, 4], [1, 2, 3, 4]])
+})
+
+test('line: one that only finished its task needs no turn, unless somebody waits for one, or has just taken the last room', () => {
+  const scarce = { windows: [five(90, 300)] }
+  const taken = { working: 1, isTaken: true }
+  const free = (over: Partial<View>) => needsNoTurn(view({ ...scarce, ...over }))
+  expect([free({}), free({ working: 5 }), free({ line: [place()] }), free(taken)]).toEqual([true, true, false, false])
+  expect(free({ ...taken, windows: [five(10, 300)] })).toBe(true) // there is room for both
+  expect(free({ line: [place({ for: 'usage', account: 'a-1', kind: 'five_hour', resetsAt: NOW + 300 * MIN })] })).toBe(true)
+  const entered = place({ state: 'entering' })
+  expect([isTakenIn([place(), entered]), isTakenIn([entered, { ...entered, hasWaited: true }])]).toEqual([false, true])
+})
+
 test('line: the ones that entered count as at work once, until their record says so', () => {
   const entered = place({ pid: 5, state: 'entering' })
   expect(workingOf([{ pid: 4 }], [entered, place({ pid: 6 })])).toBe(2)
@@ -236,45 +275,49 @@ test('line: a gap between two notes means that the machine slept, and a new proc
 
 type Step = (me: Place, seen: View) => 'wait' | 'try' | 'enter'
 /** What the sessions do, each in its own steps: write, read the file of each other one, and do what the look says. */
-type State = { files: (Place | undefined)[]; at: { next: number; seen: (Place | undefined)[]; isDone: boolean; hasEntered: boolean }[] }
+type State = { files: (Place | undefined)[]; at: { next: number; asks: boolean; seen: (Place | undefined)[]; isDone: boolean; hasEntered: boolean }[] }
 /**
  * Every order of the steps of `count` sessions that begin to wait one after the other, on a window with room for one at work. Each
  * writes its place, reads those of the others one by one, and goes on as `step` says. Answers the most that entered in any of them,
- * the fewest that did once each of the rest had looked again, and how many states there are.
+ * the fewest that did once each of the rest had looked again, and how many states there are. The first `finished` ones only finished
+ * their task: each writes at once that it enters, and then asks for its turn unless it `starts`.
  */
-function everyOrder (count: number, step: Step): { most: number; fewest: number; states: number } {
+function everyOrder (count: number, step: Step, finished = 0, starts = needsNoTurn): { most: number; fewest: number; states: number } {
   const all = Array.from({ length: count }, (_, i) => i)
-  const mine = (i: number, over: Partial<Place> = {}) => place({ pid: i + 1, session: `s${i + 1}`, since: NOW + i, ...over })
+  const mine = (i: number, over: Partial<Place> = {}) => place({ pid: i + 1, session: `s${i + 1}`, since: NOW + i + (i < finished ? 10 : 0), ...over })
   const look = (i: number, files: readonly (Place | undefined)[]): View => {
     const others = files.filter((file, j): file is Place => j !== i && file !== undefined)
-    return view({ windows: [five(90, 300)], line: others.filter(({ state }) => state === 'waiting'), working: workingOf([], others) })
+    return view({ windows: [five(90, 300)], line: others.filter(({ state }) => state === 'waiting'), working: workingOf([], others), isTaken: isTakenIn(others) })
   }
   const act = ({ files, at }: State, i: number): State => {
     const [nextFiles, nextAt] = [[...files], [...at]]
     const own = at[i]!
     const others = all.filter(j => j !== i)
-    if (own.next === 0) { // it writes that it waits
-      nextFiles[i] = mine(i)
+    if (own.next === 0) { // it writes that it waits, or that it starts
+      nextFiles[i] = mine(i, own.asks ? {} : { state: 'entering' })
       nextAt[i] = { ...own, next: 1, seen: [] }
     } else if (own.next <= others.length) {
       const seen = [...own.seen]
       seen[others[own.next - 1]!] = files[others[own.next - 1]!]
       nextAt[i] = { ...own, next: own.next + 1, seen }
+    } else if (!own.asks) {
+      const isFree = starts(look(i, own.seen))
+      nextAt[i] = isFree ? { ...own, seen: [], isDone: true, hasEntered: true } : { ...own, next: 0, seen: [], asks: true }
     } else {
       const then = step(files[i]!, look(i, own.seen))
       if (then === 'try') nextFiles[i] = mine(i, { isTrying: true })
-      else nextFiles[i] = mine(i, then === 'enter' ? { state: 'entering' } : {})
+      else nextFiles[i] = mine(i, then === 'enter' ? { state: 'entering', hasWaited: true } : {})
       nextAt[i] = then === 'try' ? { ...own, next: 1, seen: [] } : { ...own, seen: [], isDone: true, hasEntered: then === 'enter' }
     }
     return { files: nextFiles, at: nextAt }
   }
   const entered = ({ at }: State) => at.filter(({ hasEntered }) => hasEntered).length
   const known = new Set<string>()
-  const left: State[] = [{ files: all.map(() => undefined), at: all.map(() => ({ next: 0, seen: [], isDone: false, hasEntered: false })) }]
+  const left: State[] = [{ files: all.map(() => undefined), at: all.map(i => ({ next: 0, asks: i >= finished, seen: [], isDone: false, hasEntered: false })) }]
   let [most, fewest] = [0, count]
   while (left.length) {
     const state = left.pop()!
-    const key = JSON.stringify(state, (_, value) => value?.session ? `${value.pid}${value.state}${value.isTrying}` : value)
+    const key = JSON.stringify(state, (_, value) => value?.session ? `${value.pid}${value.state}${value.isTrying}${value.hasWaited}` : value)
     if (known.has(key)) continue
     known.add(key)
     most = Math.max(most, entered(state))
@@ -302,6 +345,15 @@ test('two looks: in every order of the steps of two sessions, and of three, one 
   const once: Step = (me, seen) => isTurnOf(me, seen) ? 'enter' : 'wait'
   const blind: Step = (me, seen) => !isTurnOf(me, seen) ? 'wait' : me.isTrying ? 'enter' : 'try'
   expect([everyOrder(2, once).most, everyOrder(3, once).most, everyOrder(2, blind).most]).toEqual([2, 3, 2])
+})
+
+test('two looks: in every order, one that only finished its task and the ones that wait do not enter together on the room of one', () => {
+  for (const count of [2, 3]) expect([count, everyOrder(count, nextStep, 1)]).toEqual([count, { most: 1, fewest: 1, states: expect.any(Number) }])
+  // Two that finished start as ever, with nobody in the line.
+  expect(everyOrder(2, nextStep, 2)).toMatchObject({ most: 2, fewest: 2 })
+  // That nobody waits is not enough: the one that waited may have entered while the work of the other was over and its place not there.
+  const onlyLine = (seen: View) => !seen.line.some(one => isReady(one, seen))
+  expect(everyOrder(2, nextStep, 1, onlyLine).most).toBe(2)
 })
 
 /** Numbers that look random, and are the same for the same seed. */
@@ -394,15 +446,35 @@ test('said: the line of a wait for the turn says what it waits for, how to stay 
 const ended = (result: string, file = '/tmp/x/tasks/b1.output') =>
   `<task-notification>\n<task-id>b1</task-id>\n${file ? `<output-file>${file}</output-file>\n` : ''}<status>completed</status>\n<summary>Background command "the\n build" completed</summary>\n<result>${result}</result>\n</task-notification>`
 
+const keptOf = (notices: readonly string[]) => notices.reduce(withEnded, NO_ENDED)
+
 test('said: what ended meanwhile is told whole, one after another, and a very long one is cut and says where the rest is', () => {
-  const two = endedNote([ended('one'), ended('two')])
-  expect(two).toContain(ended('one'))
-  expect(two).toContain(ended('two'))
-  const long = endedNote([ended('x'.repeat(9000)), ended('two')])
-  expect(long).toMatch(/x\n\[cut here, \d+ characters more; the whole output is in \/tmp\/x\/tasks\/b1\.output\]/)
-  expect(long).toContain(ended('two'))
-  expect(long.length).toBeLessThan(5000)
-  expect(endedNote([ended('x'.repeat(9000), '')])).toMatch(/\[cut here, \d+ characters more\]$/)
+  const two = endedNote(keptOf([ended('one'), ended('two')]))
+  expect(two).toContain(`${ended('one')}\n\n${ended('two')}`)
+  const long = keptOf([ended('x'.repeat(9000)), ended('two')])
+  expect(endedNote(long)).toMatch(/x\n\[cut here, \d+ characters more; the whole output is in \/tmp\/x\/tasks\/b1\.output\]/)
+  expect(endedNote(long)).toContain(ended('two'))
+  expect(endedNote(long).length).toBeLessThan(5000)
+  expect(endedNote(keptOf([ended('x'.repeat(9000), '')]))).toMatch(/\[cut here, \d+ characters more\]$/)
+  expect(joinEnded(long, NO_ENDED)).toEqual(long) // not cut again
+})
+
+test('said: of many, the last 20, how many more there were and the files with their output, each once', () => {
+  const many = Array.from({ length: 300 }, (_, i) => ended(`event ${i}.`, i < 290 ? `/tmp/x/${i % 3}.output` : ''))
+  const kept = keptOf(many)
+  expect([kept.last.length, kept.more, kept.files]).toEqual([20, 280, ['/tmp/x/0.output', '/tmp/x/1.output', '/tmp/x/2.output']])
+  const note = endedNote(kept)
+  expect(note).toContain('There were 280 more before these; their output is in /tmp/x/0.output, /tmp/x/1.output, /tmp/x/2.output.')
+  expect([note.includes('event 279.'), note.includes('event 280.'), note.includes('event 299.')]).toEqual([false, true, true])
+  expect(endedNote(keptOf(many.slice(0, 20)))).not.toContain('more before these')
+  expect(joinEnded(keptOf(many.slice(0, 150)), keptOf(many.slice(150)))).toEqual(kept)
+  expect(endedNote(keptOf(Array(21).fill(ended('x', ''))))).toContain('There were 1 more before these.\n')
+})
+
+test('said: what the engine kept counts only with its shape', () => {
+  const kept = keptOf([ended('one')])
+  expect(endedIn(JSON.parse(JSON.stringify(kept)))).toEqual(kept)
+  for (const odd of [undefined, null, 7, 'x', [], {}, { last: ['x'] }, { last: [7], more: 0, files: [] }, { last: [], more: '1', files: [] }]) expect(endedIn(odd)).toEqual(NO_ENDED)
 })
 
 test('said: the line for the person is one line, with the summary of the notice when it has one', () => {

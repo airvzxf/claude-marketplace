@@ -7,6 +7,7 @@
 // tries and there is still room with all who entered. Of two that try at once, the one that looks last sees the other.
 
 import { isSameReset, MINUTE_MS, type Window } from './quota'
+import type { Ended } from '../types'
 
 // The numbers of the rule. They were chosen together by simulation, on one plan: none is right by itself.
 
@@ -26,8 +27,9 @@ const USUAL_PACE = 0.34
 /** How far back the pace is measured, and the minutes of samples that it needs. */
 export const PACE_MS = 20 * MINUTE_MS
 const LEAST_PACE_MINUTES = 5
-/** The minutes until the reset of another account's 5-hour window, when nobody knows them: a whole window. */
+/** How long each window lasts, in minutes: what counts when nobody knows its reset. */
 const WINDOW_MINUTES = 300
+const WEEK_MINUTES = 7 * 24 * 60
 /** How long after its reset a window counts as over for the ones that wait for it. */
 const AFTER_RESET_MS = MINUTE_MS
 /** How often a session looks whether its turn came. */
@@ -51,9 +53,10 @@ export const USAGE_WRITE_MS = 10_000
 export const SAMPLE_MS = MINUTE_MS
 /** How long the usage of another account holds, as the other program wrote it. */
 const OTHER_MS = 60 * MINUTE_MS
-/** Without a word for this long, the usage that a session heard may be removed. */
+/** Without a word for this long, what a session wrote may be removed. */
 export const OLD_MS = 24 * 60 * MINUTE_MS
-/** The characters that the next session gets of the notice of a background task, and the person of its summary. */
+/** The notices of background tasks that the next session gets, the last ones; the characters of each, and those of its summary for the person. */
+const NOTICES_MOST = 20
 const NOTICE_MOST = 4_000
 const SUMMARY_MOST = 120
 
@@ -72,6 +75,8 @@ export type Place = Process & {
   for: 'usage' | 'turn'
   /** Whether it is about to enter, if nobody else tries at the same time. */
   isTrying?: true
+  /** With `entering`: whether it had waited for its turn; one that only finished its task did not. */
+  hasWaited?: true
   /** When it began to wait. */
   since: number
   /** When it last looked, or what it does began. */
@@ -113,6 +118,8 @@ export type View = {
   line: Place[]
   /** How many others are at work, with those that entered. */
   working: number
+  /** Whether one of those that entered had waited for its turn. */
+  isTaken: boolean
 }
 
 // ---------------------------------------------------------------- the files
@@ -188,6 +195,9 @@ export const isCurrent = (place: Place, now: number, { since }: Awake) =>
 export const workingOf = (busy: readonly Process[], places: readonly Place[]) =>
   busy.length + places.filter(place => place.state === 'entering' && !busy.some(one => isSameProcess(one, place))).length
 
+/** Whether one that had its turn is about to start, or has just done so. */
+export const isTakenIn = (places: readonly Place[]) => places.some(({ state, hasWaited }) => state === 'entering' && hasWaited === true)
+
 /** Whether `a` began to wait before `b`; the rest only settles a tie, the same for everybody. */
 const isBefore = (a: Place, b: Place) =>
   (a.since - b.since || a.pid - b.pid || (a.session < b.session ? -1 : 1)) < 0
@@ -208,15 +218,23 @@ export function isUsageBack (place: Pick<Place, 'account' | 'kind' | 'resetsAt'>
 export const isReady = (place: Place, view: Pick<View, 'now' | 'login' | 'windows'>) =>
   place.state === 'waiting' && (place.for === 'turn' || isUsageBack(place, view))
 
+/**
+ * The ready ones that go before a place. Without `windows` only what is sure tells them: the login, and the time of a reset. So
+ * whoever is found here knows the same of itself, and the first of all finds nobody.
+ */
+export const aheadOf = (me: Place, line: readonly Place[], view: Pick<View, 'now' | 'login' | 'windows'>) =>
+  line.filter(place => isReady(place, view) && isBefore(place, me))
+
 // ---------------------------------------------------------------- what is known of the usage
 
 /**
  * The windows of an account, from what several sessions heard. The later reset is the newer window, and two resets a minute apart are
  * one. In a window the usage only grows, so the highest percentage is the last one, whoever heard it: an answer may have begun before
- * another and end after it.
+ * another and end after it. One without a reset counts for as long as such a window lasts since it was heard, or it would never end.
  */
-export function joined (readings: readonly Reading[]): Window[] | undefined {
+export function joined (readings: readonly Reading[], now: number): Window[] | undefined {
   const all = readings.flatMap(({ at, windows }) => windows.map(window => ({ ...window, at })))
+    .filter(({ kind, resetsAt, at }) => resetsAt !== undefined || now - at < (kind === WEEK ? WEEK_MINUTES : WINDOW_MINUTES) * MINUTE_MS)
   const found = [...new Set(all.map(({ kind }) => kind))].map((kind): Window => {
     const own = all.filter(window => window.kind === kind)
     const resetsAt = Math.max(...own.map(window => window.resetsAt ?? -Infinity))
@@ -229,13 +247,13 @@ export function joined (readings: readonly Reading[]): Window[] | undefined {
 }
 
 /** What is known of the account of the login. What another program wrote counts only until a session hears of that account. */
-export function usageOf (login: string, heard: readonly Pick<Heard, 'accounts' | 'over'>[], other?: Other): Window[] | undefined {
+export function usageOf (login: string, heard: readonly Pick<Heard, 'accounts' | 'over'>[], now: number, other?: Other): Window[] | undefined {
   const over = heard.flatMap(one => one.over).filter(({ account }) => account === login)
   const readings = heard.flatMap(({ accounts }) => Object.hasOwn(accounts, login) ? [accounts[login]!] : [])
   if (other?.account === login && !readings.some(({ at }) => at > other.at)) readings.push(other)
   return joined(readings.map(({ at, windows }) => ({
     at, windows: windows.filter(window => !over.some(one => one.kind === window.kind && isSameReset(one, window) && at <= one.at))
-  })))
+  })), now)
 }
 
 /** The windows of the account that the person will go on with, while what was written of it holds. */
@@ -274,13 +292,13 @@ function usedIn (windows: readonly Window[], kind: string, now: number): { perce
 const weekLeft = (windows: readonly Window[], now: number) => WEEK_POINT * (100 - usedIn(windows, WEEK, now).percent)
 
 /** Whether `sessions` at work, at their pace, do not run out of usage before the next resets. */
-function lastsFor (sessions: number, windows: readonly Window[], { now, other, pace, points }: View): boolean {
+export function lastsFor (sessions: number, windows: readonly Window[], { now, other, pace, points }: View): boolean {
   const five = usedIn(windows, FIVE, now)
   if (weekLeft(windows, now) < SESSION_ROOM * sessions || five.resetsAt === undefined) return false
   if (SESSION_LEAST * sessions > 100 - five.percent) return false
   const reserve = Math.min(MOST_RESERVE, Math.max(LEAST_RESERVE, points * sessions))
   const next = other && weekLeft(other, now) >= LEAST_ROOM ? { ...usedIn(other, FIVE, now), week: weekLeft(other, now) } : undefined
-  const left = 100 - reserve - five.percent + (next ? Math.max(0, Math.min(100 - reserve - next.percent, next.week)) : 0)
+  const left = Math.min(100 - reserve - five.percent, weekLeft(windows, now)) + (next ? Math.max(0, Math.min(100 - reserve - next.percent, next.week)) : 0)
   const own = (five.resetsAt - now) / MINUTE_MS
   const its = !next ? own : next.resetsAt === undefined ? WINDOW_MINUTES : (next.resetsAt - now) / MINUTE_MS
   const spent = (minutes: number) => pace * sessions * minutes
@@ -296,8 +314,13 @@ export function hasRoom (view: View): boolean {
 }
 
 /** Whether it is the turn of a place: the first of the ready ones, when there is room. */
-export const isTurnOf = (me: Place, view: View) =>
-  !view.line.some(place => isReady(place, view) && isBefore(place, me)) && hasRoom(view)
+export const isTurnOf = (me: Place, view: View) => !aheadOf(me, view.line, view).length && hasRoom(view)
+
+/**
+ * Whether one that only finished its task starts without asking: nobody waits for a turn, and nobody has just taken the last room,
+ * in the gap between the end of its work and its place in the line, when it counted as nothing. Two that finished do not stop each other.
+ */
+export const needsNoTurn = (view: View) => !view.line.some(place => isReady(place, view)) && (!view.isTaken || hasRoom(view))
 
 /** Whether another one is about to enter: then neither does, and both look again. */
 export const hasRival = ({ line }: View) => line.some(({ isTrying }) => isTrying)
@@ -329,13 +352,36 @@ export function endedLine (notice: string): string {
   return `A background task ended while the handoff waits, and the next session will be told${shown ? `: ${shown}` : '.'}`
 }
 
-/** What whoever goes on is told of the background tasks that ended meanwhile; the whole of a long notice is where it says. */
-export function endedNote (notices: readonly string[]): string {
-  const texts = notices.map(notice => {
-    if (notice.length <= NOTICE_MOST) return notice
-    const file = oneLine(/<output-file>([^<]*)<\/output-file>/.exec(notice)?.[1] ?? '')
-    return `${notice.slice(0, NOTICE_MOST)}\n[cut here, ${notice.length - NOTICE_MOST} characters more${file ? `; the whole output is in ${file}` : ''}]`
-  })
+const fileIn = (notice: string) => oneLine(/<output-file>([^<]*)<\/output-file>/.exec(notice)?.[1] ?? '')
+
+export const NO_ENDED: Ended = { last: [], more: 0, files: [] }
+
+/** The last ones, as a monitor may send hundreds; of those before, how many there were and where their output is. */
+function lastOf ({ last, more, files }: Ended): Ended {
+  const left = last.slice(0, -NOTICES_MOST)
+  const names = [...files, ...left.map(fileIn)]
+  return { last: last.slice(-NOTICES_MOST), more: more + left.length, files: names.filter((name, i) => name && names.indexOf(name) === i) }
+}
+
+/** Keeps one more notice; a very long one is cut, and says where the whole output is when the notice did. */
+export function withEnded (ended: Ended, notice: string): Ended {
+  const file = fileIn(notice)
+  const rest = `\n[cut here, ${notice.length - NOTICE_MOST} characters more${file ? `; the whole output is in ${file}` : ''}]`
+  return lastOf({ ...ended, last: [...ended.last, notice.length > NOTICE_MOST ? notice.slice(0, NOTICE_MOST) + rest : notice] })
+}
+
+export const joinEnded = (a: Ended, b: Ended): Ended =>
+  lastOf({ last: [...a.last, ...b.last], more: a.more + b.more, files: [...a.files, ...b.files] })
+
+/** What was kept of them; none when it is not that. */
+export function endedIn (value: unknown): Ended {
+  const isTexts = (all: unknown) => Array.isArray(all) && all.every(isText)
+  return isRecord(value) && isTexts(value.last) && isTexts(value.files) && isNumber(value.more) ? value as Ended : NO_ENDED
+}
+
+/** What whoever goes on is told of the background tasks that ended meanwhile. */
+export function endedNote ({ last, more, files }: Ended): string {
+  const before = more ? `There were ${more} more before these${files.length ? `; their output is in ${files.join(', ')}` : ''}.\n\n` : ''
   return '[handoff] These background tasks of the session that wrote the handoff ended while the handoff waited, and nobody has looked at ' +
-    `them yet:\n\n${texts.join('\n\n')}`
+    `them yet:\n\n${before}${last.join('\n\n')}`
 }

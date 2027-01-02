@@ -9,7 +9,9 @@ import {
   isForcedResume, isStartTold, type Level, type Limits, levelOf, limitsFrom, limitsOf, MAX_AGE_MS, modelNote, type OldHandoffs,
   personNote, projectSlug, resumeWords, riseOf, startNote, startPersonNote, titleOf
 } from './guard'
-import { fail, hear, hearOver, leave, type Line, lookAtLine, newLine, put, stepAside, usageKnown, wake, watchStart } from './line'
+import {
+  carryEnded, endedOf, fail, hear, hearOver, isBehind, keepEnded, leave, type Line, lookAtLine, newLine, noteEnded, put, stepAside, usageKnown, wake, watchStart
+} from './line'
 import { droppedNote, droppedQuestions } from './questions'
 import {
   type Account, CHANGED_NOTE, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Limit, type Mark, markOf,
@@ -22,7 +24,9 @@ import {
 import { ACTS, type Decision, decide, type Facts, isAfterLimit, isClosed, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
 import { configPaths, lookAtSessions } from './sessions'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
-import { endedLine, endedNote, hasRival, isReady, isUsageBack, LOADING_MS, nextStep, SETTLE_MS, SETTLE_TRIES, TURN_LOOK_MS, turnNote } from './turns'
+import {
+  endedLine, endedNote, hasRival, isTurnOf, isUsageBack, joinEnded, LOADING_MS, needsNoTurn, nextStep, NO_ENDED, SETTLE_MS, SETTLE_TRIES, TURN_LOOK_MS, turnNote
+} from './turns'
 import type { Report, Start } from '../types'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
@@ -338,6 +342,7 @@ export const register: Register = (on, options) => {
     const previous = lastSession !== e.session_id ? lastSession : undefined
     lastSession = e.session_id
     if (line) wake($, line)
+    if (line && !e.agent_id) await carryEnded($, line)
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
       if (!line?.isStarting) leave(line)
@@ -368,7 +373,11 @@ export const register: Register = (on, options) => {
   on('session.state', async ($, e, next) => {
     if (line) wake($, line)
     if (e.status === 'idle') alone.idle ??= {}
-    else endIdle(alone)
+    else {
+      endIdle(alone)
+      // Also when no turn begins, as with a compaction: nobody starts from here now. While the next one is loaded, it is that one's.
+      if (!line?.isStarting) stepAside(line)
+    }
     const result = await next(e)
     if (alone.enabled && e.status === 'idle') await (alone.hold ? lookAtHold($, alone, quota, alone.hold) : consider($, alone, quota))
     return result
@@ -387,13 +396,13 @@ export const register: Register = (on, options) => {
     const { turn } = alone
     if (alone.enabled && isAfterLimit(e.origin.kind, e.text) && await takeOver($, alone, quota)) return { drop: NOT_HERE }
     if (line && e.origin.kind === 'task-notification' && await isWaiting($, alone, quota, line)) {
-      line.ended.push(e.text)
+      await noteEnded($, line, e.text)
       try {
         await $.ui.log(endedLine(e.text), { to: 'transcript' })
       } catch { /* whoever goes on is told all the same */ }
       return { drop: KEPT }
     }
-    const enter = () => line && !isNotice(e.origin.kind, e.isMeta) ? tellEnded(line, e, next) : next(e)
+    const enter = () => line && !isNotice(e.origin.kind, e.isMeta) ? tellEnded($, line, e, next) : next(e)
     gate.isPerson = isPerson(e.origin.kind) // not before: another prompt may come while that is decided
     if (alone.turn !== turn) return enter() // one did, or its turn began: this one enters behind it, and takes nothing of it away
     if (isPerson(e.origin.kind)) {
@@ -418,6 +427,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       const isAutomatic = alone.isNoticeNext
       alone.isNoticeNext = false
+      if (line) line.isStarting = false // the next session began, or it could not be loaded
       if (isAutomatic) {
         endIdle(alone)
         stepAside(line) // it cannot start now: the others go first until this turn ends
@@ -452,6 +462,7 @@ export const register: Register = (on, options) => {
         leave(line, true)
         await line.last
       }
+      await endedOf($, line) // a /clear begins without what was kept
       return next(e)
     })
   }
@@ -1110,8 +1121,7 @@ async function askTurn (
   if (line.since === undefined && !first.isAsker) {
     const isFree = await orWithout($, line, true, async () => {
       await put($, line, entering, isHere) // first: whoever looks from now on counts it
-      const view = await lookAtLine($, line, await readLogin($, quota))
-      return !view.line.some(place => isReady(place, view))
+      return needsNoTurn(await lookAtLine($, line, await readLogin($, quota)))
     })
     if (isFree || !isHere()) return first
   }
@@ -1129,10 +1139,11 @@ async function askTurn (
       if (me && nextStep(me, view) === 'try') {
         const trying = await put($, line, { ...waiting, isTrying: true }, isHere)
         view = await lookAtLine($, line, line.login)
-        if (trying && nextStep(trying, view) === 'enter') return await put($, line, entering, isHere) !== undefined
+        if (trying && nextStep(trying, view) === 'enter') return await put($, line, { ...entering, hasWaited: true }, isHere) !== undefined
         await put($, line, waiting, isHere)
       }
-      if (!hasRival(view) || tries >= SETTLE_TRIES) return false
+      // Only the one whose turn it would be tries again: the others wait for that one.
+      if (!me || !hasRival(view) || !isTurnOf(me, view) || tries >= SETTLE_TRIES) return false
       await $.clock.sleep(SETTLE_MS)
     }
     return false
@@ -1157,7 +1168,9 @@ async function lookAtTurn ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
   const { idle } = alone
   const isNext = alone.turn !== held.turn || await orWithout($, line, true, async () => {
     const me = await put($, line, { state: 'waiting', for: 'turn', path: held.path }, () => alone.hold === held && alone.idle === idle)
-    return me !== undefined && nextStep(me, await lookAtLine($, line, await readLogin($, quota))) === 'try'
+    const login = await readLogin($, quota)
+    // First what is cheap to read, as there may be many that wait, each with its looks.
+    return me !== undefined && !await isBehind($, line, me, login) && nextStep(me, await lookAtLine($, line, login)) === 'try'
   })
   if (!isNext || !idle || alone.hold !== held || alone.idle !== idle) return
   alone.idle = {}
@@ -1179,17 +1192,20 @@ async function isWaiting ($: EngineInterface, alone: Alone, quota: QuotaGuard, l
 }
 
 /** Lets a prompt enter with what ended in the background meanwhile; when it does not enter, the next one brings it. */
-async function tellEnded<E extends { context?: readonly string[] }, R extends { drop?: string }> (line: Line, e: E, next: (e: E) => Promise<R>): Promise<R> {
-  const told = line.ended
-  line.ended = [] // of two prompts at once, one brings it
+async function tellEnded<E extends { context?: readonly string[] }, R extends { drop?: string }> (
+  $: EngineInterface, line: Line, e: E, next: (e: E) => Promise<R>
+): Promise<R> {
+  await endedOf($, line)
+  const told = line.ended ?? NO_ENDED
+  line.ended = NO_ENDED // of two prompts at once, one brings it
   let isTold = false
   try {
-    const result = await next(told.length ? { ...e, context: [...(e.context ?? []), endedNote(told)] } : e)
+    const result = await next(told.last.length ? { ...e, context: [...(e.context ?? []), endedNote(told)] } : e)
     isTold = result.drop === undefined
-    if (isTold) line.isStarting = false
     return result
   } finally {
-    if (!isTold) line.ended = [...told, ...line.ended]
+    if (!isTold) line.ended = joinEnded(told, line.ended)
+    if (told.last.length) await keepEnded($, line)
   }
 }
 
@@ -1264,15 +1280,15 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
   })
   if (!loaded) { // refused, as a turn began meanwhile: when it ends, this is decided again
     if (line) line.isStarting = false
+    stepAside(line)
     return
   }
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
   alone.rotations++
   alone.previousStep = now.step
   alone.lastEditAt = undefined
-  if (line) void watchStart($, line, now.path).catch(err => fail($, line, err))
+  if (line) void watchStart($, line, now.path)
   await resume($, alone, now.path)
-  if (line) line.isStarting = false
 }
 
 /**

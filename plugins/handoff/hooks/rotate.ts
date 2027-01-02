@@ -199,24 +199,6 @@ export function decide (f: Facts): Decision {
   return { action: 'rotate', path: handoff.path, step, ...f.hasTurns && (f.isWarned || turn.isCut) ? { isAsker: true } : {} }
 }
 
-/** A word of a shell command, with what it has in quotes, and where its output goes: nothing in them runs another command. */
-const WORD = /(?:'[^']*'|"(?:[^"\\`$]|\\.|\$(?!\())*"|\\.|\$(?!\()|[^\s'"\\;&|<>()`$])+/.source
-const OUTPUT = `(?:\\d?>{1,2}(?:&\\d|[ \\t]*${WORD})|&>{1,2}[ \\t]*${WORD})`
-/** A command that only gives a task to a box, or waits for one, maybe from another folder: with anything else beside it, it is a doubt. */
-const BOX_RUN = new RegExp(`^\\s*(?:cd[ \\t]+${WORD}[ \\t]*&&\\s*)?(${WORD})[ \\t]+(?:run|wait)(?:[ \\t]+(?:${WORD}|${OUTPUT}))+\\s*$`)
-
-/** Whether a background task is a run of `agent-box`, which outlives the session, as the engine tells of it: a long command comes cut. */
-export function isBoxRun ({ type, command }: { type?: string; command?: string }): boolean {
-  const word = type === 'shell' && command !== undefined && !/\.\.\. \[\+\d+ chars\]$/.test(command) ? BOX_RUN.exec(command)?.[1] : undefined
-  return word !== undefined && /(?:^|\/)agent-box$/.test(word.replace(/['"\\]/g, ''))
-}
-
-/** Whether a notice is only of these background tasks. */
-export function isNoticeOf (tasks: readonly string[], notice: string): boolean {
-  const ids = [...notice.matchAll(/<task-id>([^<]*)<\/task-id>/g)].map(([, id = '']) => id)
-  return ids.length > 0 && ids.every(id => tasks.includes(id))
-}
-
 /** The origins of a prompt that a person wrote, here or from another device. */
 export const isPerson = (kind: string) => kind === 'composer' || kind === 'bridge' || kind === 'channel'
 

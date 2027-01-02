@@ -59,8 +59,8 @@ function machine (on: On) {
       /** What each prompt that entered brought beside it, and why the others did not. */
       entered: [] as { kind: string; context: string[] }[], dropped: [] as string[],
       rateLimits: [] as SessionRateLimit[], isOpen: true,
-      /** What comes while the next session is loaded, before its first prompt, as that enters, and once its turn began. */
-      loading: async () => {}, running: async () => {}, entering: async () => {}, beginning: async () => {},
+      /** What comes while the next session is loaded, and has just begun; before its first prompt, as that enters, and once its turn began. */
+      loading: async () => {}, loaded: async () => {}, running: async () => {}, entering: async () => {}, beginning: async () => {},
       /** Every path of a call of this session to the disk, and every key that it wrote in the state of the engine. */
       touched: [] as string[], stored: [] as string[]
     }
@@ -158,6 +158,7 @@ function machine (on: On) {
           await s.loading()
           s.loads.push(now())
           await clears()
+          await s.loaded()
           return { id: s.id }
         }
       },
@@ -241,7 +242,7 @@ function machine (on: On) {
       record()
       await fire('classic.SessionStart', { source: 'clear', session_id: s.id })
     }
-    return Object.assign(s, { engine: $ as never, clears, fire, state, prompt, hears, closes, works, kill, hang, reload, place, path, hasStarted: () => s.runs.length > 0 })
+    return Object.assign(s, { engine: $ as never, write: () => write(path(), handoffOf(`Task ${s.runs.length + 2}.`)), clears, fire, state, prompt, hears, closes, works, kill, hang, reload, place, path, hasStarted: () => s.runs.length > 0 })
   }
   const places = () => Object.keys(disk).filter(path => /\/handoff-turns\/\d/.test(path))
   return { clock, disk, times, world, now, write, signIn, open, places }
@@ -1158,7 +1159,7 @@ test('box: one that ends while the next session waits does not wake the one that
   const m = machine(on)
   m.world.usage['a-1'] = { ...LIMITED }
   const one = await begins(m)
-  await one.works({ tasks: [box(), box('b2'), box('b3'), box('b4')] })
+  await one.works({ tasks: [box(), box('b2'), box('b3'), box('b4'), box('b6')] })
   await m.clock.advance(MIN)
   await one.prompt('task-notification', noticeOf('b1'))
   expect([one.dropped.length, one.entered.length, one.logs.at(-1)]).toEqual([1, 1, ENDED('b1')])
@@ -1167,10 +1168,11 @@ test('box: one that ends while the next session waits does not wake the one that
   expect(one.loads).toEqual([])
   await one.prompt('task-notification', noticeOf('b2'))
   one.loading = () => one.prompt('task-notification', noticeOf('b3'))
+  one.loaded = () => one.prompt('task-notification', noticeOf('b6'))
   one.running = () => one.prompt('task-notification', noticeOf('b4'))
   await m.clock.advance(20_000)
-  expect([one.runs.length, one.dropped.length, one.entered.length]).toEqual([1, 4, 2])
-  for (const id of ['b1', 'b2', 'b3', 'b4']) expect(last(one)).toEqual(['plugin', expect.stringContaining(noticeOf(id))])
+  expect([one.runs.length, one.dropped.length, one.entered.length]).toEqual([1, 5, 2])
+  for (const id of ['b1', 'b2', 'b3', 'b4', 'b6']) expect(last(one)).toEqual(['plugin', expect.stringContaining(noticeOf(id))])
   // Told once; and from then on all of them enter, as ever.
   await one.closes({ mode: 'no (Q1)', tasks: [box('b5')] })
   await one.prompt('task-notification', noticeOf('b5'))
@@ -1188,6 +1190,70 @@ test('box: one that ends before the session is idle is for the next one too', as
   await one.state('idle')
   await m.clock.advance(10_000)
   expect([one.dropped.length, one.runs.length, last(one)]).toEqual([1, 1, ['plugin', expect.stringContaining(noticeOf('b1'))]])
+})
+
+/** A shell command of the session went to the background: what the engine tells right after its call, with the whole command. */
+const launches = (s: Session, id: string, command: string, more = {}) =>
+  s.fire('classic.PostToolUse', { tool_name: 'Bash', tool_input: { command }, tool_response: { stdout: '', backgroundTaskId: id }, session_id: s.id, ...more })
+/** One that writes the task before, so the engine gives it cut when the turn ends. */
+const LONG = `cat > /tmp/task.md <<'EOF'\n${'Do it. '.repeat(200)}\nEOF\nagent-box run srt /tmp/task.md > /tmp/out 2>&1; echo "$?"`
+const cut = (command: string) => `${command.slice(0, 1000)}... [+${command.length - 1000} chars]`
+
+test('box: one whose command the engine gives cut is known by the one of its call, whoever made it', async (_, on) => {
+  for (const [command, more, runs] of [[LONG, {}, 1], [LONG, { agent_id: 'x' }, 1], [`${LONG}; make`, {}, 0], [undefined, {}, 0]] as const) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...NEAR }
+    const one = await begins(m)
+    await one.prompt('composer')
+    await one.hears()
+    if (command) await launches(one, 'b1', command, more)
+    await one.closes({ tasks: [box('b1', cut(LONG))] })
+    await m.clock.advance(5000)
+    await one.prompt('task-notification', noticeOf('b1'))
+    await m.clock.advance(5000)
+    expect([command?.slice(-6), more, one.runs.length, one.dropped.length]).toEqual([command?.slice(-6), more, runs, runs])
+  }
+})
+
+test('box: one that ends in the very turn in which its session closes does not wake it either', async (_, on) => {
+  for (const [usage, entered] of [[NEAR, 0], [LIMITED, 0], [{ ...NEAR, five: 10 }, 1]] as const) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...usage }
+    const one = await begins(m)
+    await one.prompt('composer')
+    await one.hears()
+    await launches(one, 'b1', 'agent-box run srt /tmp/task.md')
+    await one.closes()
+    await one.prompt('task-notification', noticeOf('b1'))
+    expect([usage, one.entered.length - 1, one.dropped.length]).toEqual([usage, entered, 1 - entered])
+    if (entered) continue
+    await m.clock.advance(127 * MIN)
+    expect([usage, one.runs.length, ...last(one)]).toEqual([usage, 1, 'plugin', expect.stringContaining(noticeOf('b1'))])
+  }
+})
+
+test('box: nor does one of a turn that a usage limit cut, of which nobody tells what it left, at any moment of the wait', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = await begins(m)
+  await one.prompt('composer')
+  await one.hears()
+  for (const id of ['b1', 'b2', 'b3']) await launches(one, id, 'agent-box run srt /tmp/task.md')
+  one.write()
+  await one.fire('classic.StopFailure', { error: 'rate_limit' })
+  await one.fire('turn.complete', { reason: 'error' })
+  await one.state('idle')
+  expect(said(one)).toEqual([RESET])
+  await one.prompt('task-notification', noticeOf('b1'))
+  await m.clock.advance(1000)
+  await one.prompt('peer')
+  await one.prompt('task-notification', noticeOf('b2')) // in the turn of a message
+  await one.fire('turn.complete', { reason: 'answer' })
+  await one.state('idle')
+  one.loaded = () => one.prompt('task-notification', noticeOf('b3'))
+  await m.clock.advance(127 * MIN)
+  expect([one.runs.length, one.dropped.length]).toEqual([1, 3])
+  for (const id of ['b1', 'b2', 'b3']) expect(last(one)).toEqual(['plugin', expect.stringContaining(noticeOf(id))])
 })
 
 test('box: a session that spent the window with its last answer, which no note told it, goes on once it is reset', async (_, on) => {

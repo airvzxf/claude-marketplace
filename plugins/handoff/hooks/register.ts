@@ -2,6 +2,7 @@ import type { EngineInterface, Register, SessionRateLimit, SessionUsage } from '
 import {
   bind, type Binding, type Book, bookRef, bookText, boundNote, fillBack, gather, hasCatalog, readBook, type Reader, unbound
 } from './book'
+import { isBoxRun, isNoticeOf, runsBox } from './boxes'
 import { carriedNote } from './facts'
 import { failNote, type Gate, hasBooks, isReading, judgeCall, newGate, noteForPrompt, type Shelf, shelfOf, startRequest } from './gate'
 import {
@@ -22,9 +23,7 @@ import {
   closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
   statsOf, stepAt, stepName, type Steps
 } from './report'
-import {
-  ACTS, type Decision, decide, type Facts, isAfterLimit, isBoxRun, isClosed, isNotice, isNoticeOf, isPerson, lookNote, skipsLook, type Turn
-} from './rotate'
+import { ACTS, type Decision, decide, type Facts, isAfterLimit, isClosed, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
 import { configPaths, lookAtSessions } from './sessions'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
 import {
@@ -174,10 +173,14 @@ export type Alone = {
   idle?: { isDecided?: boolean; pause?: { cancel: () => void } }
   lastEditAt?: number
   background: number
-  /** The ids of the runs of `agent-box` that were at work when a turn last ended. */
-  boxes: readonly string[]
+  /** Whether all of that is runs of `agent-box`. */
+  areBoxes: boolean
+  /** The ids of all the runs of `agent-box` that this process left in the background, also once they ended. */
+  boxes: Set<string>
   /** Without `takeTurns`, whether the next session is to start by itself while those go on, as this one closed for the usage. */
   isBoxLeft?: boolean
+  /** Whether the plugin is loading the next session. */
+  isLoading?: boolean
   rotations: number
   previousStep?: string
   /** Whether the last thing decided about a handoff was a stop for the person to check in. */
@@ -228,7 +231,8 @@ export const register: Register = (on, options) => {
     delayMs: Math.max(0, limit(options?.autoDelaySeconds, 10)) * 1000,
     moves: 0,
     background: 0,
-    boxes: [],
+    areBoxes: true,
+    boxes: new Set(),
     rotations: 0
   }
   const quota: QuotaGuard = {
@@ -251,6 +255,7 @@ export const register: Register = (on, options) => {
   let lastSession: string | undefined
 
   on('classic.PostToolUse', async ($, e, next) => {
+    if (notices && e.tool_name === 'Bash') noteBox(alone, e.tool_input, e.tool_response) // here the command is whole
     const result = await next(e)
     // A subagent's edit too: it leaves a handoff already written just as stale.
     if (EDITS.has(e.tool_name) && !isHandoff(e.tool_input)) alone.lastEditAt = await $.clock.now()
@@ -324,7 +329,8 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (e.agent_id) return result
     alone.background = e.background_tasks?.length ?? 0
-    alone.boxes = (e.background_tasks ?? []).filter(isBoxRun).map(({ id }) => id)
+    for (const task of e.background_tasks ?? []) if (isBoxRun(task)) alone.boxes.add(task.id) // it may be from before a reload
+    alone.areBoxes = (e.background_tasks ?? []).every(({ id }) => alone.boxes.has(id))
     const usage = await $.session.usage()
     const m = await measure($, guard, e, usage.context.tokens)
     if (m && m.level > 0 && m.seen.person < m.level) {
@@ -356,7 +362,7 @@ export const register: Register = (on, options) => {
     if (notices && !e.agent_id) await carryEnded($, notices)
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
-      alone.isBoxLeft = false // `rotate` takes it up again
+      if (!alone.isLoading) alone.isBoxLeft = false // else, until its first prompt, what ends is for it
       if (!line?.isStarting) leave(line)
       alone.turn = undefined
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
@@ -1059,7 +1065,7 @@ async function factsNow ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     turn: alone.turn,
     lastEditAt: alone.lastEditAt,
     background: alone.background,
-    areBoxes: alone.boxes.length === alone.background,
+    areBoxes: alone.areBoxes,
     draft: (await $.prompt.read()).text,
     rotations: alone.rotations,
     maxRotations: alone.max,
@@ -1092,7 +1098,8 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   if (now.action === 'none') return leaveAll(alone)
   alone.isCheckIn = now.action === 'stop' && now.isCheckIn
   if (now.action === 'stop') return tell($, alone, now)
-  alone.isBoxLeft ||= !alone.line && alone.background > 0 // with anything else in the background, `decide` stops
+  // With anything else in the background, `decide` stops. Of a turn that a limit cut nobody tells what it left there.
+  alone.isBoxLeft ||= !alone.line && (alone.background > 0 || now.action === 'hold')
   if (now.action === 'hold') return hold($, alone, quota, now)
   if (now.action === 'wait') return waitTurn($, alone, quota, alone.line!, now.path)
   const seconds = Math.round(alone.delayMs / 1000)
@@ -1195,6 +1202,13 @@ async function lookAtTurn ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
 /** Why the notice of a background task did not enter; the line above it says more. */
 const KEPT = 'kept for the next session'
 
+/** Keeps the id of the background task of a shell command that runs a box, also of one that went there by itself. */
+function noteBox (alone: Alone, input: unknown, response: unknown): void {
+  const id = (response as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId
+  const command = (input as { command?: unknown } | undefined)?.command
+  if (typeof id === 'string' && typeof command === 'string' && runsBox(command)) alone.boxes.add(id)
+}
+
 /** Whether this session closed and the next one is to start by itself, so what ends in the background is for that one. */
 async function isWaiting ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<boolean> {
   const { moves, line } = alone
@@ -1296,17 +1310,16 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
     return consider($, alone, quota)
   }
   if (line) line.isStarting = true
-  const { isBoxLeft } = alone
+  alone.isLoading = true
   const loaded = await $.session.load({ messages: [] }).catch(err => {
     if (alone.idle === idle) throw err
-  })
+  }).finally(() => { alone.isLoading = false })
   if (!loaded) { // refused, as a turn began meanwhile: when it ends, this is decided again
     if (line) line.isStarting = false
     stepAside(line)
     return
   }
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
-  alone.isBoxLeft = isBoxLeft // until the first prompt of that session, what ends is for it
   alone.rotations++
   alone.previousStep = now.step
   alone.lastEditAt = undefined

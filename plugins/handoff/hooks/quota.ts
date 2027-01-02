@@ -44,7 +44,8 @@ export function windowsOf (limits: readonly { kind: string; percentUsed: number;
     })
 }
 
-const isSameReset = (a: Window, b: Window) =>
+/** Whether two resets are of one window: they move some seconds from one answer to the next. */
+export const isSameReset = (a: Pick<Window, 'resetsAt'>, b: Pick<Window, 'resetsAt'>) =>
   a.resetsAt !== undefined && b.resetsAt !== undefined && Math.abs(a.resetsAt - b.resetsAt) <= MINUTE_MS
 
 /** Whether `now` is still the window that `before` was; without a reset time, only a new one has less used. */

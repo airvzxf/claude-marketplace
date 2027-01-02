@@ -174,6 +174,23 @@ test('a next step that is missing or waits on a question stops, whatever the hea
   expect(decide(facts({}, text('yes (task 2 was asked for)', 'When the parser fails, print the line. Q1 can wait.'))).action).toBe('rotate')
 })
 
+test('with turns, live background work does not stop a session that closes for the usage, and stops any other as ever', () => {
+  const alive = (over: Partial<Facts>) => reason(facts({ background: 2, ...over }))
+  const spent = { window: { kind: 'five_hour', percent: 97, resetsAt: 900 }, level: 2, closeAt: 90, pace: 1, sessions: 1, at: 300 } as const
+  const stops = '2 background task(s) still running'
+  for (const closed of [{ isWarned: true }, { quota: spent }, { isForUsage: true }]) {
+    expect([closed, alive(closed), alive({ ...closed, hasTurns: true })]).toEqual([closed, stops, 'quota' in closed ? 'hold' : 'rotate'])
+  }
+  expect([alive({ hasTurns: true }), alive({ hasTurns: true, quota: { ...spent, level: 1 } })]).toEqual([stops, stops])
+})
+
+test('with turns, a session that was told of the usage, or that a limit cut, always asks for its turn; without them nobody does', () => {
+  const asks = (over: Partial<Facts>) => 'isAsker' in decide(facts(over))
+  const cut = { turn: { startedAt: 100, reason: 'answer', isCut: true } } // as once that limit is over
+  expect([asks({ hasTurns: true }), asks({ hasTurns: true, isWarned: true }), asks({ hasTurns: true, ...cut })]).toEqual([false, true, true])
+  expect([asks({ isWarned: true }), asks(cut)]).toEqual([false, false])
+})
+
 test('an error, live background work, late edits and a draft stop', () => {
   expect(reason(facts({ turn: { startedAt: 100, reason: 'error' } }))).toBe('the turn ended with: error')
   expect(reason(facts({ background: 2 }))).toBe('2 background task(s) still running')

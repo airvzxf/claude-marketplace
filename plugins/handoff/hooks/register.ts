@@ -9,6 +9,7 @@ import {
   isForcedResume, isStartTold, type Level, type Limits, levelOf, limitsFrom, limitsOf, MAX_AGE_MS, modelNote, type OldHandoffs,
   personNote, projectSlug, resumeWords, riseOf, startNote, startPersonNote, titleOf
 } from './guard'
+import { fail, hear, hearOver, leave, type Line, lookAtLine, newLine, put, stepAside, usageKnown, wake, watchStart } from './line'
 import { droppedNote, droppedQuestions } from './questions'
 import {
   type Account, CHANGED_NOTE, DEFAULT_POINTS, FORCED_RULE, highest, HOLD_MS, holdNote, judge, kept, type Limit, type Mark, markOf,
@@ -19,7 +20,9 @@ import {
   statsOf, stepAt, stepName, type Steps
 } from './report'
 import { ACTS, type Decision, decide, type Facts, isAfterLimit, isClosed, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
+import { configPaths, lookAtSessions } from './sessions'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
+import { endedLine, endedNote, hasRival, isReady, isUsageBack, LOADING_MS, nextStep, SETTLE_MS, SETTLE_TRIES, TURN_LOOK_MS, turnNote } from './turns'
 import type { Report, Start } from '../types'
 
 // The context guard: it reads the main session's context size after each tool call, prompt and turn,
@@ -48,6 +51,10 @@ import type { Report, Start } from '../types'
 // account's; `quota.ts` holds the rules. A reading says neither whose it is nor when it was taken, so `take` notes each one as
 // it arrives, with the login then on disk: also the one that Claude Code asks for at its start, before any response. When the
 // login changes, the model is told that what it heard of the account before no longer holds.
+//
+// With `takeTurns`, the sessions of the machine do not start all at once when there is usage again: each one waits for its turn in
+// a line, which is a folder with one file for each session; `turns.ts` holds the rules, and `line.ts` the files. What ends in the
+// background of a session that closed does not wake it: whoever goes on is told. Any error in that leaves things as without it.
 //
 // The session reports, on unless `showReport` is off: once the session has read the handoff that it resumed, and once it has
 // written its own, the person sees what its context is made of, and the model never does; `report.ts` holds the rules. They use
@@ -124,15 +131,17 @@ type QuotaGuard = {
   /** The looks so far, and the latest one that recorded: one that took longer must not put an older reading back. */
   looks: number
   recorded: number
-  open?: { at: number; count: number }
+  open?: { at: number; count: number; working: number }
   marks: Mark[]
   /** The sessions told to go on whatever the usage. */
   forced: Set<string>
+  /** With `takeTurns`, the other sessions are told of each reading that has just come. */
+  line?: Line
 }
-/** A handoff that waits for usage: for the reset of `quota`, unless `until` comes first. */
+/** A handoff that waits for usage: for the reset of `quota`, unless `until` comes first. Without `quota`, one that waits for its turn. */
 type Hold = {
   path: string
-  quota: Limit
+  quota?: Limit
   /** The last turn when its line was said: after another one, it is said again. */
   turn?: Turn
   account: string
@@ -162,6 +171,8 @@ export type Alone = {
   /** Whether the last thing decided about a handoff was a stop for the person to check in. */
   isCheckIn?: boolean
   hold?: Hold
+  /** With `takeTurns`, what it keeps of the line of the sessions that wait; without it, nothing of that runs. */
+  line?: Line
 }
 
 /**
@@ -217,6 +228,8 @@ export const register: Register = (on, options) => {
     marks: [],
     forced: new Set()
   }
+  const line = options?.takeTurns === true && alone.enabled && quota.points > 0 ? newLine(quota.points, alone.delayMs) : undefined
+  alone.line = quota.line = line
   const useBoxes = options?.useAgentBox === true
   const useBook = options?.factBook === true
   const gate = newGate()
@@ -324,8 +337,10 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     const previous = lastSession !== e.session_id ? lastSession : undefined
     lastSession = e.session_id
+    if (line) wake($, line)
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
+      if (!line?.isStarting) leave(line)
       alone.turn = undefined
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
       if (e.source !== 'fork') Object.assign(gate, newGate())
@@ -351,6 +366,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.state', async ($, e, next) => {
+    if (line) wake($, line)
     if (e.status === 'idle') alone.idle ??= {}
     else endIdle(alone)
     const result = await next(e)
@@ -370,8 +386,16 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     const { turn } = alone
     if (alone.enabled && isAfterLimit(e.origin.kind, e.text) && await takeOver($, alone, quota)) return { drop: NOT_HERE }
+    if (line && e.origin.kind === 'task-notification' && await isWaiting($, alone, quota, line)) {
+      line.ended.push(e.text)
+      try {
+        await $.ui.log(endedLine(e.text), { to: 'transcript' })
+      } catch { /* whoever goes on is told all the same */ }
+      return { drop: KEPT }
+    }
+    const enter = () => line && !isNotice(e.origin.kind, e.isMeta) ? tellEnded(line, e, next) : next(e)
     gate.isPerson = isPerson(e.origin.kind) // not before: another prompt may come while that is decided
-    if (alone.turn !== turn) return next(e) // one did, or its turn began: this one enters behind it, and takes nothing of it away
+    if (alone.turn !== turn) return enter() // one did, or its turn began: this one enters behind it, and takes nothing of it away
     if (isPerson(e.origin.kind)) {
       alone.rotations = 0
       alone.previousStep = undefined
@@ -385,7 +409,7 @@ export const register: Register = (on, options) => {
       if (opensTurn) alone.turn = undefined
       else if (alone.turn?.isNotice) alone.turn = { startedAt: await $.clock.now() }
     }
-    const result = await next(e) // the turn that it opens starts in there
+    const result = await enter() // the turn that it opens starts in there
     if (result.drop !== undefined) alone.isNoticeNext = false
     return result
   })
@@ -394,11 +418,14 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       const isAutomatic = alone.isNoticeNext
       alone.isNoticeNext = false
-      if (isAutomatic) endIdle(alone)
-      else moveOn(alone)
+      if (isAutomatic) {
+        endIdle(alone)
+        stepAside(line) // it cannot start now: the others go first until this turn ends
+      } else moveOn(alone)
       const startedAt = await $.clock.now()
-      // Background work that the turn before left alive went on after its handoff, and nobody was told yet.
-      alone.turn = isAutomatic ? { startedAt, isNotice: true, before: alone.turn, hasActed: alone.background > 0 } : { startedAt }
+      // Background work that the turn before left alive went on after its handoff, and nobody was told yet. One that waits did not mind it.
+      const hasActed = alone.background > 0 && line?.since === undefined
+      alone.turn = isAutomatic ? { startedAt, isNotice: true, before: alone.turn, hasActed } : { startedAt }
       alone.background = 0
     }
     return next(e)
@@ -417,6 +444,17 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   })
+
+  if (line) {
+    on('session.end', async ($, e, next) => {
+      if (!line.isStarting) { // else the next one is being loaded in its place
+        endHold(alone)
+        leave(line, true)
+        await line.last
+      }
+      return next(e)
+    })
+  }
 
   on('skill.prompt', async ($, e, next) => {
     const result = await next(e)
@@ -549,6 +587,9 @@ async function take (
     quota.accounts.set(quota.owner, record(quota.accounts.get(quota.owner), windows, hasArrived ? now : undefined))
     quota.last = reading
     quota.recorded = turn
+    if (hasArrived && quota.line) {
+      hear($, quota.line, quota.owner, windows, now, async () => (await countSessions($, quota, await $.session.id(), now)).working)
+    }
   }
   return { id, now }
 }
@@ -565,7 +606,7 @@ async function look (
   const account = taken && quota.accounts.get(taken.id)
   if (!account) return undefined
   const { id, now } = taken
-  const sessions = await countSessions($, quota, sessionId, now)
+  const sessions = (await countSessions($, quota, sessionId, now)).count
   return highest(judge(account.windows, paceOf(account.samples, sessions), sessions, quota.points, now)
     .map(one => kept(one, markOf(quota.marks, sessionId, id || quota.login.id, one.window)))) // it may have got its name meanwhile
 }
@@ -726,15 +767,6 @@ async function show ($: EngineInterface, rows: readonly string[]) {
   for (const row of rows) await $.ui.log(row, { to: 'transcript' })
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
-
-/** Where Claude Code keeps its files: the folder of its sessions, and the login record, which is beside it unless it was moved. */
-async function configPaths ($: EngineInterface) {
-  const moved = await $.env.get('CLAUDE_CONFIG_DIR')
-  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
-  return { sessions: `${moved || `${home}/.claude`}/sessions`, login: `${moved || home}/.claude.json` }
-}
-
 /** Brings the login on disk up to date, and answers its account; a record that says none keeps the last one. */
 async function readLogin ($: EngineInterface, quota: QuotaGuard): Promise<string> {
   const { login, accounts } = quota
@@ -744,7 +776,7 @@ async function readLogin ($: EngineInterface, quota: QuotaGuard): Promise<string
     if (mtimeMs === login.mtimeMs) return login.id
     const found: unknown = JSON.parse(await $.fs.read(path)) // caught half written, it fails and is read again
     login.mtimeMs = mtimeMs
-    const id = isRecord(found) && isRecord(found.oauthAccount) ? found.oauthAccount.accountUuid : undefined
+    const id = (found as { oauthAccount?: { accountUuid?: unknown } | null } | null)?.oauthAccount?.accountUuid
     if (typeof id !== 'string' || !id) return login.id
     const unnamed = login.id ? undefined : accounts.get('')
     if (unnamed) { // it was this account all along
@@ -758,46 +790,12 @@ async function readLogin ($: EngineInterface, quota: QuotaGuard): Promise<string
   return login.id
 }
 
-/** The sessions open here that may still spend, this one included; counted at most once a minute. */
-async function countSessions ($: EngineInterface, quota: QuotaGuard, sessionId: string, now: number): Promise<number> {
-  if (quota.open && now - quota.open.at < MINUTE_MS) return quota.open.count
-  const folder = (await configPaths($)).sessions
-  const names = (await $.fs.list(folder).catch(() => []))
-    .filter(entry => entry.kind === 'file' && /^\d+\.json$/.test(entry.name)).map(entry => entry.name) // the other files are secrets
-  const found = await Promise.all(names.map(async name => {
-    const text = await $.fs.read(`${folder}/${name}`).catch(() => '')
-    return { pid: name.slice(0, -'.json'.length), session: parsed(text) }
-  }))
-  const own = found.find(({ session }) => session?.sessionId === sessionId)?.session
-  const hasProc = await $.fs.exists('/proc/self').catch(() => false)
-  const areOpen = await Promise.all(found.map(async ({ pid, session }) => {
-    if (!session) return false
-    if (session === own) return true
-    const age = now - Number(session.updatedAt ?? 0)
-    if (session.status === 'idle' && age > 5 * MINUTE_MS) return false
-    // A pid means nothing in another pid namespace, such as the one of a container that shares this folder.
-    const isElsewhere = own?.pidDomain !== undefined && session.pidDomain !== undefined && session.pidDomain !== own.pidDomain
-    return hasProc && !isElsewhere ? await isRunning($, pid, session.procStart) : age <= 60 * MINUTE_MS
-  }))
-  quota.open = { at: now, count: Math.max(1, areOpen.filter(Boolean).length) }
-  return quota.open.count
-}
-
-/** A JSON object; undefined when the text is not one. */
-function parsed (text: string): Record<string, unknown> | undefined {
-  try {
-    const value: unknown = JSON.parse(text)
-    return isRecord(value) ? value : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/** Whether the process lives and is the one of the record, not a later one with its pid. */
-async function isRunning ($: EngineInterface, pid: string, startedAt: unknown): Promise<boolean> {
-  const stat = await $.fs.read(`/proc/${pid}/stat`).catch(() => '')
-  const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
-  return started !== undefined && (startedAt === undefined || String(startedAt) === started)
+/** The sessions open here that may still spend, this one included, and how many of them are at work; counted at most once a minute. */
+async function countSessions ($: EngineInterface, quota: QuotaGuard, sessionId: string, now: number): Promise<{ count: number; working: number }> {
+  if (quota.open && now - quota.open.at < MINUTE_MS) return quota.open
+  const { count, busy } = await lookAtSessions($, sessionId, now)
+  quota.open = { at: now, count, working: busy.length }
+  return quota.open
 }
 
 /** What the skill says about the usage left before it resumes a handoff; `words` are its arguments after `resume`, if it may be that. */
@@ -1043,12 +1041,14 @@ async function factsNow ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     previousStep: alone.previousStep,
     quota: now,
     isWarned: marks.some(mark => mark.session === session && mark.isTold),
-    told: toldOf(marks, session, await readLogin($, quota), await $.clock.now())
+    told: toldOf(marks, session, await readLogin($, quota), await $.clock.now()),
+    ...alone.line ? { hasTurns: true, isForUsage: alone.line.isForUsage } : {}
   }
 }
 
-/** What to do with this session's handoff. */
+/** What to do with this session's handoff; one that waited judges it with what the others heard of the usage meanwhile. */
 async function decision ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<Decision> {
+  if (alone.line?.since !== undefined) await learn($, quota, alone.line)
   const facts = await factsNow($, alone, quota)
   return facts ? decide(facts) : { action: 'none' }
 }
@@ -1060,16 +1060,137 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   const first = await decision($, alone, quota)
   if (alone.idle !== idle || idle.isDecided) return // a prompt or a turn came in between, or another look
   endHold(alone)
-  if (first.action === 'none') return
+  if (first.action === 'none') return leave(alone.line)
   idle.isDecided = true
-  alone.isCheckIn = first.action === 'stop' && first.isCheckIn
-  if (first.action === 'stop') return tell($, alone, first)
-  if (first.action === 'hold') return hold($, alone, quota, first)
+  const now = alone.line && first.action === 'rotate' ? await askTurn($, alone, quota, alone.line, idle, first) : first
+  if (alone.idle !== idle) return
+  if (now.action === 'none') return leave(alone.line)
+  alone.isCheckIn = now.action === 'stop' && now.isCheckIn
+  if (now.action === 'stop') return tell($, alone, now)
+  if (now.action === 'hold') return hold($, alone, quota, now)
+  if (now.action === 'wait') return waitTurn($, alone, quota, alone.line!, now.path)
   const seconds = Math.round(alone.delayMs / 1000)
   $.ui.toast(`Handoff ready: going on in a new session in ${seconds} s. Type anything to stay here.`, { timeoutMs: alone.delayMs })
   idle.pause = $.clock.after(alone.delayMs, () => {
     void rotate($, alone, quota, idle).catch(err => tell($, alone, { path: first.path, reason: String(err) }))
   })
+}
+
+/** What another work on the line answers; when that fails, `without`, as the plugin goes on then as if there were no turns. */
+async function orWithout<T> ($: EngineInterface, line: Line, without: T, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch (err) {
+    await fail($, line, err)
+    return without
+  }
+}
+
+/** Takes what the others heard of the account of the login as heard here; with an error, this session goes by what it knows. */
+async function learn ($: EngineInterface, quota: QuotaGuard, line: Line): Promise<void> {
+  await orWithout($, line, undefined, async () => {
+    const login = await readLogin($, quota)
+    const windows = await usageKnown($, line, login)
+    if (windows) quota.accounts.set(login, record(quota.accounts.get(login), windows))
+  })
+}
+
+/**
+ * Whether the next session may start now: one that closed for the usage asks for its turn, and one that only finished its task does
+ * when somebody waits for theirs. Answers the decision, which may be another one by now, or that it waits. While nobody is told to
+ * go on, the place in the line says what this session does, so that no other one takes the same room.
+ */
+async function askTurn (
+  $: EngineInterface, alone: Alone, quota: QuotaGuard, line: Line, idle: Alone['idle'], first: Decision & { action: 'rotate' }
+): Promise<Decision | { action: 'wait'; path: string }> {
+  const isHere = () => alone.idle === idle
+  const { path } = first
+  const waiting = { state: 'waiting', for: 'turn', path } as const
+  const entering = { state: 'entering', for: 'turn', path, lastsMs: line.delayMs + LOADING_MS } as const
+  if (line.since === undefined && !first.isAsker) {
+    const isFree = await orWithout($, line, true, async () => {
+      await put($, line, entering, isHere) // first: whoever looks from now on counts it
+      const view = await lookAtLine($, line, await readLogin($, quota))
+      return !view.line.some(place => isReady(place, view))
+    })
+    if (isFree || !isHere()) return first
+  }
+  const since = await $.clock.now()
+  if (!isHere()) return first
+  line.since ??= since
+  line.isForUsage ||= first.isAsker === true
+  const now = await decision($, alone, quota)
+  if (now.action !== 'rotate' || !isHere()) return now
+  line.login = quota.login.id
+  const hasTurn = await orWithout($, line, true, async () => {
+    for (let tries = 1; isHere(); tries++) {
+      const me = await put($, line, waiting, isHere)
+      let view = await lookAtLine($, line, line.login = await readLogin($, quota))
+      if (me && nextStep(me, view) === 'try') {
+        const trying = await put($, line, { ...waiting, isTrying: true }, isHere)
+        view = await lookAtLine($, line, line.login)
+        if (trying && nextStep(trying, view) === 'enter') return await put($, line, entering, isHere) !== undefined
+        await put($, line, waiting, isHere)
+      }
+      if (!hasRival(view) || tries >= SETTLE_TRIES) return false
+      await $.clock.sleep(SETTLE_MS)
+    }
+    return false
+  })
+  return hasTurn ? now : { action: 'wait', path }
+}
+
+/** Says, when it did not yet, that the next session waits for its turn, and looks often whether it came. Nothing ends this wait by itself. */
+async function waitTurn ($: EngineInterface, alone: Alone, quota: QuotaGuard, line: Line, path: string): Promise<void> {
+  const held: Hold = { path, turn: alone.turn, account: quota.login.id, until: Infinity }
+  alone.hold = held
+  held.timer = $.clock.every(TURN_LOOK_MS, () => {
+    void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path, reason: String(err) }))
+  })
+  const isSaid = line.said !== undefined && line.said.turn === alone.turn
+  line.said = { turn: alone.turn }
+  if (!isSaid) await $.ui.log(turnNote(path), { to: 'transcript' })
+}
+
+/** Decides anew when the turn of a handoff came, or when the turn of a notice did after its line. */
+async function lookAtTurn ($: EngineInterface, alone: Alone, quota: QuotaGuard, line: Line, held: Hold): Promise<void> {
+  const { idle } = alone
+  const isNext = alone.turn !== held.turn || await orWithout($, line, true, async () => {
+    const me = await put($, line, { state: 'waiting', for: 'turn', path: held.path }, () => alone.hold === held && alone.idle === idle)
+    return me !== undefined && nextStep(me, await lookAtLine($, line, await readLogin($, quota))) === 'try'
+  })
+  if (!isNext || !idle || alone.hold !== held || alone.idle !== idle) return
+  alone.idle = {}
+  await consider($, alone, quota)
+}
+
+/** Why the notice of a background task did not enter; the line above it says more. */
+const KEPT = 'kept for the next session'
+
+/** Whether this session closed and the next one is to start by itself, so what ends in the background is for that one. */
+async function isWaiting ($: EngineInterface, alone: Alone, quota: QuotaGuard, line: Line): Promise<boolean> {
+  const { moves } = alone
+  const facts = await factsNow($, alone, quota).catch(() => undefined)
+  if (line.since !== undefined || line.isStarting) return true // also when that was decided meanwhile
+  // It closed for the usage, and nobody decided on that yet: the notice was already there when its turn ended.
+  if (!facts || alone.moves !== moves || !(facts.isWarned || facts.quota?.level === 2) || !isClosed(facts)) return false
+  const { action } = decide(facts)
+  return action === 'hold' || action === 'rotate'
+}
+
+/** Lets a prompt enter with what ended in the background meanwhile; when it does not enter, the next one brings it. */
+async function tellEnded<E extends { context?: readonly string[] }, R extends { drop?: string }> (line: Line, e: E, next: (e: E) => Promise<R>): Promise<R> {
+  const told = line.ended
+  line.ended = [] // of two prompts at once, one brings it
+  let isTold = false
+  try {
+    const result = await next(told.length ? { ...e, context: [...(e.context ?? []), endedNote(told)] } : e)
+    isTold = result.drop === undefined
+    if (isTold) line.isStarting = false
+    return result
+  } finally {
+    if (!isTold) line.ended = [...told, ...line.ended]
+  }
 }
 
 /** Why the prompt with which Claude Code goes on by itself after a usage limit did not enter; below it, Claude Code says that it did not run. */
@@ -1081,13 +1202,16 @@ const NOT_HERE = 'nothing is lost: this session closed with a handoff, and it is
  * soon as the session is idle again.
  */
 async function takeOver ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<boolean> {
-  const { moves, rotations } = alone
+  const { moves, rotations, line } = alone
+  if (line) await learn($, quota, line)
   const facts = await factsNow($, alone, quota).catch(() => undefined) // claimed at this very moment
   if (alone.rotations > rotations) return true // the next session took its place meanwhile: it was not for that one
   if (!facts?.handoff || alone.moves !== moves || !isClosed(facts)) return false
   const { path } = facts.handoff
   const account = quota.accounts.get(quota.login.id)
   if (account) quota.accounts.set(quota.login.id, released(account)) // it may be from before
+  const over = account?.windows.find(window => !released(account).windows.includes(window))
+  if (line && over) await hearOver($, line, quota.login.id, over)
   endLimit(alone)
   if (alone.idle) {
     endIdle(alone)
@@ -1118,24 +1242,37 @@ function moveOn (alone: Alone): void {
   alone.moves++
   endIdle(alone)
   endHold(alone)
+  leave(alone.line)
 }
 
 /** Clears the session and resumes its handoff in the new one, when it still should. */
 async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle: Alone['idle']): Promise<void> {
+  const { line } = alone
   const now = await decision($, alone, quota)
-  if (now.action === 'none' || alone.idle !== idle) return // a prompt or a turn came in between
+  if (alone.idle !== idle) return // a prompt or a turn came in between
+  if (now.action === 'none') return leave(line)
   alone.isCheckIn = now.action === 'stop' && now.isCheckIn
   if (now.action === 'stop') return tell($, alone, now)
   if (now.action === 'hold') return hold($, alone, quota, now)
+  if (line?.since !== undefined && quota.login.id !== line.login) { // it entered on the usage of another account
+    alone.idle = {}
+    return consider($, alone, quota)
+  }
+  if (line) line.isStarting = true
   const loaded = await $.session.load({ messages: [] }).catch(err => {
     if (alone.idle === idle) throw err
   })
-  if (!loaded) return // refused, as a turn began meanwhile: when it ends, this is decided again
+  if (!loaded) { // refused, as a turn began meanwhile: when it ends, this is decided again
+    if (line) line.isStarting = false
+    return
+  }
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
   alone.rotations++
   alone.previousStep = now.step
   alone.lastEditAt = undefined
+  if (line) void watchStart($, line, now.path).catch(err => fail($, line, err))
   await resume($, alone, now.path)
+  if (line) line.isStarting = false
 }
 
 /**
@@ -1148,7 +1285,23 @@ async function hold ($: EngineInterface, alone: Alone, quota: QuotaGuard, what: 
   held.timer = $.clock.every(MINUTE_MS, () => {
     void lookAtHold($, alone, quota, held).catch(err => tell($, alone, { path: held.path, reason: String(err) }))
   })
+  const { line } = alone
+  if (line) {
+    line.since ??= what.quota.at
+    line.isForUsage = true
+    line.said = undefined
+    await orWithout($, line, undefined, () => keepPlace($, alone, line, held))
+    if (alone.hold !== held) return
+  }
   await $.ui.log(holdNote(what.quota, what.path), { to: 'transcript' })
+}
+
+/** Says to the others that this session is here, and waits for the usage of that account. */
+async function keepPlace ($: EngineInterface, alone: Alone, line: Line, held: Hold): Promise<undefined> {
+  const { path, account, quota } = held
+  const { kind, resetsAt } = quota!.window
+  const what = { state: 'waiting', for: 'usage', path, account, kind, ...resetsAt === undefined ? {} : { resetsAt } } as const
+  await put($, line, what, () => alone.hold === held)
 }
 
 function endHold (alone: Alone): void {
@@ -1161,12 +1314,20 @@ async function lookAtHold ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
   const now = await $.clock.now()
   const account = await readLogin($, quota)
   if (alone.hold !== held || !alone.idle) return // in the turn of a notice: it is looked at again when that one ends
+  const { line } = alone
+  if (line && !held.quota) return lookAtTurn($, alone, quota, line, held)
   held.account ||= account // it could not be read before
   // First: a machine that slept past it has nobody waiting for this.
   if (now >= held.until) return tell($, alone, { path: held.path, reason: `it waited ${HOLD_MS / 3_600_000} h for the usage limit`, isLimit: true })
-  const { resetsAt = Infinity } = held.quota.window
+  const { kind, resetsAt = Infinity } = held.quota!.window
   const isSaidAgain = alone.turn !== held.turn
-  if (account !== held.account || now >= resetsAt + (isSaidAgain ? 0 : MINUTE_MS)) { // past its reset there is no line to say
+  // With turns, another session may have heard of the next window before its time.
+  const isBack = line !== undefined && await orWithout($, line, false, async () => {
+    await keepPlace($, alone, line, held)
+    return isUsageBack({ account, kind, resetsAt }, { now, login: account, windows: await usageKnown($, line, account) })
+  })
+  if (alone.hold !== held || !alone.idle) return
+  if (isBack || account !== held.account || now >= resetsAt + (isSaidAgain ? 0 : MINUTE_MS)) { // past its reset there is no line to say
     endLimit(alone)
     alone.idle = {} // another look may be on its way, with the account or the limit of before
   } else if (!isSaidAgain) return
@@ -1195,6 +1356,8 @@ export async function resume ($: Pick<EngineInterface, 'clock' | 'command' | 'pr
 /** Tells the person why the work waits for them, and from then on it does; a notification too when it was going on alone. */
 async function tell ($: Pick<EngineInterface, 'ui'>, alone: Alone, why: { path: string; reason: string; isLimit?: true }): Promise<void> {
   endHold(alone)
+  if (alone.line) alone.line.isStarting = false
+  leave(alone.line, true)
   if (alone.turn) alone.turn.told = why.isLimit ? 'limit' : 'other'
   if (alone.idle) alone.idle.isDecided = true // for a look that is on its way too
   await $.ui.log(`Handoff ready, waiting for you: ${why.reason}. ${why.path}`, { to: 'transcript' })

@@ -320,12 +320,27 @@ Claude Code inside a box, so it can work alone without reaching the rest of your
 ```
 agent-box open srt "Fix the retry loop"        # or: agent-box open podman "..."
 agent-box run srt task.txt                     # the same with nobody at the terminal: waits, and prints the box's report
+agent-box runs                                 # the runs of this project (--all: of every one): which go on, and how the others ended
+agent-box wait <run>                           # wait for one that was started before, and print its report
+agent-box stop <run>                           # stop one, with its box
 agent-box show srt fix/retry-loop              # its commits, warnings and whole diff; nothing leaves the machine
 agent-box publish srt fix/retry-loop <commit>  # sign, push and open the pull request (or update it)
 ```
 
 - **Two boxes**, one of each kind per project, which can be open at once. `srt` is Anthropic's [sandbox runtime](https://github.com/anthropic-experimental/sandbox-runtime): it opens at once with the tools of your machine, and its network reaches only a list of domains. `podman` is a rootless container with the project's own tools, from a `Containerfile` kept outside the repository; its network is open.
 - **With nobody at the terminal**: `agent-box run` gives the box a task written in a file and ends with its report, the permissions it was denied and the command that goes on with it. Nobody can answer inside, so what needs a permission is denied; a time limit (`--minutes`, 60) keeps a loop from spending your quota. The Claude outside can use it to give a box the code of a task, read the branch and publish it; with [`handoff`](#handoff) and its `useAgentBox` setting it does so by itself.
+- **A run outlives whoever started it**: closing the session or the terminal, or ending the `agent-box run` command, leaves the box at work; only Ctrl-C at its terminal, `agent-box stop` or the time limit stops it. `run` prints the id of the run at once, and `agent-box wait <run>` waits for it from any other session or terminal: it prints the same report and ends with the same exit status, at once when the run is over, also days later. So a session that has to close, for example near a usage limit, does not wait for its box: the next one does. What does end a run is a restart of the machine, or the end of all the processes of your login where the system is set to do that.
+- **Its record** is a file in `~/.local/state/agent-box/runs/`, where no box can write: `<run>.json`, always written whole, and `<run>.txt`, the report, once it has ended. `agent-box runs --json` prints the records with their `state`:
+
+  | State | What it means |
+  |---|---|
+  | `running` | its process is there: the same one, by its pid, its start time and the boot of the machine |
+  | `ended` | the box answered the task |
+  | `failed` | it did not; `how` says why: `time` (its minutes were over), `killed`, `error` or `silent` (no valid answer) |
+  | `stopped` | somebody stopped it on purpose |
+  | `died` | its process is gone and nobody wrote how it ended: a restart, or a `kill -9`. `agent-box wait` says how to go on with its session |
+
+  A record also has the project, the task file, the session of the box, the exit status and the branches that the run made or moved. Each new run takes away those of more than 30 days, and the ones past the 200 newest; never one that goes on. A record of another version, or that cannot be read, is skipped.
 - **It yields the CPU**: with the `claude-meter` of [`meter`](#meter) (0.3.1 or newer) in the `PATH`, the box of `agent-box run` gets only the CPU that nobody else wants, through [`claude-meter run`](#heavy-work-that-yields). That of `open` does not: you are waiting for it. The time limit goes by the clock, so on a busy machine raise `--minutes`. When Podman uses the `systemd` cgroup manager, its container is outside of that, and only `podman` itself yields.
 - **What goes in**: the Claude login, without the token that renews it (the host renews it and the box gets the new one), and, read-only, your `CLAUDE.md`, `settings.json`, plugins, skills, agents, commands, hooks and rules. The box writes only in its own folder, its own transcripts and its own `handoff` briefs. `agent-box check srt|podman` tries from inside what it should and should not reach.
 - **What comes out**: only the commit that `show` printed can be published, even if the box went on working. `show` marks what deserves a look (workflows, build scripts, agent instructions, links, binaries, someone else as the author, invisible characters). A second `publish` adds commits without rewriting those already out (it says so when the box itself changed them), and never overwrites a push of someone else.
@@ -366,7 +381,7 @@ agent-box publish srt fix/retry-loop <commit>  # sign, push and open the pull re
   - **What else to lend**: programs from nvm, mise or pyenv live in your home folder too, so lend their folders. Binaries that a package downloads from GitHub, and git dependencies, need domains that are better set in each project.
   - **Never lend** `~/.cargo` whole, `~/.cargo/*` or `~/.npmrc`: they hold your keys. Nor `~/.cargo/registry` or `~/.npm`: the package manager has to write there, and breaks. Without them it uses the box's own.
 - **Limits**: the token of the Claude login, which works for a few hours, the MiniMax key if you have one, and everything in what goes in (a key in the `env` of `settings.json`, for example) can be read inside the box, and in `podman` the network is open: a box protects the rest of your files and your GitHub account, not those. A registry that accepts uploads (`registry.npmjs.org`) is also a way out for what the box can read. Read the diff before you publish: the code will run in your CI. With no other session of yours open, the login is renewed by one short Haiku question from the host, about every eight hours.
-- **Needs**: Linux, the native Claude Code signed in with a subscription, `git`, `jq`, `python3` and `flock`; `bwrap` for `show`; `bwrap` and `xdg-dbus-proxy` for `agy`; `gh` for `publish`; `git-lfs` and git 2.40 or newer for a project with Git LFS (in `podman`, `git-lfs` in its `Containerfile` too). For `srt`: `npm install -g @anthropic-ai/sandbox-runtime` (tried with 0.0.84), `bwrap`, `socat` and `rg`. For `podman`: Podman, rootless. Ubuntu 24.04 and later block the user namespaces that `bwrap` needs until you allow them (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
+- **Needs**: Linux, the native Claude Code signed in with a subscription, `git`, `jq`, `python3` (3.9 or newer), `flock` and `setsid`; `bwrap` for `show`; `bwrap` and `xdg-dbus-proxy` for `agy`; `gh` for `publish`; `git-lfs` and git 2.40 or newer for a project with Git LFS (in `podman`, `git-lfs` in its `Containerfile` too). For `srt`: `npm install -g @anthropic-ai/sandbox-runtime` (tried with 0.0.84), `bwrap`, `socat` and `rg`. For `podman`: Podman, rootless. Ubuntu 24.04 and later block the user namespaces that `bwrap` needs until you allow them (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
 
 Claude Code gets the command and a skill for the host's side from the plugin. To open a box from your terminal, link the command into your `PATH`:
 

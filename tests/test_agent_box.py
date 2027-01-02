@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout, suppress
+from contextlib import contextmanager, redirect_stdout, suppress
 from itertools import product
 from pathlib import Path
 from unittest import mock
@@ -39,7 +39,7 @@ def load(name):
     return module
 
 
-bridge, lfs = load("bridge"), load("lfs")
+bridge, lfs, runs = load("bridge"), load("lfs"), load("runs")
 
 
 def bwrap_works() -> bool:
@@ -265,10 +265,69 @@ class Sessions(BridgeCase):
         self.assertIn("its agent-box was killed", said[-1])
 
 
+class Branches(unittest.TestCase):
+    """What is read of a clone where a box writes, without git."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.clone = self.tmp / "clone"
+        self.heads = self.clone / ".git/refs/heads"
+        self.heads.mkdir(parents=True)
+        self.one, self.two = "1" * 40, "2" * 64
+        (self.heads / "main").write_text(f"{self.one}\n")
+
+    def test_loose_and_packed_ones_are_read_and_a_loose_one_is_newer(self):
+        (self.heads / "fix/deep").mkdir(parents=True)
+        (self.heads / "fix/deep/er").write_text(self.two)
+        (self.clone / ".git/packed-refs").write_text(f"# pack-refs with: peeled\n{self.two} refs/heads/main\n{self.two} refs/heads/old\n"
+                                                     f"{self.two} refs/tags/v1\n^{self.one}\n")
+        self.assertEqual(runs.refs(self.clone), {"main": self.one, "old": self.two, "fix/deep/er": self.two})
+
+    def test_what_is_not_a_branch_is_left_out(self):
+        secret = self.tmp / "secret"
+        secret.write_text(self.two)
+        (self.heads / "link").symlink_to(secret)
+        (self.heads / "folder").symlink_to(self.tmp)
+        os.mkfifo(self.heads / "pipe")
+        for name, text in {"a\x1b[2Jb": self.one, "-x": self.one, "é": self.one, "words": "ref: refs/heads/main", "long": self.one * 999}.items():
+            (self.heads / name).write_text(text)
+        deep = self.heads
+        for _ in range(12):
+            deep /= "d"
+            deep.mkdir()
+        (deep / "x").write_text(self.one)
+        os.mkfifo(self.clone / ".git/packed-refs")
+        self.assertEqual(runs.refs(self.clone), {"main": self.one})
+
+    def test_a_flood_of_them_has_an_end(self):
+        for i in range(50):
+            (self.heads / f"b{i}").write_text(self.one)
+        with mock.patch.object(runs, "MOST_BRANCHES", 20):
+            self.assertEqual(len(runs.refs(self.clone)), 20)
+
+    def test_a_clone_that_cannot_be_read_has_none(self):
+        (self.tmp / "other").mkdir()
+        self.assertEqual(runs.refs(self.tmp / "other"), {})
+        for name in ("refs/heads", "refs", ""):
+            with self.subTest(name):
+                path = self.clone / ".git" / name
+                path.rename(self.tmp / "away")
+                path.symlink_to(self.tmp / "away")
+                self.assertEqual(runs.refs(self.clone), {})
+                path.unlink()
+                (self.tmp / "away").rename(path)
+        self.assertEqual(runs.refs(self.clone), {"main": self.one})
+
+
 class CommandCase(unittest.TestCase):
     """A project with a local remote, the owner's clone, and an srt box with a clone of its own."""
 
     def setUp(self):
+        for name in (signal.SIGINT, signal.SIGHUP):      # as `&` or `nohup` leave them, and then no command hears them
+            if signal.getsignal(name) == signal.SIG_IGN:
+                self.addCleanup(signal.signal, name, signal.signal(name, signal.SIG_DFL))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
@@ -679,9 +738,10 @@ class Command(CommandCase):
                 self.assertTrue(task.endswith("The task:\n/fix the 'loop'\n"))
                 lines = r.stdout.splitlines()
                 self.assertEqual(lines[0], f"== Session {sid}, in the {kind} box, at most 5 min")
-                self.assertEqual(lines[2:5], ["    Done: fix/it.", "    == Nothing to check", "    <U+001B>[2Jbye"])
-                self.assertTrue(lines[5].startswith('!! Denied, nobody could allow it: ["Bash",{"command":"a\\nbxxx'))
-                self.assertLess(len(lines[5]), 400)
+                self.assertRegex(lines[1], r"^== Run (\d{8}-\d{6}-[0-9a-f]{6}): .* agent-box wait \1$")
+                self.assertEqual(lines[3:6], ["    Done: fix/it.", "    == Nothing to check", "    <U+001B>[2Jbye"])
+                self.assertTrue(lines[6].startswith('!! Denied, nobody could allow it: ["Bash",{"command":"a\\nbxxx'))
+                self.assertLess(len(lines[6]), 400)
                 self.assertIn(f"agent-box run {kind} <task file> --resume {sid}", lines[-1])
         flags = (self.tmp / "flags").read_text().split("\0")
         self.assertIn("-i", flags)
@@ -749,11 +809,11 @@ class Command(CommandCase):
                 calls.write_text("")
                 p = subprocess.Popen([str(COMMAND), "run", kind, str(self.task)], cwd=self.clone, env=self.env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                self.assertTrue(self.wait_for(started.exists), "it did not start")
-                p.terminate()
+                self.assertTrue(self.wait_for(started.exists, 30), "it did not start")
+                p.send_signal(signal.SIGINT)
                 time.sleep(0.3)
-                p.terminate()      # while it cleans up
-                out, err = p.communicate(timeout=10)
+                p.send_signal(signal.SIGINT)      # while it cleans up
+                out, err = p.communicate(timeout=30)
                 self.assertEqual(p.returncode, 143)
                 sid = out.split()[2].rstrip(",")
                 self.assertIn(f"agent-box run {kind} <task file> --resume {sid}", err)
@@ -764,6 +824,408 @@ class Command(CommandCase):
                 self.assertEqual(len(self.meter_calls()), 2 * yields)
                 removed = re.findall(r"(?m)^rm --force --time 0 --ignore agent-box-podman-\d+$", calls.read_text())
                 self.assertEqual(len(removed), kind == "podman")
+
+    # ---------------------------------------------------------------- the record of a task, and what carries its box
+
+    GOES_ON = ('touch "$HOME/open"; for _ in {1..1200}; do [ ! -e "$HOME/close" ] || break; sleep 0.05; done\n'
+               """echo 'a warning' >&2; echo '{"result": "Done.", "is_error": false}'""")
+
+    @contextmanager
+    def another(self, *what):
+        """A project of its own for each case, with its boxes, and nothing of it left."""
+        case = type(self)(self._testMethodName)
+        with self.subTest(*what):
+            case.setUp()
+            try:
+                yield case
+            finally:
+                case.doCleanups()
+
+    def records(self):
+        return [json.loads(path.read_text()) for path in sorted((self.boxes / "runs").glob("*.json"))]
+
+    def listed(self, *args, cwd=None):
+        r = self.run_box("runs", "--json", *args, cwd=cwd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def started(self, *command, kind="srt", inside=GOES_ON, **popen):
+        """A box that goes on until `close`, whoever waits for it, and its record. Nothing of it is left after the test."""
+        self.task_boxes(inside)
+        self.addCleanup(self.end_all)
+        self.env["XDG_RUNTIME_DIR"] = str(self.tmp / "run")      # where a box that is killed leaves a folder
+        (self.tmp / "run").mkdir()
+        popen = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE} | popen
+        waiter = subprocess.Popen(command or [str(COMMAND), "run", kind, str(self.task)], cwd=self.clone, env=self.env, **popen)
+        self.addCleanup(lambda: [pipe.close() for pipe in (waiter.stdout, waiter.stderr) if pipe])
+        self.addCleanup(waiter.wait)
+        self.addCleanup(waiter.kill)
+        self.at = self.box.parent.parent / kind / "home"
+        self.assertTrue(self.wait_for((self.at / "open").exists, 30), "the box did not open")
+        [record] = self.records()
+        return waiter, record
+
+    def end_all(self):
+        for _ in range(100):
+            pids = self.running("")
+            for pid in pids:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+            if not pids:
+                return
+            time.sleep(0.05)
+
+    def close_box(self):
+        (self.at / "close").touch()
+
+    def is_free(self, kind="srt"):
+        lock = self.box.parent.parent / kind / "lock"
+        return subprocess.run(["flock", "-n", lock, "true"]).returncode == 0
+
+    @staticmethod
+    def below(pid):
+        """The process and those below it, as a program that ends a tree finds them."""
+        found, parents = [pid], {}
+        for proc in Path("/proc").glob("[0-9]*"):
+            with suppress(OSError):
+                parents[int(proc.name)] = int((proc / "stat").read_text().rpartition(")")[2].split()[1])
+        for one in found:
+            found += [child for child, parent in parents.items() if parent == one]
+        return found
+
+    def test_a_run_leaves_a_record(self):
+        for kind in ("srt", "podman"):
+            with self.another(kind) as case:
+                _, record = case.started(kind=kind, inside='grep SigIgn /proc/$$/status > "$HOME/ignored"\n' + self.GOES_ON)
+                [shown] = case.listed()
+                self.assertEqual(shown["state"], "running")
+                self.assertNotIn("ended", record)
+                self.assertEqual(record["version"], 1)
+                self.assertEqual([record[x] for x in ("kind", "folder", "task", "minutes")], [kind, str(case.clone), str(case.task), 60])
+                self.assertEqual(record["project"], str(case.box.parent.parent.relative_to(case.boxes)))
+                self.assertEqual(record["boot"], Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                self.assertLess(abs(time.time() - record["started"]), 120)
+                args, _ = case.given(kind)
+                self.assertEqual(args[args.index("--session-id") + 1], record["session"])
+                carrier = Path(f"/proc/{record['pid']}")
+                self.assertEqual((carrier / "stat").read_text().rpartition(")")[2].split()[19], record["procStart"])
+                self.assertIn(f"carry\0{kind}\0{record['id']}\0", (carrier / "cmdline").read_text())
+                self.assertEqual(int((case.at / "ignored").read_text().split()[1], 16) & 1, 0, "the box ignores SIGHUP")
+                case.close_box()
+                r = case.run_box("wait", record["id"])
+                self.assertEqual(r.returncode, 0, r.stderr)
+                [ended] = case.records()
+                self.assertEqual({x: ended[x] for x in record}, record)
+                self.assertEqual([ended[x] for x in ("how", "status", "box")], ["well", 0, 0])
+                self.assertLessEqual(ended["seconds"], ended["ended"] - ended["started"] + 1)
+                report = Path(ended["report"])
+                self.assertEqual(report.parent, case.boxes / "runs")
+                said = report.read_text()      # all of it, in the order in which a terminal shows it
+                self.assertRegex(said, rf"(?s)^== Session {record['session']}, .*\n== Run {record['id']}: .*\n    a warning\n== What .*\n"
+                                       rf"    Done\.\n== 0 min .*--resume {record['session']}\n$")
+                self.assertEqual(sorted(said.splitlines()), sorted((r.stdout + r.stderr).splitlines()))
+                self.assertEqual({path.stat().st_mode & 0o777 for path in report.parent.iterdir()}, {0o600})
+                self.assertEqual(sorted(path.suffix for path in report.parent.iterdir()), [".json", ".txt"])
+
+    def test_a_box_outlives_whoever_started_it(self):
+        """By group, by tree or by session, as a program ends what it left in the background; and as a terminal that is closed."""
+        def group(shell, _):
+            os.killpg(shell.pid, signal.SIGKILL)
+
+        def session(shell, _):
+            for proc in Path("/proc").glob("[0-9]*"):
+                with suppress(ProcessLookupError):
+                    if os.getsid(int(proc.name)) == shell.pid:
+                        os.kill(int(proc.name), signal.SIGKILL)
+
+        def tree(shell, _):
+            pids = self.below(shell.pid)
+            self.assertGreater(len(pids), 1)
+            for name in (signal.SIGTERM, signal.SIGKILL):
+                for pid in pids:
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, name)
+
+        def terminal(_, ends):
+            for end in ends:
+                os.close(end)
+
+        def told(shell, _):
+            for pid in self.below(shell.pid)[1:]:      # `agent-box run` alone
+                os.kill(pid, signal.SIGTERM)
+
+        for how in (group, session, tree, terminal, told):
+            with self.another(how.__name__) as case:
+                script = [str(COMMAND), "run", "srt", str(case.tmp / "a task.md")]
+                shell, ends, popen = ["bash", "-c", '"$@"; exit', "bash", *script], (), {"start_new_session": True}
+                if how is terminal:
+                    ends = os.openpty()
+                    shell, popen = ["setsid", "--ctty", "--wait", *shell], dict.fromkeys(("stdin", "stdout", "stderr"), ends[1])
+                waiter, record = case.started(*shell, **popen)
+                how(waiter, ends)
+                out, err = waiter.communicate(timeout=30)
+                self.assertTrue(case.wait_for(lambda: not case.running("lib/runs.py"), 30), "somebody still waits")
+                if how is not terminal:
+                    self.assertIn(f"agent-box wait {record['id']}\n", out.decode())
+                if how is told:
+                    self.assertEqual(waiter.returncode, 143)
+                    self.assertIn(f"the box goes on without this command. To wait for it again: agent-box wait {record['id']}", err.decode())
+                self.assertEqual(case.listed()[0]["state"], "running")
+                self.assertFalse(case.is_free())
+                self.assertTrue(case.running("/lib/bridge.py"))
+                # The next one waits, and hears the same as the first would have.
+                after = subprocess.Popen([str(COMMAND), "wait", record["id"]], cwd=case.tmp, env=case.env, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertIn(record["session"], after.stdout.readline())
+                self.assertIsNone(after.poll())
+                case.close_box()
+                out, err = after.communicate(timeout=30)
+                self.assertEqual((after.returncode, err), (0, "    a warning\n"))
+                self.assertIn("\n    Done.\n", out)
+                self.assertTrue(case.is_free())
+                self.assertEqual(case.running(""), [])
+
+    def test_a_wait_that_is_cut_leaves_the_box_as_it_is(self):
+        _, record = self.started()
+        for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(name):
+                other = subprocess.Popen([str(COMMAND), "wait", record["id"]], cwd=self.tmp, env=self.env, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertIn(record["session"], other.stdout.readline())
+                other.send_signal(name)
+                self.assertIn(f"agent-box wait {record['id']}", other.communicate(timeout=30)[1])
+                self.assertEqual(other.returncode, 128 + name)
+                self.assertEqual(self.listed()[0]["state"], "running")
+        with self.subTest("nohup"):
+            other = subprocess.Popen(["nohup", str(COMMAND), "wait", record["id"]], cwd=self.tmp, env=self.env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            other.stdout.readline()
+            other.send_signal(signal.SIGHUP)
+            self.close_box()
+            self.assertIn("    Done.\n", other.communicate(timeout=30)[0])
+
+    def test_ctrl_c_at_the_terminal_stops_the_box(self):
+        ends = os.openpty()
+        self.addCleanup(lambda: [os.close(end) for end in ends])
+        waiter, record = self.started("setsid", "--ctty", "--wait", str(COMMAND), "run", "srt", str(self.tmp / "a task.md"),
+                                      stdin=ends[1], stdout=ends[1], stderr=ends[1])
+        os.write(ends[0], b"\x03")
+        waiter.wait(30)
+        self.assertEqual(waiter.returncode, 143)
+        self.assertIn(f"agent-box run srt <task file> --resume {record['session']}", os.read(ends[0], 100_000).decode())
+        self.assertEqual([self.listed()[0][x] for x in ("state", "how", "status")], ["stopped", "stopped", 143])
+        self.assertEqual(self.running(""), [])
+
+    def test_a_run_is_stopped_from_another_place(self):
+        for kind in ("srt", "podman"):
+            with self.another(kind) as case:
+                waiter, record = case.started(kind=kind)
+                r = case.run_box("stop", record["id"], cwd=case.tmp)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"agent-box run {kind} <task file> --resume {record['session']}", r.stdout)
+                out, err = waiter.communicate(timeout=30)
+                self.assertEqual(waiter.returncode, 143)
+                self.assertEqual(case.running(""), [])
+                self.assertTrue(case.is_free(kind))
+                self.assertEqual(case.listed()[0]["state"], "stopped")
+                later = case.run_box("wait", record["id"])
+                self.assertEqual((later.returncode, later.stdout, later.stderr), (143, out.decode(), err.decode()))
+                r = case.run_box("stop", record["id"])
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertIn("does not go on: stopped", r.stderr)
+
+    def test_a_box_that_is_still_opening_can_be_stopped(self):
+        """Bash hears nothing while it waits for a git that does not answer."""
+        self.fake("reach", 'touch "$HOME/reached"; for _ in {1..1200}; do sleep 0.05; done')
+        self.git(self.clone, "config", "core.sshCommand", "reach")
+        self.git(self.clone, "config", "ssh.variant", "simple")
+        self.git(self.clone, "remote", "set-url", "origin", "host:owner/project.git")
+        self.task_boxes("exit 0")
+        self.addCleanup(self.end_all)
+        waiter = subprocess.Popen([str(COMMAND), "run", "srt", str(self.task)], cwd=self.clone, env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiter.wait)
+        self.addCleanup(waiter.kill)
+        self.assertTrue(self.wait_for((self.home / "reached").exists, 30))
+        [record] = self.records()
+        r = self.run_box("stop", record["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(waiter.wait(30), 143)
+        self.assertEqual(self.running(""), [])
+
+    def test_a_signal_for_the_group_never_reaches_the_bridge(self):
+        """It may be renewing the login, which one cut in the middle would lose."""
+        _, record = self.started()
+        [bridge_pid] = self.running("/lib/bridge.py")
+        self.assertEqual(os.getpgid(record["pid"]), record["pid"])
+        self.assertNotEqual(os.getpgid(bridge_pid), record["pid"])
+
+    def test_a_process_that_is_not_the_one_of_the_record_is_left_alone(self):
+        waiter, record = self.started()
+        path = self.boxes / "runs" / f"{record['id']}.json"
+        for changes in ({"procStart": "1"}, {"boot": "another"}):
+            with self.subTest(changes):
+                path.write_text(json.dumps(record | changes))
+                self.assertEqual(self.listed()[0]["state"], "died")
+                r = self.run_box("stop", record["id"])
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("does not go on: died", r.stderr)
+                r = self.run_box("wait", record["id"])
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("the machine was restarted" if "boot" in changes else "its process was killed", r.stderr)
+                self.assertTrue(self.running("/bin/inside"))
+        path.write_text(json.dumps(record))
+        self.close_box()
+        self.assertEqual(waiter.wait(30), 0)
+
+    def test_a_run_whose_process_was_killed_died(self):
+        waiter, record = self.started()
+        os.kill(record["pid"], signal.SIGKILL)
+        out, err = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 1)
+        self.assertIn(f"the run {record['id']} died (its process was killed)", err.decode())
+        self.assertIn(f"agent-box run srt <task file> --resume {record['session']}", err.decode())
+        [shown] = self.listed()
+        self.assertEqual((shown["state"], "seconds" in shown), ("died", False))
+        r = self.run_box("wait", record["id"])
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, out.decode(), err.decode()))
+
+    def test_waiting_for_a_run_that_is_over_says_the_same(self):
+        answer = self.tmp / "answer"
+        self.task_boxes(f'. "{answer}"')
+        self.fake("timeout", 'shift 3; exec /usr/bin/timeout -k 1 1 "$@"')
+        for script, state, how, status in (
+                ("""echo no >&2; echo '{"result": "ok", "is_error": false}'""", "ended", "well", 0),
+                ("""echo '{"result": "You have hit your limit", "is_error": true}'; exit 3""", "failed", "error", 1),
+                ("exit 0", "failed", "silent", 1), ("sleep 5", "failed", "time", 1), ("trap '' TERM; sleep 5", "failed", "killed", 1)):
+            with self.subTest(script):
+                answer.write_text(script)
+                first = self.run_box("run", "srt", str(self.task))
+                [record, *_] = self.listed()
+                self.assertEqual([record[x] for x in ("state", "how", "status")], [state, how, status])
+                self.assertEqual(first.returncode, status)
+                for _ in range(2):
+                    r = self.run_box("wait", record["id"], cwd=self.tmp)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (first.returncode, first.stdout, first.stderr))
+                if status:      # what it ended with comes last, also in the file
+                    self.assertEqual(Path(record["report"]).read_text().splitlines()[-1], first.stderr.splitlines()[-1])
+        with self.subTest("one that could not open"):
+            (self.bin / "rg").unlink()
+            self.env["PATH"] = str(self.bin)
+            for name in ("bash", "env", "cat", "dirname", "readlink", "uname", "mkdir", "git", "python3", "timeout", "setsid", "jq", "flock", "head", "tail"):
+                with suppress(FileExistsError):
+                    (self.bin / name).symlink_to(shutil.which(name))
+            first = self.run_box("run", "srt", str(self.task))
+            self.assertEqual((first.returncode, self.listed()[0]["how"]), (1, "error"))
+            self.assertIn("needs rg, which is not installed", first.stderr)
+            self.assertNotIn("branches", self.listed()[0])
+            self.assertEqual(self.run_box("wait", self.listed()[0]["id"]).stderr, first.stderr)
+
+    def test_a_record_names_the_branches_that_the_run_made_or_moved(self):
+        answer = self.tmp / "answer"
+        self.task_boxes(f'. "{answer}"; ' + """echo '{"result": "ok", "is_error": false}'""")
+        commit = ('git -c user.name=C -c user.email=c@example.com commit -q --allow-empty -m x >&2')
+        made = []
+        for script, branches in ((f"git switch -q -c fix/one; {commit}", ["fix/one"]), ("git branch -q two; git pack-refs --all", ["two"]),
+                                 (f"git switch -q fix/one; {commit}; git pack-refs --all; {commit}", ["fix/one"]), ("true", [])):
+            answer.write_text(script)
+            r = self.run_box("run", "srt", str(self.task))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            made.append(self.listed()[0]["branches"])
+            self.assertEqual(sorted(made[-1]), branches)
+        self.assertEqual(made[2]["fix/one"], self.git(self.box, "rev-parse", "fix/one"))
+
+    def test_an_id_is_checked_before_it_is_a_path(self):
+        folder = self.boxes / "runs"
+        folder.mkdir(parents=True)
+        for path in (folder.parent / "x.json", folder / "x.json"):
+            path.write_text("{}")
+        for verb, run in product(("wait", "stop"), ("../x", "x", "", "20270101-000000-abcdef\n", "20270101-000000-ABCDEF", "-h")):
+            with self.subTest(verb, run=run):
+                r = self.run_box(verb, run, cwd=self.tmp)
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertIn("is not the id of a run", r.stderr)
+        self.assertIn("there is no run 20270101-000000-abcdef", self.run_box("wait", "20270101-000000-abcdef").stderr)
+        self.assertIn("which run?", self.run_box("wait").stderr)
+        self.assertIn("does not know --every", self.run_box("runs", "--every").stderr)
+
+    def write_record(self, run, days=0, **changes):
+        """A run that is over, of another project, unless the changes say otherwise."""
+        record = {"version": 1, "id": run, "kind": "srt", "project": "host/a/b", "folder": "/a", "task": "/t", "session": SID, "minutes": 60,
+                  "started": time.time() - days * 86400, "pid": 4_000_000, "procStart": "1", "boot": "b", "ended": 1, "seconds": 65, "how": "well",
+                  "status": 0, "box": 0, "report": "r", "streams": []} | changes
+        folder = self.boxes / "runs"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{run}.json").write_text(json.dumps({k: v for k, v in record.items() if v is not None}))
+        (folder / f"{run}.txt").write_text("report")
+        return record
+
+    def test_runs_are_listed_the_newest_first_and_those_of_all_the_projects_apart(self):
+        self.assertIn("no runs of ", self.run_box("runs").stdout)
+        self.assertEqual(self.listed("--all"), [])
+        here = str(self.box.parent.parent.relative_to(self.boxes))
+        self.write_record("20270101-000000-000001", 2, project=here, task="/a\x1b[2Jb")
+        self.write_record("20270101-000000-000002", 1, how="time", status=1)
+        self.write_record("20270101-000000-000003", 3, project=here, ended=None)
+        for run, text in {"4": "{", "5": "[]", "6": "", "7": json.dumps({"version": 2, "id": "20270101-000000-000007"}), "8": "[" * 100_000}.items():
+            (self.boxes / f"runs/20270101-000000-00000{run}.json").write_text(text)
+        self.assertEqual([(x["id"][-1], x["state"]) for x in self.listed()], [("1", "ended"), ("3", "died")])
+        self.assertEqual([(x["id"][-1], x["state"]) for x in self.listed("--all", cwd=self.tmp)], [("2", "failed"), ("1", "ended"), ("3", "died")])
+        lines = self.run_box("runs").stdout.splitlines()
+        self.assertEqual([line.split()[0] for line in lines], ["RUN", "20270101-000000-000001", "20270101-000000-000003"])
+        for word in ("srt", "ended", "1 min 5 s", SID, "/a<U+001B>[2Jb"):
+            self.assertIn(word, lines[1])
+        self.assertIn("host/a/b", self.run_box("runs", "--all").stdout)
+        self.assertIn("another version", self.run_box("wait", "20270101-000000-000007").stderr)
+
+    def test_a_new_run_takes_the_old_ones_away_and_never_one_that_goes_on(self):
+        self.task_boxes("""echo '{"result": "ok", "is_error": false}'""")
+        folder = self.boxes / "runs"
+        me = {"pid": os.getpid(), "procStart": Path("/proc/self/stat").read_text().rpartition(")")[2].split()[19],
+              "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "ended": None}
+        self.write_record("20260101-000000-00000a", 31)
+        self.write_record("20260101-000000-00000b", 31, ended=None)
+        self.write_record("20260101-000000-00000c", 40, **me)
+        self.write_record("20260101-000000-00000d", 29)
+        self.write_record("20260101-000000-00000e", 400, version=2)
+        (folder / "20260101-000000-00000f.json").write_text("{")
+        for name, days in (("20260101-000000-0000aa.out", 31), (".20260101-000000-0000ab.json.1234", 31), ("20260101-000000-0000ac.out", 1), ("notes", 99)):
+            (folder / name).touch()
+            os.utime(folder / name, (time.time() - days * 86400,) * 2)
+        self.assertEqual(self.run_box("run", "srt", str(self.task)).returncode, 0)
+        new = self.listed()[0]["id"]
+        left = {f"20260101-000000-00000{x}.{end}" for x in "cde" for end in ("json", "txt")} | {f"{new}.json", f"{new}.txt"}
+        self.assertEqual({path.name for path in folder.iterdir()}, left | {"20260101-000000-00000f.json", "20260101-000000-0000ac.out", "notes"})
+        for i in range(210):
+            self.write_record(f"20270101-000000-{i:06x}", 1 + i / 1000)
+        self.assertEqual(self.run_box("run", "srt", str(self.task)).returncode, 0)
+        left = [x["id"] for x in self.listed("--all")]
+        self.assertEqual(len(left), 202)      # the 200 newest that there were, the new one, and the one that goes on
+        self.assertIn("20260101-000000-00000c", left)
+        self.assertNotIn(f"20270101-000000-{209:06x}", left)
+
+    def test_no_box_can_write_where_the_records_are(self):
+        self.task_boxes("""echo '{"result": "ok", "is_error": false}'""")
+        for kind in ("srt", "podman"):
+            self.assertEqual(self.run_box("run", kind, str(self.task)).returncode, 0)
+        settings = json.loads((self.box.parent / "srt.json").read_text())["filesystem"]
+        flags = (self.tmp / "flags").read_text().split("\0")
+        mounts = [flags[i + 1] for i, flag in enumerate(flags) if flag == "-v"]
+        writable = [x["path"] for x in settings["allowWrite"]] + [x.split(":")[0] for x in mounts if not x.endswith(":ro")]
+        self.assertEqual(len(writable), 12)
+        [folder] = {Path(x["report"]).resolve().parent for x in self.listed()}
+        for path in map(Path, writable):
+            self.assertFalse(folder.is_relative_to(path.resolve()) or path.resolve().is_relative_to(folder), path)
+
+    def test_an_update_of_the_plugin_does_not_touch_a_run_that_goes_on(self):
+        copy = self.tmp / "plugin"
+        shutil.copytree(PLUGIN, copy)
+        waiter, record = self.started(str(copy / "bin/agent-box"), "run", "srt", str(self.tmp / "a task.md"))
+        shutil.rmtree(copy)
+        self.close_box()
+        out, err = waiter.communicate(timeout=30)
+        self.assertEqual((waiter.returncode, err), (0, b"    a warning\n"))
+        self.assertEqual(self.run_box("wait", record["id"]).stdout, out.decode())
 
     def meter(self, there=True, old=False):
         """A `claude-meter` that writes down its calls and becomes the command. It starts in a shell, as the real one,
@@ -1364,9 +1826,9 @@ os.execvp(sys.argv[3], sys.argv[3:])
                 os.kill(pid, 9)
         self.wait_for(lambda: not left())
 
-    def wait_for(self, done):
-        """Whether it is so within 5 seconds."""
-        end = time.monotonic() + 5
+    def wait_for(self, done, seconds=5):
+        """Whether it is so within that time."""
+        end = time.monotonic() + seconds
         while not done() and time.monotonic() < end:
             time.sleep(0.05)
         return done()

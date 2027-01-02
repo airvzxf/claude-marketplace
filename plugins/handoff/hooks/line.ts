@@ -12,8 +12,11 @@ import type { Ended } from '../types'
 // rules, and `register.ts` what a session does with them. Each session writes only its own two files, always whole: to another name
 // first, and then moved. An error in here is for the caller, which goes on as without turns.
 
+/** The notices of background tasks that did not enter, until somebody is told; undefined until what the engine kept is read. */
+export type Notices = { ended?: Ended }
+
 /** What a session keeps of the line. */
-export type Line = {
+export type Line = Notices & {
   points: number
   /** The pause before the next session starts. */
   delayMs: number
@@ -39,8 +42,6 @@ export type Line = {
   loaded?: object
   /** The last turn when its line was said, while it waits for its turn. */
   said?: { turn: unknown }
-  /** The notices of background tasks that did not enter, until somebody is told; undefined until what the engine kept is read. */
-  ended?: Ended
   /** The end of the last work on the files, which is done one by one. */
   last: Promise<unknown>
   awake?: Awake
@@ -279,35 +280,35 @@ export async function watchStart ($: EngineInterface, line: Line, path: string):
 }
 
 /** The notices that nobody was told of yet: in a new copy of the plugin, the ones that the engine kept with the conversation. */
-export async function endedOf ($: EngineInterface, line: Line): Promise<Ended> {
-  if (!line.ended) {
+export async function endedOf ($: EngineInterface, notices: Notices): Promise<Ended> {
+  if (!notices.ended) {
     let kept = NO_ENDED
     try {
       kept = endedIn((await $.state.get({ plugin: 'handoff', key: 'ended' })).value)
     } catch { /* as if nothing was kept */ }
-    line.ended ??= kept // one may have come meanwhile
+    notices.ended ??= kept // one may have come meanwhile
   }
-  return line.ended
+  return notices.ended
 }
 
 /** Keeps them with the conversation, for a reload of the plugin; when that fails, this copy still has them. */
-export async function keepEnded ($: EngineInterface, line: Line): Promise<void> {
+export async function keepEnded ($: EngineInterface, notices: Notices): Promise<void> {
   try {
-    await $.state.set({ plugin: 'handoff', key: 'ended' }, line.ended ?? NO_ENDED, { lasts: 'transcript' })
+    await $.state.set({ plugin: 'handoff', key: 'ended' }, notices.ended ?? NO_ENDED, { lasts: 'transcript' })
   } catch { /* they are told all the same, unless the plugin is loaded again */ }
 }
 
 /** One more that did not enter. */
-export async function noteEnded ($: EngineInterface, line: Line, notice: string): Promise<void> {
-  await endedOf($, line)
-  line.ended = withEnded(line.ended ?? NO_ENDED, notice)
-  await keepEnded($, line)
+export async function noteEnded ($: EngineInterface, notices: Notices, notice: string): Promise<void> {
+  await endedOf($, notices)
+  notices.ended = withEnded(notices.ended ?? NO_ENDED, notice)
+  await keepEnded($, notices)
 }
 
 /** Another conversation has this terminal, and begins with what the engine kept with it: the notices of the one before go on to it. */
-export async function carryEnded ($: EngineInterface, line: Line): Promise<void> {
-  if (line.ended?.last.length) await keepEnded($, line)
-  else line.ended = undefined
+export async function carryEnded ($: EngineInterface, notices: Notices): Promise<void> {
+  if (notices.ended?.last.length) await keepEnded($, notices)
+  else notices.ended = undefined
 }
 
 /**

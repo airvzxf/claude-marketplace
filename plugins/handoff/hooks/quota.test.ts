@@ -144,8 +144,8 @@ test('the notes for the model', () => {
   expect(quotaNote(spent, false, false)).toBe('[quota-guard] The 5-hour limit is 86% used, past the 85% where this session has to close while there is ' +
     'enough left for all (5 sessions open here); it resets in 2 h 5 min (2026-12-05T14:05:00.000Z). Start nothing new. Take the step in ' +
     'progress to a clean point, commit it if you are allowed to, and run the handoff skill without asking. Do not wait for a CI run: stop the ' +
-    'command that watches it, and name the run in the handoff, as the first thing to check. A box you are running gets this note too and ends ' +
-    `soon: wait for it. ${LEAVE_IT}An explicit user instruction to go on in this session overrides this note.`)
+    'command that watches it, and name the run in the handoff, as the first thing to check. A box you are running goes on by itself: do not ' +
+    `wait for it nor stop it, and name its run there too (\`agent-box wait <run id>\`). ${LEAVE_IT}An explicit user instruction to go on in this session overrides this note.`)
   const boxed = quotaNote(spent, true, false)
   expect(boxed).toContain('commit what is done on the branch, and end with a report of what is left.')
   expect(boxed).not.toContain('handoff')

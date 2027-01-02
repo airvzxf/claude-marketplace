@@ -10,7 +10,8 @@ import {
   personNote, projectSlug, resumeWords, riseOf, startNote, startPersonNote, titleOf
 } from './guard'
 import {
-  carryEnded, endedOf, fail, hear, hearOver, isBehind, keepEnded, leave, type Line, lookAtLine, newLine, noteEnded, put, stepAside, usageKnown, wake, watchStart
+  carryEnded, endedOf, fail, hear, hearOver, isBehind, keepEnded, leave, type Line, lookAtLine, newLine, noteEnded, type Notices, put, stepAside,
+  usageKnown, wake, watchStart
 } from './line'
 import { droppedNote, droppedQuestions } from './questions'
 import {
@@ -21,7 +22,9 @@ import {
   closingAt, compacted, endRows, isAllRead, isResumeRun, loadedOf, NO_STEPS, questionsForLater, reportIn, seenAt, type Shown, startOf, startRows,
   statsOf, stepAt, stepName, type Steps
 } from './report'
-import { ACTS, type Decision, decide, type Facts, isAfterLimit, isClosed, isNotice, isPerson, lookNote, skipsLook, type Turn } from './rotate'
+import {
+  ACTS, type Decision, decide, type Facts, isAfterLimit, isBoxRun, isClosed, isNotice, isNoticeOf, isPerson, lookNote, skipsLook, type Turn
+} from './rotate'
 import { configPaths, lookAtSessions } from './sessions'
 import { type Look, lookAt, NO_START, pageOf, sizeOf, startIn } from './start'
 import {
@@ -59,6 +62,7 @@ import type { Report, Start } from '../types'
 // With `takeTurns`, the sessions of the machine do not start all at once when there is usage again: each one waits for its turn in
 // a line, which is a folder with one file for each session; `turns.ts` holds the rules, and `line.ts` the files. What ends in the
 // background of a session that closed does not wake it: whoever goes on is told. Any error in that leaves things as without it.
+// Without it, that holds for the runs of `agent-box`, which outlive the session, when it closed for the usage.
 //
 // The session reports, on unless `showReport` is off: once the session has read the handoff that it resumed, and once it has
 // written its own, the person sees what its context is made of, and the model never does; `report.ts` holds the rules. They use
@@ -170,6 +174,10 @@ export type Alone = {
   idle?: { isDecided?: boolean; pause?: { cancel: () => void } }
   lastEditAt?: number
   background: number
+  /** The ids of the runs of `agent-box` that were at work when a turn last ended. */
+  boxes: readonly string[]
+  /** Without `takeTurns`, whether the next session is to start by itself while those go on, as this one closed for the usage. */
+  isBoxLeft?: boolean
   rotations: number
   previousStep?: string
   /** Whether the last thing decided about a handoff was a stop for the person to check in. */
@@ -220,6 +228,7 @@ export const register: Register = (on, options) => {
     delayMs: Math.max(0, limit(options?.autoDelaySeconds, 10)) * 1000,
     moves: 0,
     background: 0,
+    boxes: [],
     rotations: 0
   }
   const quota: QuotaGuard = {
@@ -234,6 +243,7 @@ export const register: Register = (on, options) => {
   }
   const line = options?.takeTurns === true && alone.enabled && quota.points > 0 ? newLine(quota.points, alone.delayMs) : undefined
   alone.line = quota.line = line
+  const notices: Notices | undefined = line ?? (alone.enabled && quota.points > 0 ? {} : undefined)
   const useBoxes = options?.useAgentBox === true
   const useBook = options?.factBook === true
   const gate = newGate()
@@ -314,6 +324,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (e.agent_id) return result
     alone.background = e.background_tasks?.length ?? 0
+    alone.boxes = (e.background_tasks ?? []).filter(isBoxRun).map(({ id }) => id)
     const usage = await $.session.usage()
     const m = await measure($, guard, e, usage.context.tokens)
     if (m && m.level > 0 && m.seen.person < m.level) {
@@ -342,9 +353,10 @@ export const register: Register = (on, options) => {
     const previous = lastSession !== e.session_id ? lastSession : undefined
     lastSession = e.session_id
     if (line) wake($, line)
-    if (line && !e.agent_id) await carryEnded($, line)
+    if (notices && !e.agent_id) await carryEnded($, notices)
     if (previous && !e.agent_id) { // another session took this terminal
       endHold(alone)
+      alone.isBoxLeft = false // `rotate` takes it up again
       if (!line?.isStarting) leave(line)
       alone.turn = undefined
       // A fork goes on with the conversation, under an id that claimed nothing: only this gate still has its facts.
@@ -395,14 +407,15 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     const { turn } = alone
     if (alone.enabled && isAfterLimit(e.origin.kind, e.text) && await takeOver($, alone, quota)) return { drop: NOT_HERE }
-    if (line && e.origin.kind === 'task-notification' && await isWaiting($, alone, quota, line)) {
-      await noteEnded($, line, e.text)
+    const isForNext = notices && e.origin.kind === 'task-notification' && (line !== undefined || isNoticeOf(alone.boxes, e.text))
+    if (isForNext && await isWaiting($, alone, quota)) {
+      await noteEnded($, notices, e.text)
       try {
         await $.ui.log(endedLine(e.text), { to: 'transcript' })
       } catch { /* whoever goes on is told all the same */ }
       return { drop: KEPT }
     }
-    const enter = () => line && !isNotice(e.origin.kind, e.isMeta) ? tellEnded($, line, e, next) : next(e)
+    const enter = () => notices && !isNotice(e.origin.kind, e.isMeta) ? tellEnded($, notices, e, next) : next(e)
     gate.isPerson = isPerson(e.origin.kind) // not before: another prompt may come while that is decided
     if (alone.turn !== turn) return enter() // one did, or its turn began: this one enters behind it, and takes nothing of it away
     if (isPerson(e.origin.kind)) {
@@ -434,7 +447,7 @@ export const register: Register = (on, options) => {
       } else moveOn(alone)
       const startedAt = await $.clock.now()
       // Background work that the turn before left alive went on after its handoff, and nobody was told yet. One that waits did not mind it.
-      const hasActed = alone.background > 0 && line?.since === undefined
+      const hasActed = alone.background > 0 && line?.since === undefined && !alone.isBoxLeft
       alone.turn = isAutomatic ? { startedAt, isNotice: true, before: alone.turn, hasActed } : { startedAt }
       alone.background = 0
     }
@@ -455,14 +468,14 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  if (line) {
+  if (notices) {
     on('session.end', async ($, e, next) => {
-      if (!line.isStarting) { // else the next one is being loaded in its place
+      if (line && !line.isStarting) { // else the next one is being loaded in its place
         endHold(alone)
         leave(line, true)
         await line.last
       }
-      await endedOf($, line) // a /clear begins without what was kept
+      await endedOf($, notices) // a /clear begins without what was kept
       return next(e)
     })
   }
@@ -1046,6 +1059,7 @@ async function factsNow ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     turn: alone.turn,
     lastEditAt: alone.lastEditAt,
     background: alone.background,
+    areBoxes: alone.boxes.length === alone.background,
     draft: (await $.prompt.read()).text,
     rotations: alone.rotations,
     maxRotations: alone.max,
@@ -1053,7 +1067,7 @@ async function factsNow ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
     quota: now,
     isWarned: marks.some(mark => mark.session === session && mark.isTold),
     told: toldOf(marks, session, await readLogin($, quota), await $.clock.now()),
-    ...alone.line ? { hasTurns: true, isForUsage: alone.line.isForUsage } : {}
+    ...alone.line ? { hasTurns: true, isForUsage: alone.line.isForUsage } : { isForUsage: alone.isBoxLeft === true }
   }
 }
 
@@ -1071,13 +1085,14 @@ async function consider ($: EngineInterface, alone: Alone, quota: QuotaGuard): P
   const first = await decision($, alone, quota)
   if (alone.idle !== idle || idle.isDecided) return // a prompt or a turn came in between, or another look
   endHold(alone)
-  if (first.action === 'none') return leave(alone.line)
+  if (first.action === 'none') return leaveAll(alone)
   idle.isDecided = true
   const now = alone.line && first.action === 'rotate' ? await askTurn($, alone, quota, alone.line, idle, first) : first
   if (alone.idle !== idle) return
-  if (now.action === 'none') return leave(alone.line)
+  if (now.action === 'none') return leaveAll(alone)
   alone.isCheckIn = now.action === 'stop' && now.isCheckIn
   if (now.action === 'stop') return tell($, alone, now)
+  alone.isBoxLeft ||= !alone.line && alone.background > 0 // with anything else in the background, `decide` stops
   if (now.action === 'hold') return hold($, alone, quota, now)
   if (now.action === 'wait') return waitTurn($, alone, quota, alone.line!, now.path)
   const seconds = Math.round(alone.delayMs / 1000)
@@ -1181,10 +1196,10 @@ async function lookAtTurn ($: EngineInterface, alone: Alone, quota: QuotaGuard, 
 const KEPT = 'kept for the next session'
 
 /** Whether this session closed and the next one is to start by itself, so what ends in the background is for that one. */
-async function isWaiting ($: EngineInterface, alone: Alone, quota: QuotaGuard, line: Line): Promise<boolean> {
-  const { moves } = alone
+async function isWaiting ($: EngineInterface, alone: Alone, quota: QuotaGuard): Promise<boolean> {
+  const { moves, line } = alone
   const facts = await factsNow($, alone, quota).catch(() => undefined)
-  if (line.since !== undefined || line.isStarting) return true // also when that was decided meanwhile
+  if (alone.isBoxLeft || line?.since !== undefined || line?.isStarting) return true // also when that was decided meanwhile
   // It closed for the usage, and nobody decided on that yet: the notice was already there when its turn ended.
   if (!facts || alone.moves !== moves || !(facts.isWarned || facts.quota?.level === 2) || !isClosed(facts)) return false
   const { action } = decide(facts)
@@ -1193,19 +1208,19 @@ async function isWaiting ($: EngineInterface, alone: Alone, quota: QuotaGuard, l
 
 /** Lets a prompt enter with what ended in the background meanwhile; when it does not enter, the next one brings it. */
 async function tellEnded<E extends { context?: readonly string[] }, R extends { drop?: string }> (
-  $: EngineInterface, line: Line, e: E, next: (e: E) => Promise<R>
+  $: EngineInterface, notices: Notices, e: E, next: (e: E) => Promise<R>
 ): Promise<R> {
-  await endedOf($, line)
-  const told = line.ended ?? NO_ENDED
-  line.ended = NO_ENDED // of two prompts at once, one brings it
+  await endedOf($, notices)
+  const told = notices.ended ?? NO_ENDED
+  notices.ended = NO_ENDED // of two prompts at once, one brings it
   let isTold = false
   try {
     const result = await next(told.last.length ? { ...e, context: [...(e.context ?? []), endedNote(told)] } : e)
     isTold = result.drop === undefined
     return result
   } finally {
-    if (!isTold) line.ended = joinEnded(told, line.ended)
-    if (told.last.length) await keepEnded($, line)
+    if (!isTold) notices.ended = joinEnded(told, notices.ended ?? NO_ENDED) // another session may have begun meanwhile
+    if (told.last.length) await keepEnded($, notices)
   }
 }
 
@@ -1258,6 +1273,12 @@ function moveOn (alone: Alone): void {
   alone.moves++
   endIdle(alone)
   endHold(alone)
+  leaveAll(alone)
+}
+
+/** Nobody goes on from here by itself: the place in the line is free, and what ends in the background is for this session. */
+function leaveAll (alone: Alone): void {
+  alone.isBoxLeft = false
   leave(alone.line)
 }
 
@@ -1266,7 +1287,7 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
   const { line } = alone
   const now = await decision($, alone, quota)
   if (alone.idle !== idle) return // a prompt or a turn came in between
-  if (now.action === 'none') return leave(line)
+  if (now.action === 'none') return leaveAll(alone)
   alone.isCheckIn = now.action === 'stop' && now.isCheckIn
   if (now.action === 'stop') return tell($, alone, now)
   if (now.action === 'hold') return hold($, alone, quota, now)
@@ -1275,6 +1296,7 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
     return consider($, alone, quota)
   }
   if (line) line.isStarting = true
+  const { isBoxLeft } = alone
   const loaded = await $.session.load({ messages: [] }).catch(err => {
     if (alone.idle === idle) throw err
   })
@@ -1284,6 +1306,7 @@ async function rotate ($: EngineInterface, alone: Alone, quota: QuotaGuard, idle
     return
   }
   if (loaded.skip !== undefined) return tell($, alone, { path: now.path, reason: loaded.skip })
+  alone.isBoxLeft = isBoxLeft // until the first prompt of that session, what ends is for it
   alone.rotations++
   alone.previousStep = now.step
   alone.lastEditAt = undefined
@@ -1372,6 +1395,7 @@ export async function resume ($: Pick<EngineInterface, 'clock' | 'command' | 'pr
 /** Tells the person why the work waits for them, and from then on it does; a notification too when it was going on alone. */
 async function tell ($: Pick<EngineInterface, 'ui'>, alone: Alone, why: { path: string; reason: string; isLimit?: true }): Promise<void> {
   endHold(alone)
+  alone.isBoxLeft = false
   if (alone.line) alone.line.isStarting = false
   leave(alone.line, true)
   if (alone.turn) alone.turn.told = why.isLimit ? 'limit' : 'other'

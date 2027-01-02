@@ -30,6 +30,8 @@ export type Facts = {
   lastEditAt?: number
   /** Background work still alive when the turn stopped. */
   background: number
+  /** Whether all of that is runs of `agent-box`, which go on by themselves. */
+  areBoxes?: boolean
   /** The text in the prompt box. */
   draft: string
   /** Sessions this process started alone since the person last wrote. */
@@ -45,7 +47,7 @@ export type Facts = {
   told?: Limit
   /** Whether the sessions take turns to start. */
   hasTurns?: boolean
-  /** Whether it closed for the usage, as it already waited for it or was to ask for its turn. */
+  /** Whether it closed for the usage, as it already waited for it or was to ask for its turn; without turns, only with `areBoxes`. */
   isForUsage?: boolean
 }
 
@@ -182,8 +184,9 @@ export function decide (f: Facts): Decision {
   if (isOutdated) return stop('work was done after the handoff was written')
   if (f.lastEditAt !== undefined && f.lastEditAt > handoff.mtimeMs) return stop('files changed after the handoff was written')
   const isSpent = f.quota?.level === 2
-  // With turns, a session that closes for the usage does not wait for what it left in the background: the next one is told when that ends.
-  if (f.background > 0 && !(f.hasTurns && (isSpent || f.isWarned || f.isForUsage))) return stop(`${f.background} background task(s) still running`)
+  // A session that closes for the usage does not wait for a box that it left at work or, with turns, for anything in the background: the
+  // next one is told when that ends.
+  if (f.background > 0 && !((f.hasTurns || f.areBoxes) && (isSpent || f.isWarned || f.isForUsage))) return stop(`${f.background} background task(s) still running`)
   const isSame = step === f.previousStep
   // A session that closed for the usage, or took only what fitted in it, may have done nothing of its step: that is no loop.
   if (isSame && !isSpent && !f.isWarned && !isCut) return stop('the next step is the same as in the previous handoff', true)
@@ -194,6 +197,24 @@ export function decide (f: Facts): Decision {
   if (limit?.window.resetsAt !== undefined) return { action: 'hold', path: handoff.path, quota: limit }
   if (limit || isCut) return { ...stop(limit ? `the ${usedOf(limit)}` : ending), isLimit: true }
   return { action: 'rotate', path: handoff.path, step, ...f.hasTurns && (f.isWarned || turn.isCut) ? { isAsker: true } : {} }
+}
+
+/** A word of a shell command, with what it has in quotes, and where its output goes: nothing in them runs another command. */
+const WORD = /(?:'[^']*'|"(?:[^"\\`$]|\\.|\$(?!\())*"|\\.|\$(?!\()|[^\s'"\\;&|<>()`$])+/.source
+const OUTPUT = `(?:\\d?>{1,2}(?:&\\d|[ \\t]*${WORD})|&>{1,2}[ \\t]*${WORD})`
+/** A command that only gives a task to a box, or waits for one, maybe from another folder: with anything else beside it, it is a doubt. */
+const BOX_RUN = new RegExp(`^\\s*(?:cd[ \\t]+${WORD}[ \\t]*&&\\s*)?(${WORD})[ \\t]+(?:run|wait)(?:[ \\t]+(?:${WORD}|${OUTPUT}))+\\s*$`)
+
+/** Whether a background task is a run of `agent-box`, which outlives the session, as the engine tells of it: a long command comes cut. */
+export function isBoxRun ({ type, command }: { type?: string; command?: string }): boolean {
+  const word = type === 'shell' && command !== undefined && !/\.\.\. \[\+\d+ chars\]$/.test(command) ? BOX_RUN.exec(command)?.[1] : undefined
+  return word !== undefined && /(?:^|\/)agent-box$/.test(word.replace(/['"\\]/g, ''))
+}
+
+/** Whether a notice is only of these background tasks. */
+export function isNoticeOf (tasks: readonly string[], notice: string): boolean {
+  const ids = [...notice.matchAll(/<task-id>([^<]*)<\/task-id>/g)].map(([, id = '']) => id)
+  return ids.length > 0 && ids.every(id => tasks.includes(id))
 }
 
 /** The origins of a prompt that a person wrote, here or from another device. */

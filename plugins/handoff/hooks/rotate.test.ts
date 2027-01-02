@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Quota } from './quota'
-import { continueAlone, decide, type Facts, isAfterLimit, isClosed, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
+import { continueAlone, decide, type Facts, isAfterLimit, isBoxRun, isClosed, isNoticeOf, looksFirst, offGoal, skipsLook, type Turn } from './rotate'
 
 const text = (alone = 'yes', step = 'Task 3: add slugify.') =>
   `# Ship it\n\n- Date: today\n- Continue alone: ${alone}\n\n## Open questions\nNone\n\n## Next step\n${step}\n\n## Pitfalls\n- none\n`
@@ -189,6 +189,41 @@ test('with turns, a session that was told of the usage, or that a limit cut, alw
   const cut = { turn: { startedAt: 100, reason: 'answer', isCut: true } } // as once that limit is over
   expect([asks({ hasTurns: true }), asks({ hasTurns: true, isWarned: true }), asks({ hasTurns: true, ...cut })]).toEqual([false, true, true])
   expect([asks({ isWarned: true }), asks(cut)]).toEqual([false, false])
+})
+
+test('without turns, only runs of `agent-box` do not stop a session that closes for the usage', () => {
+  const alive = (over: Partial<Facts>) => reason(facts({ background: 2, areBoxes: true, ...over }))
+  const spent = { window: { kind: 'five_hour', percent: 97, resetsAt: 900 }, level: 2, closeAt: 90, pace: 1, sessions: 1, at: 300 } as const
+  for (const over of [{ isWarned: true }, { quota: spent }, { isForUsage: true }]) {
+    expect([over, alive(over)]).toEqual([over, 'quota' in over ? 'hold' : 'rotate'])
+    expect([over, alive({ ...over, areBoxes: false })]).toEqual([over, '2 background task(s) still running'])
+  }
+  expect(alive({})).toBe('2 background task(s) still running')
+})
+
+test('a run of `agent-box` is told by its whole command, and anything else beside it is a doubt', () => {
+  const isBox = (command: string, type = 'shell') => isBoxRun({ type, command })
+  for (const command of [
+    'agent-box run srt /tmp/task.md', 'agent-box wait 20270101-120000-abcdef', ' agent-box run podman "/tmp/a; b.md" --minutes 90 --resume x\n',
+    "cd '/work/my app' && agent-box run srt task.md", '"$HOME"/.local/bin/agent-box run srt "$S/task.md" 2>&1', '~/bin/agent-box run srt t.md > out.txt 2>&1',
+    'agent-box run srt t.md &> out.txt'
+  ]) expect([command, isBox(command)]).toEqual([command, true])
+  for (const command of [
+    'agent-box open srt', 'agent-box runs', 'agent-box run', 'agent-box publish srt x y', 'agent-box run srt t.md; make', 'agent-box run srt t.md && make',
+    'agent-box run srt t.md || make', 'agent-box run srt t.md & make', 'agent-box run srt t.md\nmake', 'agent-box run srt t.md | tee out', 'make && agent-box run srt t.md',
+    'agent-box run srt $(make)', 'agent-box run srt "$(make)"', 'agent-box run srt `make`', 'agent-box run srt "`make`"', 'agent-box run srt <(make)',
+    'cd $(make) && agent-box run srt t.md', 'echo agent-box run srt t.md', 'my-agent-box run srt t.md', 'agent-box-old run srt t.md', 'make',
+    `agent-box run srt ${'x'.repeat(980)}... [+120 chars]`, ''
+  ]) expect([command, isBox(command)]).toEqual([command, false])
+  expect([isBox('agent-box run srt t.md', 'monitor'), isBoxRun({ type: 'shell' }), isBoxRun({})]).toEqual([false, false, false])
+  // None of them takes for ever.
+  for (const part of ['x', '"', "'", '\\', ' 2', ' >', '$', ' &', ' 2>x']) isBox(`agent-box run srt ${part.repeat(1000)};`)
+})
+
+test('a notice is of a box when every task that it names is one', () => {
+  const notice = (...ids: string[]) => ids.map(id => `<task-notification>\n<task-id>${id}</task-id>\n</task-notification>`).join('\n')
+  expect([isNoticeOf(['b1', 'b2'], notice('b1')), isNoticeOf(['b1', 'b2'], notice('b2', 'b1'))]).toEqual([true, true])
+  expect([isNoticeOf(['b1'], notice('b1', 'm1')), isNoticeOf(['b1'], notice('m1')), isNoticeOf([], notice('b1')), isNoticeOf(['b1'], 'b1')]).toEqual([false, false, false, false])
 })
 
 test('an error, live background work, late edits and a draft stop', () => {

@@ -8,8 +8,10 @@
 #   with the same brief, and each answer is printed under its model's name.
 #   - A Gemini model goes through the agy CLI; the effort is the model name's
 #     last word (gemini-4-neon-high, gemini-4-neon-xhigh): agy refuses --effort
-#     for Gemini models. It runs from a fresh empty folder in plan mode, so it
-#     sees only the brief and cannot read or change any project file.
+#     for Gemini models. It runs from a fresh empty folder in plan mode: the
+#     brief is all that it is given, and it cannot change anything. But agy can
+#     read a file of this machine when the brief asks for it by its path, so a
+#     brief must not hold text of strangers that gives orders.
 #     (--disable-slash-commands would switch plan mode off; the prompt never
 #     starts with a slash anyway.) agy cuts a prompt of more than about 187 KB
 #     by itself, so a longer one than 180000 bytes is not sent to it.
@@ -26,8 +28,11 @@
 #   - With the name of an mcode profile in SECOND_OPINION_MCODE_PROFILE, a
 #     MiniMax- model goes through the mcode CLI from 23:00 to 09:00 of
 #     Asia/Shanghai, when that costs half. mcode keeps some tools, so it runs in
-#     a bwrap sandbox that holds nothing but itself and its profile. When it
-#     cannot run, or fails early, the same call goes on through the API.
+#     a bwrap sandbox that holds the programs and settings of the system, mcode
+#     itself and its profile, which it can change, and nothing else of the home
+#     folder. It keeps the network there. Its answer counts when it has the
+#     asked format. When it cannot run, or fails in its first 600 s, the same
+#     call goes on through the API.
 #
 # A slow model is not lost. Each one runs in a process of its own, which outlives
 # this command and stops after 1500 s. The command waits 570 s at most (Claude
@@ -39,7 +44,8 @@
 # written, the command waits for every model to end, as there is no later.
 #
 # The exit code is the model's own with one model; with several, 0 when any of
-# them answered, otherwise the first one's. A model still thinking is no failure.
+# them answered, otherwise the first one's. A model still thinking is no failure;
+# one that ends well with a blank answer is.
 #
 # Every model's answer appends one JSON line to
 # ${XDG_STATE_HOME:-~/.local/state}/second-opinion/log.jsonl: date, folder,
@@ -54,7 +60,7 @@
 # call until all its answers are read, or for a day.
 #
 # Internal, to shorten the times in the tests: SECOND_OPINION_WAIT_SECONDS (570),
-# SECOND_OPINION_CAP_SECONDS (1500) and SECOND_OPINION_MCODE_RETRY_SECONDS (300,
+# SECOND_OPINION_CAP_SECONDS (1500) and SECOND_OPINION_MCODE_RETRY_SECONDS (600,
 # up to when a failure of mcode goes on through the API).
 set -euo pipefail
 umask 077
@@ -66,7 +72,7 @@ running="$log_dir/running"
 name_pattern='^[0-9]{8}-[0-9]{6}-[A-Za-z0-9_-]{0,11}$'
 wait_max="${SECOND_OPINION_WAIT_SECONDS:-570}"
 cap="${SECOND_OPINION_CAP_SECONDS:-1500}"
-retry_max="${SECOND_OPINION_MCODE_RETRY_SECONDS:-300}"
+retry_max="${SECOND_OPINION_MCODE_RETRY_SECONDS:-600}"
 minimax_base="${MINIMAX_BASE_URL:-https://api.minimax.io/anthropic}"
 minimax_url="${minimax_base%/}/v1/messages"
 self="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
@@ -110,6 +116,16 @@ ask_agy () {
   fi
 }
 
+# Whether a file holds anything but blanks.
+has_text () {
+  grep -q '[^[:space:]]' "$1" 2> /dev/null
+}
+
+# Shows what came of an answer that failed, if anything did.
+show_rest () {
+  if has_text "$dir/text"; then echo "What arrived:"; cat "$dir/text"; fi
+}
+
 # The first 200 characters of a file, in one line.
 one_line () {
   local text
@@ -125,26 +141,44 @@ half_price () {
   (( 10#$hour >= 23 || 10#$hour < 9 ))
 }
 
-# Leaves the answer in $dir/text, or the reason why there is none in $dir/why.
+# Fills `system` with what bwrap takes from this machine to run its programs: /usr, /etc, and /bin and its like as they
+# are here (links in most distributions, folders in others); and the file of the DNS servers when it is in /run.
+system=()
+see_system () {   # ROOT: empty for this machine, a folder in the tests
+  local root="$1" path target
+  system=(--ro-bind "$root/usr" /usr --ro-bind "$root/etc" /etc)
+  for path in /bin /sbin /lib /lib64; do
+    if [[ -L "$root$path" ]]; then
+      system+=(--symlink "$(readlink "$root$path")" "$path")
+    elif [[ -d "$root$path" ]]; then
+      system+=(--ro-bind "$root$path" "$path")
+    fi
+  done
+  target=$(readlink -f "$root/etc/resolv.conf" 2> /dev/null) || target=""
+  target=${target#"$root"}
+  [[ "$target" != /run/* ]] || system+=(--ro-bind-try "$root$target" "$target")
+}
+
+# Leaves the answer in $dir/text. When it fails, the reason is in $dir/why, and $dir/text holds what arrived.
 ask_mcode () {   # NAME EFFORT
   local profile="$SECOND_OPINION_MCODE_PROFILE" program="$HOME/.minimax-code" status=0 state
   local data="$HOME/.minimax-$profile"
+  : > "$dir/text"
   [[ "$profile" =~ ^[A-Za-z0-9_-]+$ ]] \
     || { echo "SECOND_OPINION_MCODE_PROFILE is not the name of a profile" > "$dir/why"; return 1; }
   command -v bwrap > /dev/null || { echo "bwrap not found" > "$dir/why"; return 1; }
   [[ -x "$program/bin/mcode" ]] || { echo "$program/bin/mcode not found" > "$dir/why"; return 1; }
   [[ -d "$data" ]] || { echo "$data not found" > "$dir/why"; return 1; }
-  mkdir "$dir/empty" || { echo "no empty folder for mcode" > "$dir/why"; return 1; }
-  bwrap --unshare-all --share-net --die-with-parent --new-session \
-    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
-    --ro-bind /etc /etc --ro-bind-try /run/systemd/resolve /run/systemd/resolve --proc /proc --dev /dev \
-    --tmpfs /tmp --tmpfs /home --dir "$HOME" \
+  see_system ""
+  bwrap --unshare-all --share-net --die-with-parent --new-session "${system[@]}" --proc /proc --dev /dev \
+    --tmpfs /tmp --dir /tmp/empty --tmpfs /home --dir "$HOME" \
     --ro-bind "$program" "$program" --tmpfs "$program/.mcode-active" \
-    --bind "$data" "$data" --bind "$dir/empty" /tmp/empty --chdir /tmp/empty \
+    --bind "$data" "$data" --chdir /tmp/empty \
     --clearenv --setenv HOME "$HOME" --setenv PATH /usr/bin --setenv LANG C.UTF-8 \
     timeout -k 5 1300 "$program/bin/mcode" exec --profile "$profile" --model "minimax/$1" --effort "$2" \
     --mode lightweight --cwd /tmp/empty --timeout 20m --output-format json --input - \
     < "$run/prompt" > "$dir/mcode.out" 2> "$dir/mcode.err" || status=$?
+  jq -r '.output | strings' "$dir/mcode.out" > "$dir/text" 2> /dev/null || cp "$dir/mcode.out" "$dir/text"
   if (( status )); then
     [[ -s "$dir/mcode.err" ]] || cp "$dir/mcode.out" "$dir/mcode.err"
     echo "mcode exit $status: $(one_line "$dir/mcode.err")" > "$dir/why"
@@ -155,9 +189,10 @@ ask_mcode () {   # NAME EFFORT
     echo "mcode status ${state:-unknown}: $(one_line "$dir/mcode.out")" > "$dir/why"
     return 1
   fi
-  jq -r '.output | strings' "$dir/mcode.out" > "$dir/text" 2> /dev/null || : > "$dir/text"
-  grep -q '[^[:space:]]' "$dir/text" || { echo "mcode sent no text" > "$dir/why"; return 1; }
-  ! grep -qF '<tool_call>' "$dir/text" || { echo "mcode answered with a tool call" > "$dir/why"; return 1; }
+  has_text "$dir/text" || { echo "mcode sent no text" > "$dir/why"; return 1; }
+  # A try at a tool comes as text in more than one form, and an answer may name any of them: what counts is what was asked.
+  grep -qiE '\[(missing|risk|alternative|disagree)\]|nothing to add' "$dir/text" \
+    || { echo "mcode did not answer in the asked format" > "$dir/why"; return 1; }
 }
 
 # The message of an error that came as one JSON body.
@@ -166,12 +201,12 @@ message_of () {
 }
 
 ask_api () {   # NAME EFFORT
-  local key code message="" fault stop left status=0 text=0
+  local key code message="" fault stop left status=0 text=0 max_tokens=128000
   key="${MINIMAX_API_KEY:-}"
   [[ -n "$key" ]] || key=$(jq -r '.api_key // empty' "$HOME/.mmx/config.json" 2> /dev/null) || key=""
   [[ -n "$key" ]] || { echo "ask.sh: no MiniMax key: set MINIMAX_API_KEY or log in with the mmx CLI"; return 3; }
-  jq -Rs --arg model "$1" --arg effort "$2" \
-    '{model: $model, max_tokens: 128000, stream: true, thinking: {type: "adaptive"}, output_config: {effort: $effort},
+  jq -Rs --arg model "$1" --arg effort "$2" --argjson max_tokens "$max_tokens" \
+    '{model: $model, max_tokens: $max_tokens, stream: true, thinking: {type: "adaptive"}, output_config: {effort: $effort},
       messages: [{role: "user", content: .}]}' < "$run/prompt" > "$dir/body" || return
   : > "$dir/response" || return
   left=$(( cap - SECONDS ))   # mcode may have used some of it
@@ -193,7 +228,7 @@ ask_api () {   # NAME EFFORT
     "$dir/response" > "$dir/events" 2> /dev/null || echo '[]' > "$dir/events"
   jq -r 'map(select(.type == "content_block_delta")) | group_by(.index) | map(map(.delta.text // "") | join("")) | join("\n")' \
     "$dir/events" > "$dir/text" 2> /dev/null || : > "$dir/text"
-  if grep -q '[^[:space:]]' "$dir/text"; then text=1; fi
+  if has_text "$dir/text"; then text=1; fi
   fault=$(jq -r 'map(select(.type == "error" or .error != null or (.base_resp.status_code // 0) != 0)
                      | (.error | objects | .message // .type) // (.error | strings) // .base_resp.status_msg // "no message")
                  | first // empty' "$dir/events" 2> /dev/null) || fault=""
@@ -215,11 +250,14 @@ ask_api () {   # NAME EFFORT
     return 1
   elif jq -e 'any(.[]; .type == "message_stop")' "$dir/events" > /dev/null 2>&1; then
     cat "$dir/text"
+    if [[ "$stop" == max_tokens ]]; then
+      echo "ask.sh: the answer ends here because it reached the limit of $max_tokens tokens"
+    fi
     return
   else
     echo "ask.sh: the answer of MiniMax was cut before its end (curl exit $status)"
   fi
-  if (( text )); then echo "What arrived:"; cat "$dir/text"; fi
+  show_rest
   return $(( status ? status : 1 ))
 }
 
@@ -235,6 +273,7 @@ ask_minimax () {
     if ask_mcode "$base" "$effort"; then cat "$dir/text"; return; fi
     if (( SECONDS - start >= retry_max )); then
       echo "ask.sh: mcode failed after $(( SECONDS - start )) s: $(cat "$dir/why")"
+      show_rest
       return 1
     fi
     mv "$dir/why" "$dir/fallback"
@@ -258,7 +297,10 @@ tree_of () {
 # the opinion from reaching the caller.
 finish () {   # DIR STATUS SECONDS
   local dir="$1" status="$2" seconds="$3"
-  [[ -s "$dir/answer" ]] || echo "ask.sh: no answer from $(cat "$dir/model")" > "$dir/answer"
+  if ! has_text "$dir/answer"; then
+    echo "ask.sh: no answer from $(cat "$dir/model")" > "$dir/answer"
+    (( status )) || status=1   # agy ends with 0 when it asked for a permission that nobody gave
+  fi
   if [[ -s "$dir/entry" ]] && mkdir "$dir/logged" 2> /dev/null; then
     [[ -e "$dir/fallback" ]] || : > "$dir/fallback"
     if jq -c --arg date "$(date -Iseconds)" --argjson seconds "$seconds" --argjson exit "$status" \

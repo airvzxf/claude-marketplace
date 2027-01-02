@@ -21,7 +21,8 @@ ASK = ROOT / "plugins/second-opinion/skills/second-opinion/ask.sh"
 KEY = "sk-test-key-123"
 
 # agy: keeps its arguments and its standard input, prints its model and whether its folder is empty. By the model's
-# last word: -broken fails, -slow never ends by itself, -later ends once $FAKE_DIR/go exists.
+# last word: -broken fails, -silent and -blank say nothing and end well, -slow never ends by itself, -later ends once
+# $FAKE_DIR/go exists.
 FAKE_AGY = """#!/bin/bash
 printf '%s\\n' "$@" > "$FAKE_DIR/agy-args"
 cat > "$FAKE_DIR/agy-stdin"
@@ -30,6 +31,8 @@ while (( $# )); do [[ "$1" == --model ]] && model="$2"; shift; done
 echo $$ > "$FAKE_DIR/agy-pid"
 case "$model" in
   *-broken) echo "agy: quota exhausted"; exit 5 ;;
+  *-silent) exit 0 ;;
+  *-blank) printf ' \\n\\n'; exit 0 ;;
   *-slow) sleep 30 ;;
   *-later) for (( i = 0; i < 600; i++ )); do [[ -e "$FAKE_DIR/go" ]] && break; sleep 0.05; done ;;
 esac
@@ -45,7 +48,7 @@ out=""
 while (( $# )); do
   case "$1" in
     -o) out="$2"; shift ;;
-    --data-binary) cp "${2#@}" "$FAKE_DIR/body" ;;
+    --data-binary) cat "${2#@}" > "$FAKE_DIR/body" ;;   # not cp, which fails when another curl makes the file first
   esac
   shift
 done
@@ -125,6 +128,16 @@ class AskCase(unittest.TestCase):
         text = body if isinstance(body, str) else stream(body) if isinstance(body, list) else json.dumps(body)
         for name, value in (("code", code), ("response", text), ("exit", exit)):
             (self.fake / name).write_text(str(value))
+
+    def inside(self, code, *args):
+        """What `code` prints when it runs after the functions of ask.sh, in the place of its command."""
+        functions, command, _ = ASK.read_text().rpartition('\ncase "${1:-}" in\n')
+        self.assertTrue(command)
+        script = self.home / "inside.sh"
+        script.write_text(f"{functions}\n{code}\n")
+        run = subprocess.run(["bash", str(script), *args], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.stderr, "")
+        return run.stdout.splitlines()
 
     def environment(self, key=KEY, **extra):
         env = dict(self.env, **extra)
@@ -215,6 +228,13 @@ class OneModel(AskCase):
         self.assertEqual(run.returncode, 5)
         self.assertIn("agy: quota exhausted", run.stdout)
         self.assertEqual(self.log()[0]["exit"], 5)
+
+    def test_a_blank_answer_is_a_failure_though_the_model_ended_well(self):
+        for model in ("gemini-4-neon-silent", "gemini-4-neon-blank"):
+            run = self.ask(model)
+            self.assertEqual(run.returncode, 1, run.stdout)
+            self.assertRegex(run.stdout, rf"^ask\.sh: no answer from {model}\n\n-- second-opinion: model {model}, \d+ s, exit 1\n")
+            self.assertEqual((self.log()[-1]["exit"], self.log()[-1]["answer"]), (1, f"ask.sh: no answer from {model}\n"))
 
     def test_minimax_gets_the_effort_from_the_last_word(self):
         run = self.ask("MiniMax-M4-medium")
@@ -329,6 +349,16 @@ class Stream(AskCase):
     def test_an_answer_without_text_is_an_error(self):
         self.respond(200, [delta("...", 0, "thinking"), ending("max_tokens"), STOP])
         self.fails("MiniMax sent no text (stop reason: max_tokens)\n")
+
+    def test_a_text_cut_at_the_limit_of_tokens_is_an_answer_that_says_so(self):
+        self.respond(200, [delta("[risk] one\n[risk] tw"), ending("max_tokens"), STOP])
+        run = self.ask("DeepSeek-Flash-high")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(self.log()[0]["answer"], "[risk] one\n[risk] tw\nask.sh: the answer ends here because it reached the "
+                                                  "limit of 128000 tokens\n")
+        self.assertIn("limit of 128000 tokens\n\n-- second-opinion", run.stdout)
+        self.respond(200, ANSWER)
+        self.assertNotIn("limit", self.ask("DeepSeek-Flash-high").stdout)
 
     def test_an_error_event_is_an_error_that_shows_what_arrived(self):
         error = {"type": "error", "error": {"type": "overloaded_error", "message": "overloaded, try later"}}
@@ -658,12 +688,40 @@ class Mcode(AskCase):
         self.assertNotIn(KEY, args)
         home = str(self.home)
         writable = [args[i + 1] for i, arg in enumerate(args) if arg == "--bind"]
-        self.assertEqual(writable[0], f"{home}/.minimax-review_1")
-        self.assertRegex(writable[1], r"/running/[^/]+/0/empty$")
-        self.assertEqual(len(writable), 2)
+        self.assertEqual(writable, [f"{home}/.minimax-review_1"])
+        # Its empty folder is in the memory of the sandbox, made once /tmp is there.
+        line = " ".join(args)
+        self.assertLess(line.index("--tmpfs /tmp "), line.index("--dir /tmp/empty "))
+        self.assertIn("--chdir /tmp/empty ", line)
+        system = self.inside('see_system ""; printf "%s\\n" "${system[@]}"')
+        self.assertIn("/usr", system)
+        self.assertIn(" ".join(system), line)
         self.assertEqual(" ".join(args[args.index("timeout"):]),
                          f"timeout -k 5 1300 {home}/.minimax-code/bin/mcode exec --profile review_1 --model minimax/MiniMax-M4 "
                          "--effort medium --mode lightweight --cwd /tmp/empty --timeout 20m --output-format json --input -")
+
+    def test_the_sandbox_has_the_folders_of_the_system_as_the_machine_has_them(self):
+        root = (self.home / "root").resolve()
+        for folder in ("usr/bin", "usr/lib64", "etc", "lib", "run/net", "run/other"):
+            (root / folder).mkdir(parents=True)
+        (root / "bin").symlink_to("usr/bin")
+        (root / "sbin").symlink_to("/usr/sbin")         # a link stays the same link, wherever it goes
+        (root / "run/net/resolv.conf").write_text("nameserver 192.0.2.1\n")
+        (root / "etc/hop").symlink_to("../run/net/resolv.conf")
+        (root / "etc/resolv.conf").symlink_to("hop")
+        base = ["--ro-bind", f"{root}/usr", "/usr", "--ro-bind", f"{root}/etc", "/etc", "--symlink", "usr/bin", "/bin",
+                "--symlink", "/usr/sbin", "/sbin", "--ro-bind", f"{root}/lib", "/lib"]
+        dns = ["--ro-bind-try", f"{root}/run/net/resolv.conf", "/run/net/resolv.conf"]
+        see = 'see_system "$1"; printf "%s\\n" "${system[@]}"'
+        self.assertEqual(self.inside(see, str(root)), base + dns)                 # there is no lib64 at all
+        (root / "lib64").symlink_to("usr/lib64")
+        base += ["--symlink", "usr/lib64", "/lib64"]
+        self.assertEqual(self.inside(see, str(root)), base + dns)
+        # A file of /etc comes with /etc, and there may be none.
+        (root / "etc/resolv.conf").unlink()
+        self.assertEqual(self.inside(see, str(root)), base)
+        (root / "etc/resolv.conf").write_text("nameserver 192.0.2.1\n")
+        self.assertEqual(self.inside(see, str(root)), base)
 
     def test_only_at_half_price(self):
         for hour, via in (("22", "api"), ("23", "mcode"), ("00", "mcode"), ("08", "mcode"), ("09", "api"), ("15", "api")):
@@ -691,16 +749,51 @@ class Mcode(AskCase):
                 ("not json", 0, "mcode status unknown: not json"),
                 ({"status": "succeeded", "output": " \n"}, 0, "mcode sent no text"),
                 ({"status": "succeeded", "output": None}, 0, "mcode sent no text"),
-                ({"status": "succeeded", "output": "I will read <tool_call>{}"}, 0, "mcode answered with a tool call")):
+                ({"status": "succeeded", "output": "I will read <tool_call>{}"}, 0, "mcode did not answer in the asked format"),
+                ({"status": "succeeded", "output": 'run_code\n{"code": "ls"}'}, 0, "mcode did not answer in the asked format")):
             self.mcode(output, exit)
             self.assertEqual(self.asked(), ("api", reason))
             self.assertEqual(self.log()[-1]["answer"], "[missing] the rollback plan\n")
+
+    def test_an_answer_in_the_asked_format_counts_whatever_it_talks_about(self):
+        for answer in ("[missing] what a <tool_call> in the text means", "[risk] a", "- [alternative] b", "[disagree] c",
+                       "Nothing to add.", "nothing to add"):
+            self.mcode({"status": "succeeded", "output": answer})
+            self.assertEqual(self.ask("MiniMax-M4-medium").returncode, 0)
+            entry = self.log()[-1]
+            self.assertEqual((entry["via"], entry["answer"]), ("mcode", f"{answer}\n"))
+        self.assertFalse((self.fake / "curl-args").exists())
+
+    def test_a_failure_of_mcode_goes_on_through_the_api_for_ten_minutes(self):
+        code = """
+            half_price () { true; }
+            ask_mcode () { echo reason > "$dir/why"; SECONDS=$(( SECONDS + took )); return 1; }
+            ask_api () { echo "api, $(( (cap - SECONDS) / 100 )) hundred s left"; }
+            dir="$HOME"; model=MiniMax-M4-medium; took="$1"
+            ask_minimax || echo "exit $?"
+        """
+        self.assertEqual(self.inside(code, "590"), ["api, 9 hundred s left"])
+        failed, code_line = self.inside(code, "600")
+        self.assertRegex(failed, r"^ask\.sh: mcode failed after 60\d s: reason$")
+        self.assertEqual(code_line, "exit 1")
+
+    def test_a_late_failure_shows_what_arrived(self):
+        for output, exit, why, arrived in (
+                ({"status": "succeeded", "output": "run_code\n{}"}, 0, "mcode did not answer in the asked format", "run_code\n{}\n"),
+                ({"status": "failed", "output": "[risk] half"}, 0, "mcode status failed: .*", "[risk] half\n"),
+                ({"status": "failed", "output": "[risk] half"}, 3, "mcode exit 3: .*", "[risk] half\n"),
+                ("plain\ntext", 124, "mcode exit 124: plain text", "plain\ntext")):
+            self.mcode(output, exit)
+            self.assertEqual(self.asked(SECOND_OPINION_MCODE_RETRY_SECONDS="0"), ("mcode", None))
+            first, _, rest = self.log()[-1]["answer"].partition("\nWhat arrived:\n")
+            self.assertRegex(first, rf"^ask\.sh: mcode failed after \d+ s: {why}$")
+            self.assertEqual(rest, arrived)
 
     def test_a_late_failure_is_a_failure(self):
         self.mcode("", 124)
         self.assertEqual(self.asked(SECOND_OPINION_MCODE_RETRY_SECONDS="0"), ("mcode", None))
         self.assertEqual(self.log()[-1]["exit"], 1)
-        self.assertRegex(self.log()[-1]["answer"], r"^ask\.sh: mcode failed after \d+ s: mcode exit 124:")
+        self.assertRegex(self.log()[-1]["answer"], r"^ask\.sh: mcode failed after \d+ s: mcode exit 124:\s*$")
         self.assertFalse((self.fake / "curl-args").exists())
 
 

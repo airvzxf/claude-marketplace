@@ -31,7 +31,7 @@ echo $$ > "$FAKE_DIR/agy-pid"
 case "$model" in
   *-broken) echo "agy: quota exhausted"; exit 5 ;;
   *-slow) sleep 30 ;;
-  *-later) until [[ -e "$FAKE_DIR/go" ]]; do sleep 0.05; done ;;
+  *-later) for (( i = 0; i < 600; i++ )); do [[ -e "$FAKE_DIR/go" ]] && break; sleep 0.05; done ;;
 esac
 echo "[risk] from $model, folder holds $(ls -A | wc -l) files"
 """
@@ -103,9 +103,18 @@ class AskCase(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C",
                     "FAKE_DIR": str(self.fake), "CLAUDE_CODE_SESSION_ID": "abcdef12-0000"}
         self.state = self.home / ".local/state/second-opinion"
+        self.addCleanup(self.stop_models)
         self.brief = self.home / "brief.md"
         self.brief.write_text("Decide between A and B.\n")
         self.respond(200, ANSWER)
+
+    def stop_models(self):
+        """A test that ends before its models leaves none of them at work."""
+        for path in self.state.glob("running/*/*/pid"):
+            try:
+                os.killpg(int(path.read_text()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
 
     def program(self, path, text):
         path.write_text(text)
@@ -388,7 +397,9 @@ class SeveralModels(AskCase):
             pid_file = self.fake / "agy-pid"
             pid_file.unlink(missing_ok=True)
             proc = subprocess.Popen(["bash", str(ASK), str(self.brief), "gemini-4-neon-slow", "MiniMax-M4-medium"],
-                                    env=self.environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    env=self.environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    # A suite started with `&` ignores Ctrl-C, and so would all that it starts.
+                                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
             self.until(lambda: pid_file.exists() and pid_file.read_text().strip(), "agy never started")
             proc.send_signal(sent)
             self.assertEqual(proc.wait(timeout=10), code)
@@ -412,10 +423,10 @@ class SlowModels(AskCase):
     """A model that takes longer than the command goes on, and its answer is read later."""
 
     def start(self, *models, **extra):
-        run = self.ask(*models, SECOND_OPINION_WAIT_SECONDS="1", **extra)
+        # bash counts whole seconds, so a wait of 1 can be over at once: enough only when no model has to end in it.
+        run = self.ask(*models, SECOND_OPINION_WAIT_SECONDS="1" if len(models) == 1 else "4", **extra)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         [name] = self.calls()
-        self.addCleanup(lambda: (self.fake / "go").touch())
         return run, name
 
     def wait(self, name, seconds="1", **extra):
@@ -474,6 +485,16 @@ class SlowModels(AskCase):
         self.assertEqual([(entry["model"], entry["exit"]) for entry in self.log()],
                          [("gemini-4-neon-broken", 5), ("gemini-4-neon-later", 1)])
 
+    def test_a_model_that_died_after_its_line_of_the_log_gets_no_second_one(self):
+        _, name = self.start("gemini-4-neon-later")
+        call = self.state / f"running/{name}/0"
+        (call / "logged").mkdir()
+        os.killpg(int((call / "pid").read_text()), signal.SIGKILL)
+        run = self.wait(name)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("no answer from gemini-4-neon-later", run.stdout)
+        self.assertFalse((self.state / "log.jsonl").exists())
+
     def test_a_failure_read_later_does_not_undo_an_answer(self):
         _, name = self.start("MiniMax-M4-medium", "gemini-4-neon-later")
         os.killpg(int((self.state / f"running/{name}/1/pid").read_text()), signal.SIGKILL)
@@ -530,8 +551,10 @@ class SlowModels(AskCase):
         self.go()
         for name in names:
             self.assertEqual(self.wait(name, "20").returncode, 0)
-        # Nor does a call take the name of one that was read and deleted: its brief and its points are still there.
-        self.assertTrue(self.ask().stdout.rstrip().endswith("/points/20270102-030405-abcdef12-3.md"))
+        # Nor does a call take the name of one that was read and deleted, as its brief and its points are still there, or
+        # of one that has just begun and has no brief yet.
+        (self.state / "running/20270102-030405-abcdef12-3").mkdir()
+        self.assertTrue(self.ask().stdout.rstrip().endswith("/points/20270102-030405-abcdef12-4.md"))
 
     def test_a_name_that_is_not_one_of_a_call_is_refused(self):
         (self.state / "running").mkdir(parents=True)
@@ -546,7 +569,8 @@ class SlowModels(AskCase):
             self.assertEqual((run.returncode, run.stdout), (2, ""))
             self.assertIn("is not the name of a call", run.stderr)
         for args in ((), ("20270102-030405-a", str(self.brief))):
-            self.assertEqual(self.run_ask("--wait", *args).returncode, 2)
+            run = self.run_ask("--wait", *args)
+            self.assertEqual((run.returncode, run.stderr), (2, "usage: ask.sh --wait NAME\n"))
         self.assertFalse((self.fake / "agy-args").exists())
 
     def test_calls_of_more_than_a_day_ago_are_deleted_and_nothing_else_is(self):

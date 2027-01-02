@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tools/handoff-watch/handoff-watch"
 RULE = "If the handoff says the work can continue alone, the plugin clears the session and resumes it by itself."
+QUEUED = ("handoff: Handoff ready. The usage left has no room for one more session yet: the next session starts by itself when its turn "
+          "comes. Type anything to stay here, or /handoff resume --forced to go on now. /x/y.md")
 SID = "aaaaaaaa-0000-4000-8000-000000000001"
 MIN = 60
 
@@ -70,6 +72,18 @@ class Case(unittest.TestCase):
             when = f"when it resets, in 1 h 5 min ({stamp.replace('+00:00', 'Z')}), or when you change account. "
         return self.said(ago * MIN, f"handoff: Handoff ready. The 5-hour limit is 86% used: the next session starts by itself {when}"
                                     "Type anything to stay here, or /handoff resume --forced to go on now. /x/y.md")
+
+    def queued(self, ago):
+        """The line of the plugin when the next session waits for its turn."""
+        return self.said(ago * MIN, QUEUED)
+
+    def place(self, ago, name=None, **kw):
+        """The file of this session in the line, as its last look left it."""
+        path = self.home / ".local/state/handoff-turns" / (name or f"{os.getpid()}.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "session": SID, "pid": os.getpid(), "state": "waiting", "for": "turn",
+                                    "since": 0, "at": (self.now - ago * MIN) * 1000, "path": "/x/y.md", **kw}))
+        return path
 
     def api_error(self, ago, text):
         return self.entry(ago, type="assistant", isApiErrorMessage=True,
@@ -206,6 +220,51 @@ class NotResumed(Case):
             with self.subTest(name):
                 self.transcript(*start, line)
                 self.assertFault(late) if is_late else self.assertQuiet()
+
+    def test_one_that_waits_for_its_turn_is_not_late_while_it_looks(self):
+        self.handoff("yes", 3000 * MIN)
+        self.live("idle", 2999 * MIN)
+        late = "left its next task ready, but did not go on: The usage left has no room for one more session yet"
+        start = [self.rule(3100 * MIN), self.person(3100 * MIN)]
+        for name, line, place, is_late in (
+                ("for two days", self.queued(2990), {"ago": 1}, False), ("no news", self.queued(2990), {"ago": 9}, False),
+                ("no news for longer", self.queued(2990), {"ago": 11}, True), ("its line is new", self.queued(9), {"ago": 2000}, False),
+                ("of another session", self.queued(2990), {"ago": 1, "session": "x"}, True),
+                ("in a container", self.queued(2990), {"ago": 1, "name": f"{os.getpid()}-{SID[:8]}.json"}, False),
+                ("no time", self.queued(2990), {"ago": 1, "at": None}, True), ("a later time", self.queued(2990), {"ago": -9999}, False)):
+            with self.subTest(name):
+                self.transcript(*start, line)
+                path = self.place(**place)
+                self.assertFault(late) if is_late else self.assertQuiet()
+                path.unlink()
+        self.transcript(*start, self.queued(2990))
+        for garbage in ("", "[]", "7", '{"version":1,"session"', "null"):
+            self.place(1).write_text(garbage)
+            self.assertFault(late)
+        self.place(1).unlink()
+        self.assertFault(late)                   # it lost its place, as with a reload of the plugin
+
+    def test_the_last_line_says_what_it_waits_for(self):
+        self.handoff("yes", 800 * MIN)
+        self.live("idle", 799 * MIN)
+        start = [self.rule(900 * MIN), self.person(900 * MIN)]
+        self.place(1)
+        for name, lines, why in (
+                ("its turn, after usage", [self.held(700, reset=-60), self.queued(50)], ""),
+                ("usage, after its turn", [self.queued(700), self.held(50, reset=60)], ""),
+                ("usage that came", [self.queued(700), self.held(50, reset=-6)], "The 5-hour limit is 86% used"),
+                ("a stop", [self.queued(700), self.said(9 * MIN, "handoff: Handoff ready, waiting for you: a dialog is open. /x/y.md")],
+                 "a dialog is open"),
+                ("a prompt", [self.queued(700), self.person(9 * MIN)], "no reason was given")):
+            with self.subTest(name):
+                self.transcript(*start, *lines)
+                self.assertFault(f"did not go on: {why}") if why else self.assertQuiet()
+
+    def test_one_that_closed_while_it_waited_for_its_turn_is_told(self):
+        self.transcript(self.rule(90 * MIN), self.person(90 * MIN), self.queued(50))
+        self.handoff("yes", 60 * MIN)
+        self.place(1)
+        self.assertFault("left its next task ready, but did not go on", "in a new terminal")
 
     def test_what_comes_after_a_wait_for_usage_ends_it(self):
         self.handoff("yes", 60 * MIN)
@@ -982,6 +1041,14 @@ class Boxed(Case):
         self.handoff("no (waits for Q1)", 6 * MIN, folder=self.briefs)
         self.assertIn(f"waits for you: waits for Q1 (5 min)\n  close it and {self.where}", self.run_it())
 
+    def test_one_that_waits_for_its_turn_is_left_alone_while_it_lives(self):
+        self.start(self.queued(15))                # its file is in the box, where nobody sees it
+        self.handoff("yes", 16 * MIN, folder=self.briefs)
+        self.live("idle", 15 * MIN)
+        self.assertQuiet()
+        (self.home / f".claude/sessions/{os.getpid()}.json").unlink()
+        self.assertFault("left its next task ready, but did not go on")
+
     def test_its_transcript_does_not_say_where_it_is(self):
         self.cwd = self.outside
         self.start()
@@ -1103,6 +1170,13 @@ class Contract(unittest.TestCase):
         self.assertIn("`when it resets, ${resetOf(quota)}, or when you change account. `", quota)
         self.assertIn("`in ${spell(resetsAt - at)} (${new Date(resetsAt).toISOString()})`", quota)
         self.assertEqual(re.search(r"^HOLD_MOST = (\d+) \* 3600", script, re.M)[1], re.search(r"HOLD_MS = (\d+) \* 60", quota)[1])
+        turns, line = ((ROOT / "plugins/handoff/hooks" / n).read_text() for n in ("turns.ts", "line.ts"))
+        said = re.search(r"turnNote = .*?'(Handoff ready\. [^:']*): (the next session[^']*?)\. '", turns, re.S)
+        self.assertEqual(said[2], re.search(r'^WAITS_FOR_TURN = "(.+)"$', script, re.M)[1])
+        for text in (f"handoff: {said[1]}: ", said[2]):
+            self.assertIn(text, QUEUED)
+        self.assertIn("/handoff-turns`", line)
+        self.assertIn("`${pid}-${(await $.session.id()).slice(0, 8)}`", line)
 
     def test_with_agent_box(self):
         script = (ROOT / "plugins/agent-box/bin/agent-box").read_text()

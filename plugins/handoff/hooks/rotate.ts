@@ -43,6 +43,10 @@ export type Facts = {
   isWarned?: boolean
   /** That limit, until it is reset or the login is of another account. */
   told?: Limit
+  /** Whether the sessions take turns to start. */
+  hasTurns?: boolean
+  /** Whether it closed for the usage, as it already waited for it or was to ask for its turn. */
+  isForUsage?: boolean
 }
 
 export type Decision =
@@ -54,7 +58,8 @@ export type Decision =
    */
   | { action: 'stop'; path: string; reason: string; isCheckIn: boolean; isLimit?: true }
   | { action: 'hold'; path: string; quota: Limit }
-  | { action: 'rotate'; path: string; step: string }
+  /** `isAsker`, only with turns: the session closed for the usage, so the next one always waits for its turn. */
+  | { action: 'rotate'; path: string; step: string; isAsker?: true }
 
 /** The header line `- Continue alone: yes | no (<why>)`; undefined when missing. */
 export function continueAlone (text: string): { yes: boolean; why: string } | undefined {
@@ -176,8 +181,9 @@ export function decide (f: Facts): Decision {
   if (WAITS.test(step)) return stop('the next step depends on an open question')
   if (isOutdated) return stop('work was done after the handoff was written')
   if (f.lastEditAt !== undefined && f.lastEditAt > handoff.mtimeMs) return stop('files changed after the handoff was written')
-  if (f.background > 0) return stop(`${f.background} background task(s) still running`)
   const isSpent = f.quota?.level === 2
+  // With turns, a session that closes for the usage does not wait for what it left in the background: the next one is told when that ends.
+  if (f.background > 0 && !(f.hasTurns && (isSpent || f.isWarned || f.isForUsage))) return stop(`${f.background} background task(s) still running`)
   const isSame = step === f.previousStep
   // A session that closed for the usage, or took only what fitted in it, may have done nothing of its step: that is no loop.
   if (isSame && !isSpent && !f.isWarned && !isCut) return stop('the next step is the same as in the previous handoff', true)
@@ -187,7 +193,7 @@ export function decide (f: Facts): Decision {
   const limit = isSpent ? f.quota : isSame ? f.told : undefined
   if (limit?.window.resetsAt !== undefined) return { action: 'hold', path: handoff.path, quota: limit }
   if (limit || isCut) return { ...stop(limit ? `the ${usedOf(limit)}` : ending), isLimit: true }
-  return { action: 'rotate', path: handoff.path, step }
+  return { action: 'rotate', path: handoff.path, step, ...f.hasTurns && (f.isWarned || turn.isCut) ? { isAsker: true } : {} }
 }
 
 /** The origins of a prompt that a person wrote, here or from another device. */

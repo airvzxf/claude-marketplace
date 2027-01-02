@@ -49,8 +49,17 @@ export type Report = {
   isCompacted?: true
 }
 
+/** The notices of background tasks that did not enter a session that closed, until whoever goes on is told of them. */
+export type Ended = {
+  /** The last ones, each cut when it is very long. */
+  last: string[]
+  /** How many came before those, and the files with their output. */
+  more: number
+  files: string[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    handoff: { start: Start; report: Report }
+    handoff: { start: Start; report: Report; ended: Ended }
   }
 }

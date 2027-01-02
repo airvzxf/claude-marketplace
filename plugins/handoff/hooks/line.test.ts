@@ -59,10 +59,10 @@ function machine (on: On) {
       /** What each prompt that entered brought beside it, and why the others did not. */
       entered: [] as { kind: string; context: string[] }[], dropped: [] as string[],
       rateLimits: [] as SessionRateLimit[], isOpen: true,
-      /** What comes while the next session is loaded, before its first prompt, as that enters, and once its turn began. */
-      loading: async () => {}, running: async () => {}, entering: async () => {}, beginning: async () => {},
-      /** Every path of a call of this session to the disk. */
-      touched: [] as string[]
+      /** What comes while the next session is loaded, and has just begun; before its first prompt, as that enters, and once its turn began. */
+      loading: async () => {}, loaded: async () => {}, running: async () => {}, entering: async () => {}, beginning: async () => {},
+      /** Every path of a call of this session to the disk, and every key that it wrote in the state of the engine. */
+      touched: [] as string[], stored: [] as string[]
     }
     /** A container has a /proc of its own. */
     const real = (path: string) => isBoxed && path.startsWith('/proc/') ? `/box${path}` : path
@@ -158,12 +158,14 @@ function machine (on: On) {
           await s.loading()
           s.loads.push(now())
           await clears()
+          await s.loaded()
           return { id: s.id }
         }
       },
       state: {
         get: async ({ key }: { key: string }) => ({ value: kept[`${s.id} ${key}`], version: 1 }),
         set: async ({ key }: { key: string }, value: unknown) => {
+          s.stored.push(key)
           kept[`${s.id} ${key}`] = JSON.parse(JSON.stringify(value))
           return { isSet: true, version: 1 }
         }
@@ -205,10 +207,12 @@ function machine (on: On) {
       if (hasCall) await fire('classic.PostToolUse', { tool_name: 'Read', tool_input: {}, session_id: s.id })
     }
     const path = () => `/state/claude-handoffs/-work-app/20261205-120000-${s.id.slice(0, 8)}.md`
-    /** The open turn writes the handoff and ends, with that much left in the background. */
-    const closes = async ({ step = `Task ${s.runs.length + 2}.`, mode = 'yes', background = 0, isIdle = true } = {}) => {
+    /** The open turn writes the handoff and ends, with that much left in the background, or with those `tasks`. */
+    const closes = async ({
+      step = `Task ${s.runs.length + 2}.`, mode = 'yes', background = 0, tasks = Array(background).fill({}) as object[], isIdle = true
+    } = {}) => {
       write(path(), handoffOf(step, mode))
-      await fire('classic.Stop', { session_id: s.id, background_tasks: Array(background).fill({}) })
+      await fire('classic.Stop', { session_id: s.id, background_tasks: tasks })
       await fire('turn.complete', { reason: 'answer' })
       if (isIdle) await state('idle')
     }
@@ -238,7 +242,7 @@ function machine (on: On) {
       record()
       await fire('classic.SessionStart', { source: 'clear', session_id: s.id })
     }
-    return Object.assign(s, { engine: $ as never, clears, fire, state, prompt, hears, closes, works, kill, hang, reload, place, path, hasStarted: () => s.runs.length > 0 })
+    return Object.assign(s, { engine: $ as never, write: () => write(path(), handoffOf(`Task ${s.runs.length + 2}.`)), clears, fire, state, prompt, hears, closes, works, kill, hang, reload, place, path, hasStarted: () => s.runs.length > 0 })
   }
   const places = () => Object.keys(disk).filter(path => /\/handoff-turns\/\d/.test(path))
   return { clock, disk, times, world, now, write, signIn, open, places }
@@ -1097,6 +1101,251 @@ test('background: one that only finished its task stops as ever, and its notices
   await worker.closes({ mode: 'no (Q1)' })
   await other.clock.advance(30_000)
   expect([waits.dropped, waits.runs.length]).toEqual([[], 1])
+})
+
+test('background: a prompt that does not enter, as another session begins meanwhile, loses no notice', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { five: 97, resetsAt: NOW + 125 * MIN }
+  const one = m.open(11)
+  await one.works({ background: 1 })
+  await one.prompt('task-notification', noticeOf('b1'))
+  const { drop } = await one.fire('prompt.submit', { text: 'x', origin: { kind: 'composer' } }, async () => {
+    await one.clears()
+    return { drop: 'no' }
+  })
+  expect(drop).toBe('no')
+  await one.prompt('composer')
+  expect(one.entered.at(-1)!.context).toEqual([expect.stringContaining(noticeOf('b1'))])
+})
+
+// ---------------------------------------------------------------- without turns, closing with a box at work
+
+/** What the engine tells of a run of `agent-box`, and of another command. */
+const box = (id = 'b1', command = 'agent-box run srt /tmp/task.md') => ({ id, type: 'shell', status: 'running', description: 'Give the task to the box', command })
+const build = { id: 'm1', type: 'shell', status: 'running', description: 'The build', command: 'make' }
+/** A session without turns, as it begins in a terminal. */
+const begins = async (m: Machine, options = {}) => {
+  const one = m.open(11, { options: { takeTurns: false, ...options } })
+  await one.fire('classic.SessionStart', { source: 'startup', session_id: one.id })
+  return one
+}
+/** A session alone hears that it is close to the limit, or that there is nothing left. */
+const NEAR = { five: 92, resetsAt: NOW + 125 * MIN }
+const LIMITED = { five: 97, resetsAt: NOW + 125 * MIN }
+const STILL = (count: number) => expect.stringContaining(`waiting for you: ${count} background task(s) still running`)
+/** What entered last: its kind, and the notices that it brought. */
+const last = (s: Session) => {
+  const { kind, context } = s.entered.at(-1)!
+  return [kind, ...context]
+}
+
+test('box: a session that closes for the usage goes on with its box at work, and with anything else in the background it stops', async (_, on) => {
+  for (const [usage, tasks, line] of [
+    [NEAR, [box()], undefined], [NEAR, [box(), box('b2', 'agent-box wait 20270101-120000-abcdef')], undefined], [LIMITED, [box()], RESET],
+    [NEAR, [build], STILL(1)], [NEAR, [box(), build], STILL(2)], [LIMITED, [box(), build], STILL(2)], [{ ...NEAR, five: 10 }, [box()], STILL(1)]
+  ] as const) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...usage }
+    const one = await begins(m)
+    await one.works({ tasks: [...tasks] })
+    expect(said(one)).toEqual(line ? [line] : [])
+    await m.clock.advance(line === RESET ? 127 * MIN : 10_000)
+    expect([tasks, one.runs.length]).toEqual([tasks, line && line !== RESET ? 0 : 1])
+    expect(m.world.touched.filter(path => path.startsWith(TURNS))).toEqual([])
+  }
+})
+
+test('box: one that ends while the next session waits does not wake the one that closed, and the next one is told', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = await begins(m)
+  await one.works({ tasks: [box(), box('b2'), box('b3'), box('b4'), box('b6')] })
+  await m.clock.advance(MIN)
+  await one.prompt('task-notification', noticeOf('b1'))
+  expect([one.dropped.length, one.entered.length, one.logs.at(-1)]).toEqual([1, 1, ENDED('b1')])
+  // In the seconds before the next one starts, as it is loaded, and before its first prompt.
+  await m.clock.advance(125 * MIN - 5000 + 1)
+  expect(one.loads).toEqual([])
+  await one.prompt('task-notification', noticeOf('b2'))
+  one.loading = () => one.prompt('task-notification', noticeOf('b3'))
+  one.loaded = () => one.prompt('task-notification', noticeOf('b6'))
+  one.running = () => one.prompt('task-notification', noticeOf('b4'))
+  await m.clock.advance(20_000)
+  expect([one.runs.length, one.dropped.length, one.entered.length]).toEqual([1, 5, 2])
+  for (const id of ['b1', 'b2', 'b3', 'b4', 'b6']) expect(last(one)).toEqual(['plugin', expect.stringContaining(noticeOf(id))])
+  // Told once; and from then on all of them enter, as ever.
+  await one.closes({ mode: 'no (Q1)', tasks: [box('b5')] })
+  await one.prompt('task-notification', noticeOf('b5'))
+  expect(last(one)).toEqual(['task-notification'])
+  await one.prompt('composer')
+  expect(last(one)).toEqual(['composer'])
+})
+
+test('box: one that ends before the session is idle is for the next one too', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...NEAR }
+  const one = await begins(m)
+  await one.works({ tasks: [box()], isIdle: false })
+  await one.prompt('task-notification', noticeOf('b1'))
+  await one.state('idle')
+  await m.clock.advance(10_000)
+  expect([one.dropped.length, one.runs.length, last(one)]).toEqual([1, 1, ['plugin', expect.stringContaining(noticeOf('b1'))]])
+})
+
+/** A shell command of the session went to the background: what the engine tells right after its call, with the whole command. */
+const launches = (s: Session, id: string, command: string, more = {}) =>
+  s.fire('classic.PostToolUse', { tool_name: 'Bash', tool_input: { command }, tool_response: { stdout: '', backgroundTaskId: id }, session_id: s.id, ...more })
+/** One that writes the task before, so the engine gives it cut when the turn ends. */
+const LONG = `cat > /tmp/task.md <<'EOF'\n${'Do it. '.repeat(200)}\nEOF\nagent-box run srt /tmp/task.md > /tmp/out 2>&1; echo "$?"`
+const cut = (command: string) => `${command.slice(0, 1000)}... [+${command.length - 1000} chars]`
+
+test('box: one whose command the engine gives cut is known by the one of its call, whoever made it', async (_, on) => {
+  for (const [command, more, runs] of [[LONG, {}, 1], [LONG, { agent_id: 'x' }, 1], [`${LONG}; make`, {}, 0], [undefined, {}, 0]] as const) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...NEAR }
+    const one = await begins(m)
+    await one.prompt('composer')
+    await one.hears()
+    if (command) await launches(one, 'b1', command, more)
+    await one.closes({ tasks: [box('b1', cut(LONG))] })
+    await m.clock.advance(5000)
+    await one.prompt('task-notification', noticeOf('b1'))
+    await m.clock.advance(5000)
+    expect([command?.slice(-6), more, one.runs.length, one.dropped.length]).toEqual([command?.slice(-6), more, runs, runs])
+  }
+})
+
+test('box: one that ends in the very turn in which its session closes does not wake it either', async (_, on) => {
+  for (const [usage, entered] of [[NEAR, 0], [LIMITED, 0], [{ ...NEAR, five: 10 }, 1]] as const) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...usage }
+    const one = await begins(m)
+    await one.prompt('composer')
+    await one.hears()
+    await launches(one, 'b1', 'agent-box run srt /tmp/task.md')
+    await one.closes()
+    await one.prompt('task-notification', noticeOf('b1'))
+    expect([usage, one.entered.length - 1, one.dropped.length]).toEqual([usage, entered, 1 - entered])
+    if (entered) continue
+    await m.clock.advance(127 * MIN)
+    expect([usage, one.runs.length, ...last(one)]).toEqual([usage, 1, 'plugin', expect.stringContaining(noticeOf('b1'))])
+  }
+})
+
+test('box: nor does one of a turn that a usage limit cut, of which nobody tells what it left, at any moment of the wait', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = await begins(m)
+  await one.prompt('composer')
+  await one.hears()
+  for (const id of ['b1', 'b2', 'b3']) await launches(one, id, 'agent-box run srt /tmp/task.md')
+  one.write()
+  await one.fire('classic.StopFailure', { error: 'rate_limit' })
+  await one.fire('turn.complete', { reason: 'error' })
+  await one.state('idle')
+  expect(said(one)).toEqual([RESET])
+  await one.prompt('task-notification', noticeOf('b1'))
+  await m.clock.advance(1000)
+  await one.prompt('peer')
+  await one.prompt('task-notification', noticeOf('b2')) // in the turn of a message
+  await one.fire('turn.complete', { reason: 'answer' })
+  await one.state('idle')
+  one.loaded = () => one.prompt('task-notification', noticeOf('b3'))
+  await m.clock.advance(127 * MIN)
+  expect([one.runs.length, one.dropped.length]).toEqual([1, 3])
+  for (const id of ['b1', 'b2', 'b3']) expect(last(one)).toEqual(['plugin', expect.stringContaining(noticeOf(id))])
+})
+
+test('box: a session that spent the window with its last answer, which no note told it, goes on once it is reset', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { five: 97, resetsAt: NOW + 30 * MIN }
+  const one = await begins(m)
+  await one.prompt('composer')
+  await one.hears(false)
+  await one.closes({ tasks: [box()] })
+  expect(said(one)).toEqual([RESET])
+  await m.clock.advance(32 * MIN)
+  expect([one.runs.length, said(one).length]).toEqual([1, 1])
+})
+
+test('box: a message of another session, while the next one waits, is no work of its turn, nor is the end of a box in it', async (_, on) => {
+  for (const reason of ['answer', 'error']) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...LIMITED }
+    const one = await begins(m)
+    await one.works({ tasks: [box(), box('b2')] })
+    for (const id of ['b1', 'b2']) {
+      await m.clock.advance(1000)
+      await one.prompt('peer')
+      await one.prompt('task-notification', noticeOf(id))
+      if (reason === 'answer') await one.fire('classic.Stop', { session_id: one.id, background_tasks: id === 'b1' ? [box('b2')] : [] })
+      await one.fire('turn.complete', { reason })
+      await one.state('idle')
+      expect([reason, id, one.dropped.length]).toEqual([reason, id, id === 'b1' ? 1 : 2])
+    }
+    await m.clock.advance(127 * MIN)
+    expect([reason, one.runs.length, ...last(one)]).toEqual([reason, 1, 'plugin', expect.stringContaining(noticeOf('b2'))])
+  }
+})
+
+test('box: a prompt of the person brings what was kept, also after a reload, and ends the wait; so does a /clear', async (_, on) => {
+  for (const how of ['a prompt', 'a reload', 'a /clear', 'a reload and a /clear']) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...LIMITED }
+    const one = await begins(m)
+    await one.works({ tasks: [box(), box('b2')] })
+    await one.prompt('task-notification', noticeOf('b1'))
+    if (how.includes('reload')) one.reload()
+    if (how.includes('/clear')) {
+      await one.clears()
+      await one.prompt('task-notification', noticeOf('b2')) // another conversation, which is not waiting
+      expect([how, ...last(one)]).toEqual([how, 'task-notification'])
+    }
+    await one.prompt('composer')
+    expect([how, ...last(one)]).toEqual([how, 'composer', expect.stringContaining(noticeOf('b1'))])
+    await one.prompt('task-notification', noticeOf('b2'))
+    expect([how, ...last(one), one.dropped.length]).toEqual([how, 'task-notification', 1])
+  }
+})
+
+test('box: after a wait that ends in a stop its notice enters', async (_, on) => {
+  const m = machine(on)
+  m.world.usage['a-1'] = { five: 97, resetsAt: NOW + 20 * 60 * MIN }
+  const one = await begins(m)
+  await one.works({ tasks: [box()] })
+  await m.clock.advance(12 * 60 * MIN + MIN)
+  expect(said(one).at(-1)).toContain('it waited 12 h for the usage limit')
+  await one.prompt('task-notification', noticeOf('b1'))
+  expect([one.dropped.length, ...last(one)]).toEqual([0, 'task-notification'])
+})
+
+test('box: without one, and without turns, nothing changes: every notice enters, nothing is kept, and the wait goes on', async (_, on) => {
+  for (const [usage, options] of [[LIMITED, {}], [NEAR, {}], [{ ...NEAR, five: 10 }, {}], [LIMITED, { sessionPoints: 0 }], [LIMITED, { autoContinue: false }]] as const) {
+    const m = machine(on)
+    m.world.usage['a-1'] = { ...usage }
+    const one = await begins(m, options)
+    await one.works()
+    for (const id of ['x1', 'b1']) {
+      await one.prompt('task-notification', noticeOf(id))
+      expect(last(one)).toEqual(['task-notification'])
+      await one.fire('classic.Stop', { session_id: one.id, background_tasks: [] })
+      await one.fire('turn.complete', { reason: 'answer' })
+      await one.state('idle')
+    }
+    await m.clock.advance(127 * MIN)
+    const goesOn = !('autoContinue' in options)
+    expect([usage, options, one.runs.length, one.dropped, one.stored]).toEqual([usage, options, goesOn ? 1 : 0, [], []])
+    expect(one.entered.flatMap(({ context }) => context)).toEqual([])
+    expect(one.logs.filter(line => line.includes('background'))).toEqual([])
+    expect(m.world.touched.filter(path => path.startsWith(TURNS))).toEqual([])
+  }
+  // What a session left in the background stops it, and its notice enters, also when it closed for the usage.
+  const m = machine(on)
+  m.world.usage['a-1'] = { ...LIMITED }
+  const one = await begins(m)
+  await one.works({ tasks: [build] })
+  await one.prompt('task-notification', noticeOf('m1'))
+  expect([said(one), last(one), one.stored]).toEqual([[STILL(1)], ['task-notification'], []])
 })
 
 // ---------------------------------------------------------------- one that finishes as another enters, and the rest of a review

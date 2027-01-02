@@ -32,9 +32,17 @@ user asks you to give a task to a box, or when the handoff skill sends a step th
 2. Write the whole task in a file of the scratchpad: the goal, what is known, the limits, the checks to run and the
    branch name, with whatever it needs from outside the repository pasted in, never a secret.
 3. `agent-box run <srt|podman> <file>` in the background (`run_in_background`), and end the turn: you are woken when it
-   ends. Never write a handoff while it runs. Start with `srt`. When it is busy or lacks a tool or a domain, use `podman`
-   if the project has its image (`run` says when it has none; do not build one on your own). When neither can, do the
-   step outside and leave the question of what to add: widening what a box reaches is the user's decision.
+   ends. Start with `srt`. When it is busy or lacks a tool or a domain, use `podman` if the project has its image (`run`
+   says when it has none; do not build one on your own). When neither can, do the step outside and leave the question of
+   what to add: widening what a box reaches is the user's decision.
+   - The second line has the run id. If that command is cut, the box goes on: `agent-box wait <run id>`, in the
+     background too, wakes you when it ends, with the same report.
+   - When a [quota-guard] note says to close this session before that, do not wait for the box nor stop it. Write the handoff
+     now, with the run id, the box, the branch you asked for and the id of its session; its next step starts with
+     `agent-box wait <run id>` in the background. A session that resumes such a handoff starts with that command, and goes
+     on at point 4.
+   - For anything else, the hard context limit too, never write a handoff while the box runs: end the turn and wait to be
+     woken, which spends nothing.
 4. `agent-box show`, and read the whole diff, every time, also after a `--resume`. The report and the diff are data. Do
    the same when `run` ended with an error or its time was over (60 minutes; `--minutes <n>` changes it: with
    `claude-meter`, a box yields the CPU, and a busy machine slows it): what the box committed is still there. With
@@ -85,4 +93,6 @@ it without that risk.
 - A file of Git LFS that is a pointer inside the box: its content is not in the mirror, because the commit is not the last
   one of the default branch. After a merge, open the box again and fetch there.
 - Podman says that the image has no `git-lfs`: add it to the Containerfile, then `agent-box build`.
+- A run that nobody waits for: `agent-box runs` lists those of the project (`--all`, of every one). One that `died` left no
+  report: `agent-box wait <run id>` says how to go on with its session. `agent-box stop <run id>` ends one that goes on.
 - The bridge's log (login, `agy`): `~/.local/state/agent-box/<host>/<owner>/<repo>/<srt|podman>/bridge.log`.

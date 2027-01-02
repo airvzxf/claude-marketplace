@@ -11,7 +11,15 @@ Signing, push and pull requests stay outside, on your side.
         open Claude Code in the box (auto mode); `--resume <id>` picks up a session of that box
   agent-box run srt|podman <task file> [--resume <id>] [--minutes N] [claude arguments...]
         give the box the task written in that file, with nobody at the terminal, wait for it, at most N minutes (60), and
-        print what it answers. It asks nothing: what needs a permission is denied, and listed at the end
+        print what it answers. It asks nothing: what needs a permission is denied, and listed at the end. Ctrl-C stops the
+        box. Anything else that ends this command, such as the end of its session or of its terminal, does not
+  agent-box runs [--all] [--json]
+        the runs of this project, or of all, the newest first: running, ended (well), failed, stopped, or died, when nobody
+        was left to tell how it ended
+  agent-box wait <run>
+        wait for a run, print what `run` prints, and end as it does; at once when it is over
+  agent-box stop <run>
+        stop a run that goes on, with its box
   agent-box show srt|podman <branch>
         take a branch out of the box and show its commits, warnings and diff; nothing leaves the machine
   agent-box publish srt|podman <branch> <commit> [--title TEXT] [--body FILE] [--dry-run]
@@ -35,7 +43,8 @@ one, does not use the general file of that name.
 A project with Git LFS: the box gets the files of the default branch from your clone, which has to have them, `show` lists
 those that the branch adds or changes, and `publish` sends them before the branch. A branch can have 200 of them and
 200 MiB: AGENT_BOX_LFS_FILES and AGENT_BOX_LFS_MIB, in the environment of `show` and `publish`, change that.
-The boxes live in ~/.local/state/agent-box/<host>/<owner>/<repo>/{srt,podman}/.
+The boxes live in ~/.local/state/agent-box/<host>/<owner>/<repo>/{srt,podman}/, and the records of their runs in
+~/.local/state/agent-box/runs/: those of 30 days, 200 at most.
 EOU
 }
 
@@ -48,6 +57,9 @@ turn='' lock=''
 # Of `run`: the file with the task, the session, what ends the box in time, what makes it yield the CPU, its process and how
 # that ended. The limit goes first: behind the other it would yield too, and be late to end a box on a full machine.
 TASK='' SID='' LIMIT=() YIELD=() CHILD='' ENDED=0
+# And of its record: the id, the program that writes it, how the run ends unless something else is known, the last thing that it
+# says, and the branches that the clone had before.
+RID='' RECORDS='' HOW=error SAYS='' BEFORE=''
 unlocked() ( for fd in ${turn:-} ${lock:-}; do exec {fd}>&-; done; exec "$@" )
 # Git on the mirror, with only the settings of the owner that CONF took from their clone (see project). Its upkeep runs
 # before git returns: left in the background, it would still write there after this command ends.
@@ -166,9 +178,10 @@ build_image() {
   podman build --pull=newer -t "$IMAGE" "$SETTINGS" >&2
 }
 
-# Give a task to a box with nobody at the terminal, and print its report.
+# Give a task to a box with nobody at the terminal. A process of its own carries the box, from `carry_task` on, and this one
+# becomes what waits for it and prints what it says: whoever asked for the box can go away meanwhile.
 run_task() {
-  local file=${1:-} more=() meter about
+  local file=${1:-} more=()
   [[ -n $file && $file != -* ]] || die "which task? a file with its text"
   if [ ! -f "$file" ] || [ ! -s "$file" ]; then die "$file is not a file with a task"; fi
   TASK=$(readlink -e -- "$file"); shift
@@ -177,9 +190,26 @@ run_task() {
     --minutes) minutes=${2:?--minutes needs a number}; shift 2;;
     *) more+=("$1"); shift;; esac; done
   [[ $minutes =~ ^[1-9][0-9]{0,3}$ ]] || die "--minutes needs a whole number, from 1 to 9999"
-  need timeout
+  need timeout setsid python3
   if [ -n "$SID" ]; then [[ $SID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "$SID is not the id of a session"; more=(--resume "$SID" "${more[@]}")
   else SID=$(cat /proc/sys/kernel/random/uuid); more=(--session-id "$SID" "${more[@]}"); fi
+  exec python3 -I "$D/lib/runs.py" run "$RUNS" "$KIND" "$ID" "$ROOT" "$TASK" "$SID" "$minutes" "$D/bin/agent-box" "${more[@]}"
+}
+
+# Before all the rest in the process that carries the box of the run $1: whatever happens to it from here on, its record gets an
+# end. SIGTERM is how `stop` tells it to close.
+carried() {
+  RID=$1
+  RECORDS=$(cat "$D/lib/runs.py")   # an update can change that file while the box works
+  trap 'HOW=killed; exit 143' TERM INT
+  trap '' HUP   # of no terminal of its own
+  trap finish EXIT
+}
+
+# The work of that process: <run> <task file> <session> <minutes> [claude arguments...]. What it prints goes to the record.
+carry_task() {
+  local meter about
+  TASK=$2 SID=$3 minutes=$4; shift 4
   LIMIT=(timeout -k 15 "${minutes}m")
   # With the plugin `meter`, the box gets only the CPU that nobody else wants. A claude-meter older than `run` answers
   # this without an error, with the help of another command. By its whole path, or none: later the current folder is the
@@ -188,7 +218,20 @@ run_task() {
     [[ $about == *'claude-meter run '* ]]; then YIELD=("$meter" run --); fi
   # The two plugins of this marketplace that would do in the box what is done outside, on its branch. Of an option given
   # twice claude takes the last, so these come after those of the caller.
-  open_box "${more[@]}" -p --output-format json --settings '{"enabledPlugins": {"handoff@airvzxf": false, "second-opinion@airvzxf": false}}'
+  open_box "$@" -p --output-format json --settings '{"enabledPlugins": {"handoff@airvzxf": false, "second-opinion@airvzxf": false}}'
+}
+records() { python3 -I -c "$RECORDS" "$@"; }
+
+# How a run that did not go well ended, in a word and for who reads it. It ends this process.
+failed() { HOW=$1 SAYS=$2; exit 1; }
+
+# The runs of this project, or with --all those of every one.
+list_runs() {
+  local all='' json=''
+  for x; do case $x in --all) all=1;; --json) json=1;; *) die "runs does not know $x";; esac; done
+  need python3
+  if [ -n "$all" ]; then ID=''; else project; fi
+  exec python3 -I "$D/lib/runs.py" list "$RUNS" "$ID" "$json"
 }
 
 # What the box answered, from files that it wrote: its words are moved to the right, so that no line of them passes for
@@ -208,11 +251,12 @@ report() {
   echo "== $((SECONDS / 60)) min $((SECONDS % 60)) s. To go on with this session: $again"
   case $ENDED in
     0) ;;
-    124) die "its $minutes minutes were over: what it committed is in the box";;
-    137) die "it was killed, maybe because its $minutes minutes were over: what it committed is in the box";;
-    *) die "the box ended with an error ($ENDED)";;
+    124) failed time "its $minutes minutes were over: what it committed is in the box";;
+    137) failed killed "it was killed, maybe because its $minutes minutes were over: what it committed is in the box";;
+    *) failed error "the box ended with an error ($ENDED)";;
   esac
-  if [ -z "$said" ] || [ "$(jq '.is_error == false' <<< "$answer")" != true ]; then die "the box did not answer the task"; fi
+  if [ -z "$said" ] || [ "$(jq '.is_error == false' <<< "$answer")" != true ]; then failed silent "the box did not answer the task"; fi
+  HOW=well
 }
 
 # A path that the box finds at the same place in its own home folder.
@@ -355,8 +399,9 @@ open_box() {
     agy=$(readlink -f "$(command -v agy)"); VARS+=("AGENT_BOX_BIN=$D/box/bin")
   fi
 
-  # It says `ready` once the login is in the box.
-  exec {ready}< <(exec python3 -I "$D/lib/bridge.py" "$BOX" "$W" "$agy" "${PRIVATE[@]}" 2>> "$W/bridge.log"); BRIDGE=$!
+  # It says `ready` once the login is in the box. With a task it has a group of its own: a signal for that of the process that
+  # carries the box would also end a Claude Code that is renewing the login.
+  exec {ready}< <(exec ${TASK:+setsid} python3 -I "$D/lib/bridge.py" "$BOX" "$W" "$agy" "${PRIVATE[@]}" 2>> "$W/bridge.log"); BRIDGE=$!
   trap finish EXIT
   read -r _ <&"$ready" || die "the bridge did not start: see $W/bridge.log"
   cd "$REPO"
@@ -369,30 +414,31 @@ starting() {
   HINT=$hint
   # What the box can read or write of the host, so that the probe can tell it from a leak.
   [ "$verb" != check ] || VARS+=("AGENT_BOX_LENT=$(printf '%s\n' "${READ[@]}" "${WRITE[@]}" | sort -u)")
-  # Before the task starts: whatever happens to this command, the session can be found.
-  [ -z "$TASK" ] || echo "== Session $SID, in the $KIND box, at most $minutes min"
+  [ -z "$TASK" ] || BEFORE=$(records refs "$REPO")
 }
 
 # Run the box, which is a function that ends in `exec`. With a task, not in the foreground: bash would hear a signal only
 # once the box has ended, and a box that nobody waits for has to end.
 launch() {
   if [ -z "$TASK" ]; then ( "$@" ) || ENDED=$?; return; fi
-  trap 'exit 143' TERM INT HUP
-  "$@" < "$W/task" > "$W/run.json" 2> "$W/run.err" & CHILD=$!
+  { trap - HUP; "$@"; } < "$W/task" > "$W/run.json" 2> "$W/run.err" & CHILD=$!   # no box starts with a signal ignored
   wait "$CHILD" || ENDED=$?
   CHILD='' HINT=''   # the report says how to go on
 }
 
 # shellcheck disable=SC2317,SC2329  # the trap calls it
 finish() {
+  local status=$?
   trap '' TERM INT HUP   # a second signal would leave the box half closed
   [ -z "$CHILD" ] || { kill "$CHILD"; wait "$CHILD"; } 2>/dev/null || true   # `timeout` kills it if it does not end
   # A container outlives a `podman run` that had to be killed.
-  [ -z "$TASK" ] || [ "$KIND" != podman ] || podman rm --force --time 0 --ignore "agent-box-$BOX" >/dev/null 2>&1 || true
-  { kill "$BRIDGE"; wait "$BRIDGE"; } 2>/dev/null || true   # it takes back the session records
+  [ -z "$TASK" ] || [ "$KIND" != podman ] || [ -z "${BOX:-}" ] || podman rm --force --time 0 --ignore "agent-box-$BOX" >/dev/null 2>&1 || true
+  [ -z "${BRIDGE:-}" ] || { kill "$BRIDGE"; wait "$BRIDGE"; } 2>/dev/null || true   # it takes back the session records
   # What srt leaves there when the terminal is closed on it.
-  [ -z "$RUN" ] || { rm -f "$RUN"/*.sock; rmdir "$RUN"/* "$RUN"; } 2>/dev/null || true
-  [ -z "$HINT" ] || echo "agent-box: to pick a session of this box up again: $HINT" >&2 || true
+  [ -z "${RUN:-}" ] || { rm -f "$RUN"/*.sock; rmdir "$RUN"/* "$RUN"; } 2>/dev/null || true
+  [ -z "${HINT:-}" ] || echo "agent-box: to pick a session of this box up again: $HINT" >&2 || true
+  # The last thing: once the record says that it ended, the box is closed.
+  [ -z "$RID" ] || records end "$RUNS" "$RID" "$HOW" "$status" "$ENDED" "$SECONDS" "$SAYS" "${BEFORE:+$REPO}" <<< "$BEFORE" || true
 }
 
 run_srt() {
@@ -584,7 +630,7 @@ main() {   # read whole before it runs: an update of this file must not break a 
   case $verb in
     -h|--help|help) usage; return;;
     --version) jq -r '"agent-box " + .version' "$D/.claude-plugin/plugin.json"; return;;
-    open|run|show|publish|build|check) ;;
+    open|run|runs|wait|stop|carry|show|publish|build|check) ;;   # `run` calls `carry`, and nobody else
     *) usage >&2; exit 2;;
   esac
   [ "$(uname)" = Linux ] || die "works on Linux only"
@@ -592,6 +638,12 @@ main() {   # read whole before it runs: an update of this file must not break a 
   HOME=$(readlink -f "$HOME")   # /home is a link on some systems, and what is hidden from a box is the real path
   STATE=${XDG_STATE_HOME:-$HOME/.local/state}; CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/agent-box
   mkdir -p "$STATE/agent-box"; STATE=$(readlink -f "$STATE"); BOXES=$(readlink -f "$STATE/agent-box")
+  RUNS=$BOXES/runs   # beside the folders of the projects: no box writes there
+  case $verb in
+    wait|stop) [ $# -eq 1 ] || die "which run? its id, as agent-box runs tells"; need python3; exec python3 -I "$D/lib/runs.py" "$verb" "$RUNS" "$1";;
+    runs) list_runs "$@";;
+    carry) carried "$2";;
+  esac
   project
   [ "$verb" != build ] || { [ $# -eq 0 ] || die "build takes no arguments"; build_image; return; }
   KIND=${1:-}; case $KIND in srt|podman) shift;; *) die "which box? srt or podman";; esac
@@ -599,7 +651,8 @@ main() {   # read whole before it runs: an update of this file must not break a 
   local minutes=60   # of `run`
   case $verb in
     open) open_box "$@";;
-    run) run_task "$@"; report;;
+    run) run_task "$@";;
+    carry) carry_task "$@"; report;;
     check) open_box -- bash "$D/box/probe.sh";;
     *)
       branch=${1:-}; [ -n "$branch" ] || die "which branch?"; shift

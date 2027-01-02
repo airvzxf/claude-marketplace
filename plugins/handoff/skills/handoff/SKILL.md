@@ -55,8 +55,9 @@ A task includes its follow-up chain (commit, push, PR, CI, merge, `git pull`,
 tag/release and its CI): never hand off between its links. Only the hard
 limit (never the limit of a small task) may cut a chain, at a clean link (CI
 finished, not running), or a [quota-guard] note that says to close. For that
-one, a CI run still going is a clean link too: do not wait for it. The handoff
-names the run, and checking it is the start of the next step.
+one, a CI run still going is a clean link too, and so is a box at work: do not
+wait for it. The handoff names the run (of a box, `agent-box wait <run id>`),
+and checking it is the start of the next step.
 
 Write it even when nothing is pending: the next session starts from its
 summary, so the user can begin something new with the context of this one.
@@ -321,8 +322,8 @@ Rules for the content:
   only a later task, not having asked "shall I start task 2?", a usage limit
   (the plugin waits by itself for the reset or for another account), the user
   saying that they will switch accounts (the next session goes on with the new
-  one) unless they also ask to stop, or a CI run that a [quota-guard] note told
-  you not to wait for.
+  one) unless they also ask to stop, or a CI run or a box that a [quota-guard]
+  note told you not to wait for.
 - Write what remains as concrete tasks, not "continue the work".
 - Every question for the user goes under "Open questions", never only
   in "Status" or "Next step"; those only point to it

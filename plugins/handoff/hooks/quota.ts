@@ -185,7 +185,7 @@ export function quotaNote (quota: Quota, isBoxed: boolean, isAlone: boolean): st
       ? 'commit what is done on the branch, and end with a report of what is left. '
       : 'commit it if you are allowed to, and run the handoff skill without asking. Do not wait for a CI run: stop the ' +
         'command that watches it, and name the run in the handoff, as the first thing to check. A box you are running ' +
-        'gets this note too and ends soon: wait for it. ' +
+        'goes on by itself: do not wait for it nor stop it, and name its run there too (`agent-box wait <run id>`). ' +
         (isAlone
           ? ''
           : 'When all this session was asked is to resume a handoff and it has not claimed it yet, do not claim it nor write ' +

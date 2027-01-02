@@ -945,7 +945,7 @@ function newSession (answers: (Error | undefined)[], draft = '', isFilled = true
   }
   return { calls, $: $ as never }
 }
-const state = () => ({ enabled: true, max: 10, delayMs: 0, moves: 0, background: 0, rotations: 1 })
+const state = () => ({ enabled: true, max: 10, delayMs: 0, moves: 0, background: 0, areBoxes: true, boxes: new Set<string>(), rotations: 1 })
 
 test('alone: the new session resumes the handoff, again if it was refused once', async () => {
   const w = newSession([new Error('busy'), undefined])

@@ -191,6 +191,16 @@ test('with turns, a session that was told of the usage, or that a limit cut, alw
   expect([asks({ isWarned: true }), asks(cut)]).toEqual([false, false])
 })
 
+test('without turns, only runs of `agent-box` do not stop a session that closes for the usage', () => {
+  const alive = (over: Partial<Facts>) => reason(facts({ background: 2, areBoxes: true, ...over }))
+  const spent = { window: { kind: 'five_hour', percent: 97, resetsAt: 900 }, level: 2, closeAt: 90, pace: 1, sessions: 1, at: 300 } as const
+  for (const over of [{ isWarned: true }, { quota: spent }, { isForUsage: true }]) {
+    expect([over, alive(over)]).toEqual([over, 'quota' in over ? 'hold' : 'rotate'])
+    expect([over, alive({ ...over, areBoxes: false })]).toEqual([over, '2 background task(s) still running'])
+  }
+  expect(alive({})).toBe('2 background task(s) still running')
+})
+
 test('an error, live background work, late edits and a draft stop', () => {
   expect(reason(facts({ turn: { startedAt: 100, reason: 'error' } }))).toBe('the turn ended with: error')
   expect(reason(facts({ background: 2 }))).toBe('2 background task(s) still running')
